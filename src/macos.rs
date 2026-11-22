@@ -412,6 +412,34 @@ fn bundled() -> bool {
 	}
 }
 
+/// Safari's user agent, carrying the version of the Safari installed on this
+/// Mac. WKWebView runs the same system WebKit as Safari, so that version is
+/// the engine's. Anti-fraud checks compare the claimed version with what the
+/// engine supports: a hardcoded version that lags behind reads as a spoofed
+/// browser (Resend's login answered "Something went wrong" to Version/18.3 on
+/// a Safari 27 engine).
+pub static SAFARI_USER_AGENT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+	use objc2::rc::Retained;
+	use objc2::runtime::AnyObject;
+	use objc2::{class, msg_send};
+	use objc2_foundation::NSString;
+
+	// SAFETY: NSBundle bundleWithPath: and objectForInfoDictionaryKey: have no preconditions.
+	let version = unsafe {
+		let safari: Option<Retained<AnyObject>> =
+			msg_send![class!(NSBundle), bundleWithPath: &*NSString::from_str("/Applications/Safari.app")];
+		let safari = safari.expect("Safari.app ships with macOS");
+		let value: Option<Retained<AnyObject>> =
+			msg_send![&*safari, objectForInfoDictionaryKey: &*NSString::from_str("CFBundleShortVersionString")];
+		value
+			.and_then(|v| v.downcast_ref::<NSString>().map(|s| s.to_string()))
+			.expect("Safari.app has a CFBundleShortVersionString")
+	};
+	format!(
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+	)
+});
+
 /// A macOS notification, for when the app is not in front. Asks for
 /// permission the first time. Clicking it brings octoweb forward, where the
 /// in-app alert with its Join button is waiting.

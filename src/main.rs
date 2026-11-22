@@ -1134,303 +1134,282 @@ fn main() {
 				size: tao::dpi::PhysicalSize::new(sz.width, sz.height.saturating_sub(bar_h + ft_h)).into(),
 			};
 			let wv = WebViewBuilder::new()
-                .with_url(url)
-                .with_devtools(true)
-                .with_back_forward_navigation_gestures(true)
-                // After a click in the sidebar or a pane, chrome_win is key;
-                // without this the first click on the page only makes
-                // browser_win key again and is swallowed.
-                .with_accept_first_mouse(true)
-                .with_bounds(bounds)
-                .with_on_web_content_process_terminate_handler(move || {
-                    let _ = p9.send_event(AppEvent::WebContentTerminated(tab_id));
-                })
-                // Tabs are created hidden and focused explicitly once shown. A
-                // focused child WebView makes wry activate the app, which pulls
-                // octoweb in front of the user's app whenever an agent opens or
-                // wakes a background tab, and hands the keyboard to chrome_win.
-                .with_focused(false)
-                // Throttle JS timers/rAF on hidden tabs (macOS 14+, no-op on older).
-                // Suspend would also pause page loads in hidden webviews — new tabs
-                // spawn hidden and load before the deferred swap, so Suspend stalls
-                // exactly that pipeline (slow/never PageLoadStarted).
-                .with_background_throttling(BackgroundThrottlingPolicy::Throttle)
-                // Plain Safari UA so sites serve optimised WebKit assets. No product
-                // token of our own: a trailing unknown token is what tips fingerprinting
-                // bot checks (Hetzner's HeRay reads `navigator` and re-challenges
-                // forever when it does not like what it sees) into treating us as a bot.
-                .with_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15")
-                // Single merged script: page stats + favicon + URL tracking +
-                // media tracking + find-in-page. One JSC compile pass instead of five.
-                .with_initialization_script(webview_utils::COMBINED_SCRIPT)
-                // Embedded players (YouTube in Google results) play inside
-                // iframes that the main-frame-only script never sees.
-                .with_initialization_script_for_main_only(webview_utils::SUBFRAME_MEDIA_SCRIPT, false)
-                // Intercept navigation to external URL schemes (tg://, figma://, mailto:, etc.)
-                // and hand them off to macOS instead of loading them in the WebView.
-                .with_navigation_handler(move |nav_url: String| {
-                    // A calendar feed link: offer to subscribe here (spec 002 SUB-3).
-                    if is_webcal(&nav_url) {
-                        let _ = p8.send_event(AppEvent::CalendarSubscribeLink(nav_url));
-                        return false;
-                    }
-                    if url::is_external_scheme(&nav_url) {
-                        macos::open_external_url(&nav_url);
-                        return false; // prevent WebView from navigating
-                    }
-                    true
-                })
-                .with_ipc_handler(move |msg| {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg.body()) {
-                        match v["type"].as_str() {
-                            Some("favicon") => {
-                                if let (Some(domain), Some(data)) =
-                                (v["domain"].as_str(), v["data"].as_str())
-                                {
-                                    let _ = p3.send_event(AppEvent::FaviconFetched(
-                                        tab_id,
-                                        domain.to_string(),
-                                        data.to_string(),
-                                    ));
-                                }
-                            }
-                            Some("navigation_error") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let error = v["error"].as_str().unwrap_or("").to_string();
-                                    let _ = p3.send_event(AppEvent::NavigationError(
-                                        tab_id,
-                                        url.to_string(),
-                                        error,
-                                    ));
-                                }
-                            }
-                            Some("error_retry") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                        tab_id,
-                                        InternalPageAction::Navigate(url.to_string()),
-                                    ));
-                                }
-                            }
-                            Some("copy_text") => {
-                                if let Some(text) = v["text"].as_str() {
-                                    let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                        tab_id,
-                                        InternalPageAction::CopyText(text.to_string()),
-                                    ));
-                                }
-                            }
-                            Some("newtab_navigate") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                        tab_id,
-                                        InternalPageAction::Navigate(url.to_string()),
-                                    ));
-                                }
-                            }
-                            Some("later_open") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                        tab_id,
-                                        InternalPageAction::LaterOpen(url.to_string()),
-                                    ));
-                                }
-                            }
-                            Some("later_remove") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                        tab_id,
-                                        InternalPageAction::LaterRemove(url.to_string()),
-                                    ));
-                                }
-                            }
-                            Some(t @ ("media:playing" | "media:paused")) => {
-                                // Only subframes tag their reports; the top document is "top".
-                                let frame = v["frame"].as_str().unwrap_or("top").to_string();
-                                let _ = p3.send_event(AppEvent::MediaPlaying(tab_id, frame, t == "media:playing"));
-                            }
-                            Some("media:reset") => {
-                                let _ = p3.send_event(AppEvent::MediaReset(tab_id));
-                            }
-                            Some("quickslot_open") => {
-                                if let Some(slot) = v["slot"].as_u64() {
-                                    if slot < 10 {
-                                        let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                            tab_id,
-                                            InternalPageAction::QuickSlotOpen(slot as usize),
-                                        ));
-                                    } else {
-                                        tracing::warn!(slot, "ignoring out-of-range quickslot_open IPC");
-                                    }
-                                }
-                            }
-                            Some("quickslot_save") => {
-                                if let Some(slot) = v["slot"].as_u64() {
-                                    if slot < 10 {
-                                        let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                            tab_id,
-                                            InternalPageAction::QuickSlotSave(slot as usize),
-                                        ));
-                                    } else {
-                                        tracing::warn!(slot, "ignoring out-of-range quickslot_save IPC");
-                                    }
-                                }
-                            }
-                            Some("quickslot_save_url") => {
-                                if let (Some(slot), Some(url)) =
-                                    (v["slot"].as_u64(), v["url"].as_str())
-                                {
-                                    if slot < 10 {
-                                        let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                            tab_id,
-                                            InternalPageAction::QuickSlotSaveUrl(
-                                                slot as usize,
-                                                url.to_string(),
-                                            ),
-                                        ));
-                                    } else {
-                                        tracing::warn!(slot, "ignoring out-of-range quickslot_save_url IPC");
-                                    }
-                                }
-                            }
-                            Some("quickslot_remove") => {
-                                if let Some(slot) = v["slot"].as_u64() {
-                                    if slot < 10 {
-                                        let _ = p3.send_event(AppEvent::InternalPageIpc(
-                                            tab_id,
-                                            InternalPageAction::QuickSlotRemove(slot as usize),
-                                        ));
-                                    } else {
-                                        tracing::warn!(slot, "ignoring out-of-range quickslot_remove IPC");
-                                    }
-                                }
-                            }
-                            Some("page_info") => {
-                                let size = v["size"].as_u64().unwrap_or(0);
-                                let time = v["time"].as_u64().unwrap_or(0);
-                                let _ = p3.send_event(AppEvent::PageInfo(tab_id, size, time));
-                            }
-                            Some("find_count") => {
-                                let current = v["current"].as_u64().unwrap_or(0) as usize;
-                                let total = v["total"].as_u64().unwrap_or(0) as usize;
-                                let _ = p3.send_event(AppEvent::FindCount(current, total));
-                            }
-                            Some("inline_edit_ready") => {
-                                let text = v["text"].as_str().unwrap_or("").to_string();
-                                // x/y may be null when the page had no real
-                                // selection / no focused editable — host then
-                                // picks a sensible default anchor.
-                                let pos = match (v["x"].as_f64(), v["y"].as_f64()) {
-                                    (Some(x), Some(y)) => Some((x, y)),
-                                    _ => None,
-                                };
-                                let _ = p3.send_event(AppEvent::InlineEditReady(text, pos));
-                            }
-                            // Same-document navigation (SPA pushState/replaceState/popstate).
-                            // Reuses BrowserUrlChanged so the address bar + tab history update
-                            // exactly as they do for full page loads.
-                            Some("url_changed") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::BrowserUrlChanged(
-                                        tab_id,
-                                        url.to_string(),
-                                    ));
-                                }
-                            }
-                            // SPA title change — MutationObserver + setter intercept in COMBINED_SCRIPT
-                            Some("title_changed") => {
-                                if let Some(title) = v["title"].as_str() {
-                                    let _ = p3.send_event(AppEvent::TitleChanged(
-                                        tab_id,
-                                        title.to_string(),
-                                    ));
-                                }
-                            }
-                            Some("selection_text") => {
-                                let text = v["text"].as_str().unwrap_or("").to_string();
-                                let purpose = v["purpose"].as_str().unwrap_or("ask").to_string();
-                                let page = v["page"].as_bool().unwrap_or(false);
-                                let _ = p3.send_event(AppEvent::SelectionCaptured(tab_id, text, purpose, page));
-                            }
-                            Some("page_text") => {
-                                if let Some(text) = v["text"].as_str() {
-                                    let _ = p3.send_event(AppEvent::PageText(tab_id, text.to_string()));
-                                }
-                            }
-                            Some("open_new_tab") => {
-                                if let Some(url) = v["url"].as_str() {
-                                    let _ = p3.send_event(AppEvent::OpenInNewTab(url.to_string(), Some(tab_id)));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                })
-                .with_on_page_load_handler(move |event, url| {
-                    use wry::PageLoadEvent;
-                    let url = url.to_string();
-                    match event {
-                        PageLoadEvent::Started => {
-                            let _ = p1.send_event(AppEvent::BrowserUrlChanged(tab_id, url));
-                            let _ = p1.send_event(AppEvent::PageLoadStarted(tab_id));
-                        }
-                        PageLoadEvent::Finished => {
-                            let _ = p1.send_event(AppEvent::PageLoadFinished(tab_id));
-                        }
-                    }
-                })
-                .with_document_title_changed_handler(move |title| {
-                    let _ = p2.send_event(AppEvent::TitleChanged(tab_id, title));
-                })
-                .with_new_window_req_handler(move |url, features| {
-                    if features.size.is_some() {
-                        // Popup with explicit dimensions (OAuth, login flows) —
-                        // allow wry to create a real window so window.opener is preserved.
-                        wry::NewWindowResponse::Allow
-                    } else {
-                        // Regular window.open() without dimensions — open in a new tab.
-                        // <a target="_blank"> clicks are already intercepted by the JS
-                        // listener in COMBINED_SCRIPT, but window.open() calls bypass
-                        // that listener and arrive here.
-                        let _ = p4.send_event(AppEvent::OpenInNewTab(url, Some(tab_id)));
-                        wry::NewWindowResponse::Deny
-                    }
-                })
-                .with_download_started_handler(move |url, path| {
-                    // wry already resolved the destination (~/Downloads + the server's
-                    // suggested filename); fall back to the URL's last segment.
-                    let filename = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            url.rsplit('/')
-                                .next()
-                                .and_then(|s| s.split('?').next())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("file")
-                                .to_string()
-                        });
-                    tab_nav::note_download(tab_id, &filename);
-                    let _ = p5.send_event(AppEvent::DownloadStarted(tab_id, filename));
-                    true // allow the download
-                })
-                .with_download_completed_handler(move |_url, path, success| {
-                    let (filename, saved_path) = match path {
-                        Some(path) => (
-                            path.file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            Some(path.to_string_lossy().into_owned()),
-                        ),
-                        None => (String::new(), None),
-                    };
-                    let _ = p6.send_event(AppEvent::DownloadCompleted(
-                        filename,
-                        saved_path,
-                        success,
-                    ));
-                });
+				.with_url(url)
+				.with_devtools(true)
+				.with_back_forward_navigation_gestures(true)
+				// After a click in the sidebar or a pane, chrome_win is key;
+				// without this the first click on the page only makes
+				// browser_win key again and is swallowed.
+				.with_accept_first_mouse(true)
+				.with_bounds(bounds)
+				.with_on_web_content_process_terminate_handler(move || {
+					let _ = p9.send_event(AppEvent::WebContentTerminated(tab_id));
+				})
+				// Tabs are created hidden and focused explicitly once shown. A
+				// focused child WebView makes wry activate the app, which pulls
+				// octoweb in front of the user's app whenever an agent opens or
+				// wakes a background tab, and hands the keyboard to chrome_win.
+				.with_focused(false)
+				// Throttle JS timers/rAF on hidden tabs (macOS 14+, no-op on older).
+				// Suspend would also pause page loads in hidden webviews — new tabs
+				// spawn hidden and load before the deferred swap, so Suspend stalls
+				// exactly that pipeline (slow/never PageLoadStarted).
+				.with_background_throttling(BackgroundThrottlingPolicy::Throttle)
+				// Plain Safari UA so sites serve optimised WebKit assets. No product
+				// token of our own: a trailing unknown token is what tips fingerprinting
+				// bot checks (Hetzner's HeRay reads `navigator` and re-challenges
+				// forever when it does not like what it sees) into treating us as a bot.
+				.with_user_agent(macos::SAFARI_USER_AGENT.as_str())
+				// Single merged script: page stats + favicon + URL tracking +
+				// media tracking + find-in-page. One JSC compile pass instead of five.
+				.with_initialization_script(webview_utils::COMBINED_SCRIPT)
+				// Embedded players (YouTube in Google results) play inside
+				// iframes that the main-frame-only script never sees.
+				.with_initialization_script_for_main_only(webview_utils::SUBFRAME_MEDIA_SCRIPT, false)
+				// Intercept navigation to external URL schemes (tg://, figma://, mailto:, etc.)
+				// and hand them off to macOS instead of loading them in the WebView.
+				.with_navigation_handler(move |nav_url: String| {
+					// A calendar feed link: offer to subscribe here (spec 002 SUB-3).
+					if is_webcal(&nav_url) {
+						let _ = p8.send_event(AppEvent::CalendarSubscribeLink(nav_url));
+						return false;
+					}
+					if url::is_external_scheme(&nav_url) {
+						macos::open_external_url(&nav_url);
+						return false; // prevent WebView from navigating
+					}
+					true
+				})
+				.with_ipc_handler(move |msg| {
+					if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg.body()) {
+						match v["type"].as_str() {
+							Some("favicon") => {
+								if let (Some(domain), Some(data)) = (v["domain"].as_str(), v["data"].as_str()) {
+									let _ = p3.send_event(AppEvent::FaviconFetched(
+										tab_id,
+										domain.to_string(),
+										data.to_string(),
+									));
+								}
+							}
+							Some("navigation_error") => {
+								if let Some(url) = v["url"].as_str() {
+									let error = v["error"].as_str().unwrap_or("").to_string();
+									let _ = p3.send_event(AppEvent::NavigationError(tab_id, url.to_string(), error));
+								}
+							}
+							Some("error_retry") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::InternalPageIpc(
+										tab_id,
+										InternalPageAction::Navigate(url.to_string()),
+									));
+								}
+							}
+							Some("copy_text") => {
+								if let Some(text) = v["text"].as_str() {
+									let _ = p3.send_event(AppEvent::InternalPageIpc(
+										tab_id,
+										InternalPageAction::CopyText(text.to_string()),
+									));
+								}
+							}
+							Some("newtab_navigate") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::InternalPageIpc(
+										tab_id,
+										InternalPageAction::Navigate(url.to_string()),
+									));
+								}
+							}
+							Some("later_open") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::InternalPageIpc(
+										tab_id,
+										InternalPageAction::LaterOpen(url.to_string()),
+									));
+								}
+							}
+							Some("later_remove") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::InternalPageIpc(
+										tab_id,
+										InternalPageAction::LaterRemove(url.to_string()),
+									));
+								}
+							}
+							Some(t @ ("media:playing" | "media:paused")) => {
+								// Only subframes tag their reports; the top document is "top".
+								let frame = v["frame"].as_str().unwrap_or("top").to_string();
+								let _ = p3.send_event(AppEvent::MediaPlaying(tab_id, frame, t == "media:playing"));
+							}
+							Some("media:reset") => {
+								let _ = p3.send_event(AppEvent::MediaReset(tab_id));
+							}
+							Some("quickslot_open") => {
+								if let Some(slot) = v["slot"].as_u64() {
+									if slot < 10 {
+										let _ = p3.send_event(AppEvent::InternalPageIpc(
+											tab_id,
+											InternalPageAction::QuickSlotOpen(slot as usize),
+										));
+									} else {
+										tracing::warn!(slot, "ignoring out-of-range quickslot_open IPC");
+									}
+								}
+							}
+							Some("quickslot_save") => {
+								if let Some(slot) = v["slot"].as_u64() {
+									if slot < 10 {
+										let _ = p3.send_event(AppEvent::InternalPageIpc(
+											tab_id,
+											InternalPageAction::QuickSlotSave(slot as usize),
+										));
+									} else {
+										tracing::warn!(slot, "ignoring out-of-range quickslot_save IPC");
+									}
+								}
+							}
+							Some("quickslot_save_url") => {
+								if let (Some(slot), Some(url)) = (v["slot"].as_u64(), v["url"].as_str()) {
+									if slot < 10 {
+										let _ = p3.send_event(AppEvent::InternalPageIpc(
+											tab_id,
+											InternalPageAction::QuickSlotSaveUrl(slot as usize, url.to_string()),
+										));
+									} else {
+										tracing::warn!(slot, "ignoring out-of-range quickslot_save_url IPC");
+									}
+								}
+							}
+							Some("quickslot_remove") => {
+								if let Some(slot) = v["slot"].as_u64() {
+									if slot < 10 {
+										let _ = p3.send_event(AppEvent::InternalPageIpc(
+											tab_id,
+											InternalPageAction::QuickSlotRemove(slot as usize),
+										));
+									} else {
+										tracing::warn!(slot, "ignoring out-of-range quickslot_remove IPC");
+									}
+								}
+							}
+							Some("page_info") => {
+								let size = v["size"].as_u64().unwrap_or(0);
+								let time = v["time"].as_u64().unwrap_or(0);
+								let _ = p3.send_event(AppEvent::PageInfo(tab_id, size, time));
+							}
+							Some("find_count") => {
+								let current = v["current"].as_u64().unwrap_or(0) as usize;
+								let total = v["total"].as_u64().unwrap_or(0) as usize;
+								let _ = p3.send_event(AppEvent::FindCount(current, total));
+							}
+							Some("inline_edit_ready") => {
+								let text = v["text"].as_str().unwrap_or("").to_string();
+								// x/y may be null when the page had no real
+								// selection / no focused editable — host then
+								// picks a sensible default anchor.
+								let pos = match (v["x"].as_f64(), v["y"].as_f64()) {
+									(Some(x), Some(y)) => Some((x, y)),
+									_ => None,
+								};
+								let _ = p3.send_event(AppEvent::InlineEditReady(text, pos));
+							}
+							// Same-document navigation (SPA pushState/replaceState/popstate).
+							// Reuses BrowserUrlChanged so the address bar + tab history update
+							// exactly as they do for full page loads.
+							Some("url_changed") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::BrowserUrlChanged(tab_id, url.to_string()));
+								}
+							}
+							// SPA title change — MutationObserver + setter intercept in COMBINED_SCRIPT
+							Some("title_changed") => {
+								if let Some(title) = v["title"].as_str() {
+									let _ = p3.send_event(AppEvent::TitleChanged(tab_id, title.to_string()));
+								}
+							}
+							Some("selection_text") => {
+								let text = v["text"].as_str().unwrap_or("").to_string();
+								let purpose = v["purpose"].as_str().unwrap_or("ask").to_string();
+								let page = v["page"].as_bool().unwrap_or(false);
+								let _ = p3.send_event(AppEvent::SelectionCaptured(tab_id, text, purpose, page));
+							}
+							Some("page_text") => {
+								if let Some(text) = v["text"].as_str() {
+									let _ = p3.send_event(AppEvent::PageText(tab_id, text.to_string()));
+								}
+							}
+							Some("open_new_tab") => {
+								if let Some(url) = v["url"].as_str() {
+									let _ = p3.send_event(AppEvent::OpenInNewTab(url.to_string(), Some(tab_id)));
+								}
+							}
+							_ => {}
+						}
+					}
+				})
+				.with_on_page_load_handler(move |event, url| {
+					use wry::PageLoadEvent;
+					let url = url.to_string();
+					match event {
+						PageLoadEvent::Started => {
+							let _ = p1.send_event(AppEvent::BrowserUrlChanged(tab_id, url));
+							let _ = p1.send_event(AppEvent::PageLoadStarted(tab_id));
+						}
+						PageLoadEvent::Finished => {
+							let _ = p1.send_event(AppEvent::PageLoadFinished(tab_id));
+						}
+					}
+				})
+				.with_document_title_changed_handler(move |title| {
+					let _ = p2.send_event(AppEvent::TitleChanged(tab_id, title));
+				})
+				.with_new_window_req_handler(move |url, features| {
+					if features.size.is_some() {
+						// Popup with explicit dimensions (OAuth, login flows) —
+						// allow wry to create a real window so window.opener is preserved.
+						wry::NewWindowResponse::Allow
+					} else {
+						// Regular window.open() without dimensions — open in a new tab.
+						// <a target="_blank"> clicks are already intercepted by the JS
+						// listener in COMBINED_SCRIPT, but window.open() calls bypass
+						// that listener and arrive here.
+						let _ = p4.send_event(AppEvent::OpenInNewTab(url, Some(tab_id)));
+						wry::NewWindowResponse::Deny
+					}
+				})
+				.with_download_started_handler(move |url, path| {
+					// wry already resolved the destination (~/Downloads + the server's
+					// suggested filename); fall back to the URL's last segment.
+					let filename = path
+						.file_name()
+						.map(|n| n.to_string_lossy().into_owned())
+						.filter(|s| !s.is_empty())
+						.unwrap_or_else(|| {
+							url.rsplit('/')
+								.next()
+								.and_then(|s| s.split('?').next())
+								.filter(|s| !s.is_empty())
+								.unwrap_or("file")
+								.to_string()
+						});
+					tab_nav::note_download(tab_id, &filename);
+					let _ = p5.send_event(AppEvent::DownloadStarted(tab_id, filename));
+					true // allow the download
+				})
+				.with_download_completed_handler(move |_url, path, success| {
+					let (filename, saved_path) = match path {
+						Some(path) => (
+							path.file_name()
+								.map(|name| name.to_string_lossy().into_owned())
+								.unwrap_or_default(),
+							Some(path.to_string_lossy().into_owned()),
+						),
+						None => (String::new(), None),
+					};
+					let _ = p6.send_event(AppEvent::DownloadCompleted(filename, saved_path, success));
+				});
 			// Per-workspace cookie/localStorage/cache isolation. `None` (the
 			// default workspace) omits the call entirely — WebKit falls back
 			// to its default persistent data store.
