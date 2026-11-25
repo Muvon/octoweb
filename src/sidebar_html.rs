@@ -1153,6 +1153,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   /* ── Markdown content inside agent bubbles ──────────────────────────────── */
   .msg.agent .msg-bubble p { margin: 0 0 8px; }
   .msg.agent .msg-bubble p:last-child { margin-bottom: 0; }
+  /* Markdown images: fit the bubble, keep aspect ratio, small images stay native size */
+  .msg.agent .msg-bubble img {
+    max-width: 100%;
+    height: auto;
+  }
 
   .msg.agent .msg-bubble h1,
   .msg.agent .msg-bubble h2,
@@ -1973,6 +1978,31 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* A code step's Script / Output fold under the rows of calls it made */
+  .tool-detail summary.tool-detail-title { cursor: pointer; list-style: none; user-select: none; }
+  .tool-detail summary.tool-detail-title::-webkit-details-marker { display: none; }
+  .tool-detail summary.tool-detail-title::before {
+    content: '▸';
+    display: inline-block;
+    margin-right: 4px;
+    color: var(--text-tertiary);
+    transition: transform 0.15s ease;
+  }
+  .tool-detail details[open] > summary.tool-detail-title::before { transform: rotate(90deg); }
+  .tool-call {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+    font-size: 10px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+  .tool-call-arrow { color: var(--text-tertiary); }
+  .tool-call-args { min-width: 0; color: var(--text-tertiary); word-break: break-word; }
+  .tool-call-mark { margin-left: auto; display: inline-flex; align-items: center; color: var(--ok); }
+  .tool-call.failed .tool-call-mark { color: var(--error-text); }
+  .tool-call.denied .tool-call-mark { color: var(--warn); }
 
   /* ── Steps group — quiet inline disclosure while collapsed; becomes a
      floating glass capsule only when expanded ──────────────────────────── */
@@ -5591,35 +5621,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (s && runId && typeof input.prompt === 'string') s.tapRunPrompts.set(runId, input.prompt);
   }
 
-  function formatJson(val) {
-    if (val === null || val === undefined) return null;
-    try { return JSON.stringify(val, null, 2); } catch(e) { return String(val); }
-  }
-
-  function renderToolDetail(t) {
-    let html = '';
-    if (t.locations && t.locations.length > 0) {
-      html += '<div class="tool-detail-title">Locations</div>';
-      for (const l of t.locations) html += '<div class="tool-loc">' + escapeHtml(l) + '</div>';
-    }
-    const inputJson = formatJson(t.rawInput);
-    if (inputJson) html += '<div class="tool-detail-title">Input</div><pre>' + escapeHtml(inputJson) + '</pre>';
-    const outputJson = formatJson(t.rawOutput);
-    if (outputJson) html += '<div class="tool-detail-title">Output</div><pre>' + escapeHtml(outputJson) + '</pre>';
-    return html || '<div class="tool-detail-title">No details</div>';
-  }
-
-  function fillToolDetail(detail, t) {
-    detail.innerHTML = renderToolDetail(t);
-    mountTapRun(detail, t);
-  }
-
-  // Toggle the inline detail under a tool row. Re-renders on every open so
-  // late-arriving output on live rows is always current.
-  function toggleToolDetail(item, detail, t) {
-    const open = item.classList.toggle('expanded');
-    if (open) fillToolDetail(detail, t);
-  }
+  /* TOOL_DETAIL_JS */
 
   const CHEVRON_SVG = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none"><path d="M2.5 1l3 3-3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
@@ -5736,7 +5738,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (sid === activeSid) scrollToBottom();
   };
 
-  window.__toolUpdate = function(sid, id, title, status, rawOutput) {
+  // `scriptCalls` is the server's own summary of the calls a `code` script
+  // made, or absent when it sends none.
+  window.__toolUpdate = function(sid, id, title, status, rawOutput, scriptCalls) {
     const s = sessions.get(sid);
     if (!s) return;
     if (s.suppressedToolIds && s.suppressedToolIds.has(id)) return;
@@ -5749,6 +5753,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     }
     if (rawOutput !== undefined && rawOutput !== null) {
       d.rawOutput = rawOutput;
+    }
+    if (Array.isArray(scriptCalls)) {
+      d.scriptCalls = scriptCalls;
     }
     registerTapRunPrompt(s, d.toolName, d.rawInput, d.rawOutput);
     bindTapRow(t.el, d);
@@ -5986,15 +5993,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       const cmdObj = tryParseCommandJson(text);
       bubble.innerHTML = cmdObj ? renderCommandOutput(cmdObj) : renderMd(text);
       // Persisted snake_case tool records → live detail shape.
-      const tools = Array.isArray(m.tools) ? m.tools.map(t => ({
-        kind: t.kind,
-        title: t.title || '',
-        status: t.status,
-        duration: t.duration_ms || 0,
-        rawInput: t.raw_input != null ? t.raw_input : null,
-        locations: Array.isArray(t.locations) ? t.locations : [],
-        rawOutput: t.raw_output != null ? t.raw_output : null
-      })) : [];
+      const tools = Array.isArray(m.tools) ? m.tools.map(restoredTool) : [];
       for (const t of tools) registerTapRunPrompt(s, t.title, t.rawInput, t.rawOutput);
       finishAgentBubble(s, bubble, text, tools.length, tools, m.turn_ms || 0, m.thinking);
       if (m.usage) appendTurnFooter(bubble.closest('.msg'), m.usage, m.turn_ms || 0);
@@ -8093,6 +8092,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 </html>"#.replace("/*@@THEME@@*/", crate::theme::CSS)
         .replace("/* A2UI_CORE_JS */", crate::a2ui_js::CORE)
         .replace("/* SPECIALIST_JS */", include_str!("specialist.js"))
+        .replace("/* TOOL_DETAIL_JS */", include_str!("tool_detail.js"))
         .replace("/* PROMPT_HISTORY_JS */", prompt_history_js)
         .replace("/* KEYBINDINGS_JSON */", &keybindings_json)
         .replace("/* MAX_SESSIONS */", &crate::MAX_SESSIONS.to_string())
@@ -8125,6 +8125,28 @@ mod tests {
 			out.status.success(),
 			"sidebar script does not parse:\n{}",
 			String::from_utf8_lossy(&out.stderr),
+		);
+	}
+
+	/// The tool-detail renderer, spliced from `tool_detail.js`: the `code` step
+	/// as today's server sends it, the same step with the calls its script made,
+	/// and the generic card every other tool keeps — live and restored alike.
+	#[test]
+	fn code_step_detail_renders_the_same_live_and_restored() {
+		let html = super::html(50, false);
+		assert!(!html.contains("/* TOOL_DETAIL_JS */"), "marker not replaced");
+		let source = format!(
+			"{}\ncheckToolDetail({});",
+			include_str!("tool_detail_test.js"),
+			serde_json::to_string(&html).unwrap(),
+		);
+		let Some(out) = crate::a2ui_js::run_node("tool_detail", &source, &[]) else {
+			return;
+		};
+		assert!(
+			out.status.success(),
+			"tool detail failed:\n{}",
+			String::from_utf8_lossy(&out.stderr)
 		);
 	}
 

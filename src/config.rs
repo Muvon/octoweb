@@ -286,6 +286,23 @@ pub struct AcpToolRecord {
 	pub locations: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub raw_output: Option<serde_json::Value>,
+	/// For a `code` call: the tool calls its script made, in call order, as
+	/// summary rows. Absent when the server reported none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub script_calls: Option<Vec<ScriptCallSummary>>,
+}
+
+/// One tool call a `code` script made, as the sidebar's step shows it: the
+/// call and how it went. Octomind's `ScriptCall` without the child tool's
+/// output — a step's `Output` is what the script printed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptCallSummary {
+	pub server: String,
+	pub tool: String,
+	pub arguments: serde_json::Value,
+	pub error: bool,
+	#[serde(default)]
+	pub denied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

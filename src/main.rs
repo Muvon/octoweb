@@ -4966,8 +4966,10 @@ fn main() {
                             .as_ref()
                             .and_then(|v| serde_json::to_string(v).ok())
                             .unwrap_or_else(|| "null".to_string());
+                        let script_calls_json = serde_json::to_string(&rec.script_calls)
+                            .unwrap_or_else(|_| "null".to_string());
                         let _ = sidebar_wv.evaluate_script(&format!(
-                            "window.__toolUpdate && window.__toolUpdate({sid},`{eid}`,``,`{estatus}`,{raw_output_json})"
+                            "window.__toolUpdate && window.__toolUpdate({sid},`{eid}`,``,`{estatus}`,{raw_output_json},{script_calls_json})"
                         ));
                     }
                 }
@@ -5908,6 +5910,7 @@ fn main() {
                                     raw_input: raw_input.as_ref().map(cap_tool_json),
                                     locations: locations.clone(),
                                     raw_output: None,
+                                    script_calls: None,
                                 });
                             }
                         }
@@ -5923,17 +5926,19 @@ fn main() {
                             "window.__toolStart && window.__toolStart({sid},`{eid}`,`{etitle}`,`{ekind}`,{raw_input_json},{locations_json})"
                         ));
                     }
-                    agent::AgentEvent::ToolUpdate { id, title, status, raw_output } => {
+                    agent::AgentEvent::ToolUpdate { id, title, status, raw_output, script_calls } => {
+                        let script_call_rows = script_call_summaries(script_calls.as_deref());
                         if let Some(s) = workspace_manager.at_mut(ws_idx).acp_sessions.iter_mut().find(|s| s.id == sid) {
                             if let Some(&(idx, started)) = s.tool_starts.get(&id) {
                                 if let Some(rec) = s.tool_buf.get_mut(idx) {
-                                    if let Some(t) = title.as_deref() {
-                                        if !t.is_empty() {
-                                            rec.title = t.to_string();
-                                        }
-                                    }
+                                    rec.title = persisted_tool_title(&rec.title, title.as_deref(), &status);
                                     if let Some(o) = raw_output.as_ref() {
                                         rec.raw_output = Some(cap_tool_json(o));
+                                    }
+                                    // A progress message reports no calls; it must not wipe the
+                                    // rows the result already delivered.
+                                    if !script_call_rows.is_empty() {
+                                        rec.script_calls = Some(script_call_rows.clone());
                                     }
                                     if (status == "completed" || status == "failed") && rec.status == "running" {
                                         rec.status = status.clone();
@@ -5952,8 +5957,14 @@ fn main() {
                             .as_ref()
                             .and_then(|v| serde_json::to_string(&cap_tool_json(v)).ok())
                             .unwrap_or_else(|| "null".to_string());
+                        // A message without `script_calls` says nothing about the calls: sent as
+                        // null, it leaves the live rows as they are — `[]` would wipe them.
+                        let script_calls_json = match &script_calls {
+                            Some(_) => serde_json::to_string(&script_call_rows).unwrap_or_else(|_| "[]".to_string()),
+                            None => "null".to_string(),
+                        };
                         let _ = sidebar_wv.evaluate_script(&format!(
-                            "window.__toolUpdate && window.__toolUpdate({sid},`{eid}`,`{etitle}`,`{estatus}`,{raw_output_json})"
+                            "window.__toolUpdate && window.__toolUpdate({sid},`{eid}`,`{etitle}`,`{estatus}`,{raw_output_json},{script_calls_json})"
                         ));
                     }
                     agent::AgentEvent::AvailableCommands(commands) => {
@@ -13958,6 +13969,48 @@ fn acp_messages_snapshot(s: &AcpSession, max_msgs: usize) -> Vec<config::AcpMess
 /// fetches can be megabytes and would bloat every acp_history.json save.
 const ACP_TOOL_JSON_CAP: usize = 8 * 1024;
 
+/// The title a persisted tool record keeps after an update. A progress
+/// message (no status) only retitles the live row: the record must keep the
+/// tool's own name, or a `code` step interrupted mid-run would restore as a
+/// generic one. A result may carry the tool's final name; an absent or blank
+/// title changes nothing.
+fn persisted_tool_title(record_title: &str, update_title: Option<&str>, status: &str) -> String {
+	match update_title {
+		Some(t) if !status.is_empty() && !t.is_empty() => t.to_string(),
+		_ => record_title.to_string(),
+	}
+}
+
+/// Calls one `code` step keeps rows for. The rest are left out whole rather
+/// than half-described; the step's Script and Output stay complete.
+const SCRIPT_CALLS_CAP: usize = 50;
+
+/// The sidebar's rows for the calls a `code` script made: which tool, with
+/// what arguments, and how it went. Only the fields a row shows survive — the
+/// child tool's output does not — and arguments take the same cap as any
+/// other tool payload. An entry missing what its row is built from is dropped,
+/// not guessed at.
+fn script_call_summaries(calls: Option<&[serde_json::Value]>) -> Vec<config::ScriptCallSummary> {
+	let denied = |c: &serde_json::Value| match c.get("denied") {
+		None | Some(serde_json::Value::Null) => Some(false),
+		Some(v) => v.as_bool(),
+	};
+	calls
+		.unwrap_or(&[])
+		.iter()
+		.filter_map(|c| {
+			Some(config::ScriptCallSummary {
+				server: c.get("server")?.as_str()?.to_string(),
+				tool: c.get("tool")?.as_str()?.to_string(),
+				arguments: cap_tool_json(c.get("arguments").unwrap_or(&serde_json::Value::Null)),
+				error: c.get("error")?.as_bool()?,
+				denied: denied(c)?,
+			})
+		})
+		.take(SCRIPT_CALLS_CAP)
+		.collect()
+}
+
 /// Longest single string kept inside a capped tool payload. Small enough that
 /// several fields still fit under `ACP_TOOL_JSON_CAP` together.
 const TOOL_STRING_LEAF_CAP: usize = 2 * 1024;
@@ -15409,10 +15462,120 @@ mod keybinding_dispatch_tests {
 		);
 	}
 }
-
 #[cfg(test)]
 mod tool_payload_tests {
-	use super::{cap_tool_json, ACP_TOOL_JSON_CAP};
+	use super::{cap_tool_json, persisted_tool_title, script_call_summaries, ACP_TOOL_JSON_CAP, SCRIPT_CALLS_CAP};
+	use crate::config::{AcpToolRecord, ScriptCallSummary};
+	use serde_json::json;
+
+	#[test]
+	fn a_progress_title_never_reaches_the_persisted_record() {
+		// A running `code` row retitled by a progress message, then interrupted:
+		// the record must still say `code`, or a restore renders a generic step.
+		assert_eq!(persisted_tool_title("code", Some("[core] working"), ""), "code");
+		assert_eq!(persisted_tool_title("code", None, ""), "code");
+		// A result carries the tool's final name; a blank one keeps the old.
+		assert_eq!(persisted_tool_title("code", Some("code"), "completed"), "code");
+		assert_eq!(persisted_tool_title("searh", Some("search"), "completed"), "search");
+		assert_eq!(persisted_tool_title("search", Some(""), "failed"), "search");
+		assert_eq!(persisted_tool_title("search", None, "failed"), "search");
+	}
+
+	#[test]
+	fn script_calls_become_rows_without_the_child_output() {
+		let calls = script_call_summaries(Some(&[
+			json!({ "id": "c:1", "server": "core", "tool": "read", "arguments": { "path": "a.rs" }, "output": "file body", "error": false }),
+			json!({ "server": "github", "tool": "search", "arguments": { "q": "x" }, "output": "boom", "error": true }),
+			json!({ "server": "core", "tool": "write", "arguments": {}, "output": "guardrail", "error": true, "denied": true }),
+		]));
+		assert_eq!(
+			calls,
+			vec![
+				ScriptCallSummary {
+					server: "core".into(),
+					tool: "read".into(),
+					arguments: json!({ "path": "a.rs" }),
+					error: false,
+					denied: false,
+				},
+				ScriptCallSummary {
+					server: "github".into(),
+					tool: "search".into(),
+					arguments: json!({ "q": "x" }),
+					error: true,
+					denied: false,
+				},
+				ScriptCallSummary {
+					server: "core".into(),
+					tool: "write".into(),
+					arguments: json!({}),
+					error: true,
+					denied: true,
+				},
+			]
+		);
+	}
+
+	#[test]
+	fn absent_or_malformed_script_calls_report_nothing() {
+		// Today's server sends no field at all.
+		assert!(script_call_summaries(None).is_empty());
+		// An entry without what its row is built from is not guessed at.
+		assert!(script_call_summaries(Some(&[
+			json!({ "server": "core", "tool": "read", "arguments": {} }),
+			json!({ "server": "core", "tool": "read", "arguments": {}, "error": "no" }),
+			json!({ "tool": "read", "arguments": {}, "error": false }),
+			json!({ "server": "core", "tool": "read", "arguments": {}, "error": false, "denied": "yes" }),
+			json!("not a call"),
+		]))
+		.is_empty());
+	}
+
+	#[test]
+	fn script_calls_are_capped_in_count_and_in_argument_size() {
+		let calls: Vec<serde_json::Value> = (0..SCRIPT_CALLS_CAP + 20)
+			.map(|i| json!({ "server": "core", "tool": "read", "arguments": { "i": i }, "error": false }))
+			.collect();
+		assert_eq!(script_call_summaries(Some(&calls)).len(), SCRIPT_CALLS_CAP);
+
+		let big = json!({ "server": "core", "tool": "write", "arguments": { "path": "a", "content": "x".repeat(ACP_TOOL_JSON_CAP * 2) }, "error": false });
+		let call = &script_call_summaries(Some(&[big]))[0];
+		assert_eq!(call.arguments["path"], json!("a"));
+		assert!(
+			call.arguments["content"]
+				.as_str()
+				.is_some_and(|c| c.ends_with(" … (truncated)")),
+			"a child argument takes the same cap as any tool payload"
+		);
+		assert!(serde_json::to_string(&call.arguments).unwrap().len() <= ACP_TOOL_JSON_CAP);
+	}
+
+	#[test]
+	fn a_tool_record_keeps_its_call_rows_across_a_save_and_an_old_one_still_loads() {
+		let record = AcpToolRecord {
+			kind: "core".into(),
+			title: "code".into(),
+			status: "completed".into(),
+			duration_ms: 12,
+			raw_input: Some(json!({ "script": "print(1)" })),
+			locations: vec![],
+			raw_output: Some(json!("1")),
+			script_calls: Some(script_call_summaries(Some(&[
+				json!({ "server": "core", "tool": "read", "arguments": { "path": "a" }, "output": "body", "error": false }),
+			]))),
+		};
+		let saved = serde_json::to_string(&record).unwrap();
+		let loaded: AcpToolRecord = serde_json::from_str(&saved).unwrap();
+		assert_eq!(loaded.script_calls, record.script_calls);
+		assert!(!saved.contains("body"), "the child tool's output is not persisted");
+
+		// A record written before the field existed.
+		let old: AcpToolRecord = serde_json::from_str(
+			r#"{"kind":"core","title":"code","status":"completed","duration_ms":12,"raw_input":{"script":"print(1)"}}"#,
+		)
+		.unwrap();
+		assert_eq!(old.script_calls, None);
+	}
 
 	#[test]
 	fn small_payloads_pass_through_unchanged() {

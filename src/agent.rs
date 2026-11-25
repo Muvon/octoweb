@@ -101,12 +101,17 @@ pub enum AgentEvent {
 		raw_input: Option<serde_json::Value>,
 		locations: Vec<String>,
 	},
-	/// An existing tool call was updated (id, optional new title, status, raw_output).
+	/// An existing tool call was updated (id, optional new title, status,
+	/// raw_output, and for a `code` call the calls its script made).
 	ToolUpdate {
 		id: String,
 		title: Option<String>,
 		status: String,
 		raw_output: Option<serde_json::Value>,
+		/// `tool_result.script_calls`, as sent. Optional on the wire and not
+		/// sent by the shipped server: `None` unless the frame carries an
+		/// array. Projected into rows by the main loop.
+		script_calls: Option<Vec<serde_json::Value>>,
 	},
 	/// Our prompt's turn finished.
 	Done,
@@ -1112,6 +1117,7 @@ where
 						serde_json::from_str(content)
 							.unwrap_or_else(|_| serde_json::Value::String(content.to_string())),
 					),
+					script_calls: value["script_calls"].as_array().cloned(),
 				});
 			}
 			// Liveness of a running tool call, shown as its title.
@@ -1126,6 +1132,7 @@ where
 						)),
 						status: String::new(),
 						raw_output: None,
+						script_calls: None,
 					});
 				}
 			}
