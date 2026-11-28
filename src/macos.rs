@@ -788,17 +788,16 @@ pub fn register_octomind_tap(tap_name: &str) {
 	}
 }
 
-/// Every agent tag octomind can resolve with its title: full tags
-/// (`category:variant`) and bare domains (`category`). A domain is listed when
-/// the tap has `agents/<category>/chief.toml`, the agent `octomind run <category>`
-/// starts, and takes that manifest's title; domains sort first, then full tags,
-/// each alphabetically. Feeds the sidebar's new-session tag autocomplete.
+/// Every agent octomind can resolve, as (tag, title). Each directory of a tap's
+/// `agents/` is a namespace: its `default.toml` is the base agent `<ns>` and
+/// every other `<variant>.toml` is the agent `<ns>:<variant>`. Base agents sort
+/// first, then variants, each by tag; the title is the manifest's `# Title:`
+/// header. Feeds the sidebar's new-session tag autocomplete.
 ///
 /// Scanned off disk because octomind has no "list agents" command. Resolution
 /// is first-tap-wins, so `taps.toml` order is honoured and later duplicates are
 /// dropped; the cloned-tap sweep at the end is what surfaces the always-active
-/// built-in tap, which never appears in `taps.toml`. The same rule picks the
-/// first tap's chief for a domain.
+/// built-in tap, which never appears in `taps.toml`.
 pub fn octomind_agents() -> Vec<(String, String)> {
 	let Some(home) = dirs::home_dir() else {
 		return Vec::new();
@@ -827,40 +826,45 @@ pub fn octomind_agents() -> Vec<(String, String)> {
 	scan_agents(&tap_dirs)
 }
 
+/// Manifest file stem of a namespace's base agent.
+const BASE_VARIANT: &str = "default";
+
 fn scan_agents(tap_dirs: &[std::path::PathBuf]) -> Vec<(String, String)> {
 	let read = |dir: std::path::PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
 	let mut seen = std::collections::HashSet::new();
 	let mut agents = Vec::new();
 	for tap in tap_dirs {
-		for category in read(tap.join("agents")) {
-			let name = category.file_name().to_string_lossy().into_owned();
-			for entry in read(category.path()) {
-				// A symlinked manifest is an alias (the name an agent had before a rename):
-				// octomind resolves it by name but never lists it.
-				if entry.file_type().is_ok_and(|file_type| file_type.is_symlink()) {
-					continue;
-				}
+		for namespace in read(tap.join("agents")) {
+			// `DirEntry::file_type` does not follow links: a symlinked namespace or
+			// manifest is not an agent, as octomind reads taps.
+			if !namespace.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+				continue;
+			}
+			let ns = namespace.file_name().to_string_lossy().into_owned();
+			for entry in read(namespace.path()) {
 				let path = entry.path();
-				if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+				if !entry.file_type().is_ok_and(|file_type| file_type.is_file())
+					|| path.extension().and_then(|e| e.to_str()) != Some("toml")
+				{
 					continue;
 				}
 				let Some(variant) = path.file_stem().and_then(|s| s.to_str()) else {
 					continue;
 				};
-				let tag = format!("{name}:{variant}");
+				let tag = if variant == BASE_VARIANT {
+					ns.clone()
+				} else {
+					format!("{ns}:{variant}")
+				};
 				if !seen.insert(tag.clone()) {
 					continue;
 				}
-				// Agent TOMLs carry their title in a header comment.
 				let text = std::fs::read_to_string(&path).unwrap_or_default();
 				let title = text
 					.lines()
 					.take(8)
 					.find_map(|l| l.strip_prefix("# Title:").map(|t| t.trim().to_string()))
 					.unwrap_or_default();
-				if variant == "chief" && seen.insert(name.clone()) {
-					agents.push((name.clone(), title.clone()));
-				}
 				agents.push((tag, title));
 			}
 		}
@@ -994,25 +998,31 @@ mod tests {
 	}
 
 	#[test]
-	fn chief_manifests_add_domains_that_sort_first_and_first_tap_wins() {
+	fn namespaces_list_base_agents_first_and_first_tap_wins() {
 		let base = std::env::temp_dir().join(format!("octoweb-agents-{}", std::process::id()));
-		let manifest = |tap: &str, variant: &str, title: &str| {
-			let dir = base.join(tap).join("agents/developer");
+		let manifest = |tap: &str, ns: &str, variant: &str, title: &str| {
+			let dir = base.join(tap).join("agents").join(ns);
 			std::fs::create_dir_all(&dir).unwrap();
 			std::fs::write(dir.join(format!("{variant}.toml")), format!("# Title: {title}\n")).unwrap();
 		};
-		manifest("one", "chief", "Engineering Orchestrator");
-		manifest("one", "coder", "Coder");
-		manifest("two", "chief", "Other Chief");
-		manifest("two", "general", "General");
-		std::os::unix::fs::symlink("chief.toml", base.join("one/agents/developer/cto.toml")).unwrap();
+		manifest("one", "octoweb", "default", "Octopus");
+		manifest("one", "octoweb", "trend", "Trends");
+		manifest("two", "octoweb", "default", "Other Octopus");
+		manifest("two", "writer", "default", "Writer");
+		// A flat manifest, a skills directory and a symlinked manifest are not agents.
+		std::fs::write(base.join("one/agents/plain.toml"), "# Title: Plain\n").unwrap();
+		std::fs::create_dir_all(base.join("one/agents/octoweb/skills/browser-tasks")).unwrap();
+		std::os::unix::fs::symlink("default.toml", base.join("one/agents/octoweb/chief.toml")).unwrap();
 		let agents = scan_agents(&[base.join("one"), base.join("two")]);
 		std::fs::remove_dir_all(&base).unwrap();
-		let tags: Vec<_> = agents.iter().map(|(t, _)| t.as_str()).collect();
+		let expected = [
+			("octoweb", "Octopus"),
+			("writer", "Writer"),
+			("octoweb:trend", "Trends"),
+		];
 		assert_eq!(
-			tags,
-			["developer", "developer:chief", "developer:coder", "developer:general"]
+			agents,
+			expected.map(|(tag, title)| (tag.to_string(), title.to_string()))
 		);
-		assert_eq!(agents[0].1, "Engineering Orchestrator");
 	}
 }

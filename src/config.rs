@@ -433,9 +433,10 @@ pub fn load_acp_history() -> Option<AcpHistory> {
 	};
 	for workspace in history.workspaces.values_mut() {
 		for snapshot in workspace.sessions.iter_mut().chain(workspace.closed.iter_mut()) {
-			// The agent was renamed from octoweb:assistant to octoweb:chief.
-			if snapshot.tag == "octoweb:assistant" {
-				snapshot.tag = "octoweb:chief".to_string();
+			// The assistant was `octoweb:assistant`, then `octoweb:chief`; it is the
+			// namespace's base agent `octoweb` now.
+			if matches!(snapshot.tag.as_str(), "octoweb:assistant" | "octoweb:chief") {
+				snapshot.tag = "octoweb".to_string();
 			}
 		}
 	}
