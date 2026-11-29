@@ -102,16 +102,12 @@ pub enum AgentEvent {
 		locations: Vec<String>,
 	},
 	/// An existing tool call was updated (id, optional new title, status,
-	/// raw_output, and for a `code` call the calls its script made).
+	/// raw_output).
 	ToolUpdate {
 		id: String,
 		title: Option<String>,
 		status: String,
 		raw_output: Option<serde_json::Value>,
-		/// `tool_result.script_calls`, as sent. Optional on the wire and not
-		/// sent by the shipped server: `None` unless the frame carries an
-		/// array. Projected into rows by the main loop.
-		script_calls: Option<Vec<serde_json::Value>>,
 	},
 	/// Our prompt's turn finished.
 	Done,
@@ -186,6 +182,16 @@ pub struct PromptMessage {
 }
 
 /// A slash command the session accepts, for the UI.
+/// Splits the tool id of a call made by a `code` script into the `code` call's
+/// id and the call's number. The server sends each such call as its own
+/// `tool_use`/`tool_result` pair with the id `<code tool_id>:<n>`, `n` counting
+/// from 1 in the order the script started its calls. `None` for any other id;
+/// the caller still has to check that the first part is a `code` call it knows.
+pub fn script_call_id(tool_id: &str) -> Option<(&str, usize)> {
+	let (code_call_id, number) = tool_id.rsplit_once(':')?;
+	Some((code_call_id, number.parse().ok()?))
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandInfo {
 	pub name: String,
@@ -1117,7 +1123,6 @@ where
 						serde_json::from_str(content)
 							.unwrap_or_else(|_| serde_json::Value::String(content.to_string())),
 					),
-					script_calls: value["script_calls"].as_array().cloned(),
 				});
 			}
 			// Liveness of a running tool call, shown as its title.
@@ -1132,7 +1137,6 @@ where
 						)),
 						status: String::new(),
 						raw_output: None,
-						script_calls: None,
 					});
 				}
 			}
@@ -1465,6 +1469,16 @@ mod tests {
 		assert_eq!(id.len(), 24);
 		assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
 		assert_ne!(id, random_hex());
+	}
+
+	#[test]
+	fn a_script_call_id_names_its_code_call_and_its_number() {
+		assert_eq!(script_call_id("call_abc:3"), Some(("call_abc", 3)));
+		// A `code` call id may itself hold a colon: the number is the last part.
+		assert_eq!(script_call_id("srv:call:12"), Some(("srv:call", 12)));
+		assert_eq!(script_call_id("call_abc"), None);
+		assert_eq!(script_call_id("call_abc:"), None);
+		assert_eq!(script_call_id("call:abc"), None);
 	}
 
 	// ── The session against a scripted stand-in for `octomind server` ──

@@ -287,22 +287,25 @@ pub struct AcpToolRecord {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub raw_output: Option<serde_json::Value>,
 	/// For a `code` call: the tool calls its script made, in call order, as
-	/// summary rows. Absent when the server reported none.
+	/// summary rows. Absent when the script made none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub script_calls: Option<Vec<ScriptCallSummary>>,
 }
 
-/// One tool call a `code` script made, as the sidebar's step shows it: the
-/// call and how it went. Octomind's `ScriptCall` without the child tool's
-/// output — a step's `Output` is what the script printed.
+/// One tool call a `code` script made, as the sidebar shows it under the step:
+/// the call and how it went. The call's own output is left out: a step's
+/// `Output` is what the script printed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScriptCallSummary {
+	/// The call's number in its script: the row's place among the others, and
+	/// how its result finds it. Used only while the turn runs.
+	#[serde(skip)]
+	pub number: usize,
 	pub server: String,
 	pub tool: String,
 	pub arguments: serde_json::Value,
-	pub error: bool,
-	#[serde(default)]
-	pub denied: bool,
+	/// `running`, `completed` or `failed`, as on `AcpToolRecord`.
+	pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

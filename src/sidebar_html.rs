@@ -16,7 +16,7 @@
 ///   window.__appendSpecialist(sid, text)          — injected specialist reply bubble
 ///   window.__appendImage(sid, mime, b64)          — append image to current bubble
 ///   window.__toolStart(sid, id, title, kind, ri, locs, startedMsAgo?) — start tool row
-///   window.__toolUpdate(sid, id, title, status, ro)    — update tool row
+///   window.__toolUpdate(sid, id, title, status, ro, scriptCalls?) — update tool row; `scriptCalls` = a `code` step's call rows
 ///   window.__setThinking(sid, bool, elapsedMs?)   — show/hide activity feed
 ///   window.__appendError(sid, text)               — show an error bubble
 ///   window.__setAvailableCommands(sid, json)      — populate slash-command list
@@ -1814,7 +1814,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     opacity: 0.7;
   }
 
-  /* Tool item = row + inline expandable detail (live feed and steps group) */
+  /* Tool item = row + the calls a `code` script made + inline expandable
+     detail (live feed and steps group) */
   .tool-item { display: flex; flex-direction: column; min-width: 0; }
   .tool-row {
     display: flex;
@@ -1999,6 +2000,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     transition: transform 0.15s ease;
   }
   .tool-detail details[open] > summary.tool-detail-title::before { transform: rotate(90deg); }
+  /* Calls a `code` script made, listed under its row */
+  .tool-calls { margin: 0 5px 2px 28px; min-width: 0; }
+  .tool-calls:empty { display: none; }
   .tool-call {
     display: flex;
     align-items: baseline;
@@ -2012,7 +2016,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .tool-call-args { min-width: 0; color: var(--text-tertiary); word-break: break-word; }
   .tool-call-mark { margin-left: auto; display: inline-flex; align-items: center; color: var(--ok); }
   .tool-call.failed .tool-call-mark { color: var(--error-text); }
-  .tool-call.denied .tool-call-mark { color: var(--warn); }
+  /* Only under a step that is still running: in a finished or restored step
+     a call without a result was interrupted. */
+  .tool-row.running + .tool-calls .tool-call.running .tool-call-arrow { animation: kind-pulse 1.4s ease-in-out infinite; }
 
   /* ── Steps group — quiet inline disclosure while collapsed; becomes a
      floating glass capsule only when expanded ──────────────────────────── */
@@ -5786,10 +5792,14 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       (failed ? '<span class="tool-fail">' + ICON_X_CIRCLE + '</span>'
               : completed ? '<span class="tool-check">' + ICON_CHECK + '</span>' : '');
     bindTapRow(row, t);
+    const calls = document.createElement('div');
+    calls.className = 'tool-calls';
+    calls.innerHTML = renderScriptCalls(t.scriptCalls);
     const detail = document.createElement('div');
     detail.className = 'tool-detail';
     row.addEventListener('click', () => toggleToolDetail(item, detail, t));
     item.appendChild(row);
+    item.appendChild(calls);
     item.appendChild(detail);
     return item;
   }
@@ -5844,23 +5854,27 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     row.appendChild(ttl);
     ttl.insertAdjacentHTML('beforebegin', toolServerHtml(kind));
     row.appendChild(tm);
+    const calls = document.createElement('div');
+    calls.className = 'tool-calls';
     const detail = document.createElement('div');
     detail.className = 'tool-detail';
     row.addEventListener('click', () => toggleToolDetail(item, detail, d));
     bindTapRow(row, d);
     item.appendChild(row);
+    item.appendChild(calls);
     item.appendChild(detail);
     s.thinking.appendChild(item);
     ensureActivityHeader(s);
-    s.toolRows[id] = { el: row, item, detail, startTime: Date.now() - (startedMsAgo || 0), timerEl: tm, finished: false, idx: s.toolDetails.length - 1 };
+    s.toolRows[id] = { el: row, item, calls, detail, startTime: Date.now() - (startedMsAgo || 0), timerEl: tm, finished: false, idx: s.toolDetails.length - 1 };
     s.runningTools++;
     syncActivitySteps(s);
     syncFeed(s);
     if (sid === activeSid) scrollToBottom();
   };
 
-  // `scriptCalls` is the server's own summary of the calls a `code` script
-  // made, or absent when it sends none.
+  // `scriptCalls` is every call a `code` script has made so far, sent again
+  // each time one starts or ends; absent on any other update, which leaves the
+  // rows as they are.
   window.__toolUpdate = function(sid, id, title, status, rawOutput, scriptCalls) {
     const s = sessions.get(sid);
     if (!s) return;
@@ -5877,6 +5891,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     }
     if (Array.isArray(scriptCalls)) {
       d.scriptCalls = scriptCalls;
+      t.calls.innerHTML = renderScriptCalls(scriptCalls);
+      if (sid === activeSid) scrollToBottom();
     }
     registerTapRunPrompt(s, d.toolName, d.rawInput, d.rawOutput);
     bindTapRow(t.el, d);

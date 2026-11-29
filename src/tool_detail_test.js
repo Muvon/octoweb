@@ -5,10 +5,11 @@ const vm = require('node:vm');
 // below spell their expected markup out instead, so this is not its own oracle.
 const escape = text => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 
-// The sidebar's tool-detail renderer: the `code` step as today's server sends
-// it, the same step with the calls its script made, and the generic card every
-// other tool keeps. Runs the functions sliced out of the shipped sidebar HTML,
-// so a marker that stops splicing, or a renamed neighbour, fails here.
+// The sidebar's tool-detail renderer: a `code` step whose script made no
+// calls, the same step with the calls its script made listed under its row, and
+// the generic card every other tool keeps. Runs the functions sliced out of the
+// shipped sidebar HTML, so a marker that stops splicing, or a renamed
+// neighbour, fails here.
 function checkToolDetail(html) {
   class Element {
     constructor() {
@@ -85,12 +86,12 @@ function checkToolDetail(html) {
   function restoredStep(record) {
     const tool = context.restoredTool(JSON.parse(JSON.stringify(record)));
     const item = context.buildGroupItem(tool);
-    const [row, detail] = item.children;
+    const [row, calls, detail] = item.children;
     context.toggleToolDetail(item, detail, tool);
-    return detail.innerHTML;
+    return { calls: calls.innerHTML, detail: detail.innerHTML };
   }
 
-  // ── Today's server: the outer result only ─────────────────────────────────
+  // ── A script that made no calls ────────────────────────────────────────────
   const script = 'const r = await Promise.all([core.read("a.rs"), core.read("b.rs")]);\nfor (const x of r.slice(2)) print(x);';
   const output = '{"path":"a.rs","lines":12}\n{"path":"b.rs","lines":30}';
   const today = liveStep('c1', 'code', { script }, output).detail.innerHTML;
@@ -105,8 +106,8 @@ function checkToolDetail(html) {
   assert.equal(today.match(/<details open>/g).length, 2);
   assert.doesNotMatch(today, /tool-call|Calls</);
   // A restored record of the same step renders identically.
-  assert.equal(restoredStep({ kind: 'core', title: 'code', status: 'completed', duration_ms: 9,
-    raw_input: { script }, raw_output: output }), today);
+  assert.deepEqual(restoredStep({ kind: 'core', title: 'code', status: 'completed', duration_ms: 9,
+    raw_input: { script }, raw_output: output }), { calls: '', detail: today });
 
   // Text stays text.
   const hostile = 'print("<img src=x onerror=\"alert(1)\">") & \' < /script>';
@@ -124,70 +125,57 @@ function checkToolDetail(html) {
   assert.match(running.detail.innerHTML, /Script<\/summary>/);
   assert.doesNotMatch(running.detail.innerHTML, /Output/);
 
-  // ── A server that reports the calls the script made ──────────────────────
-  const calls = [
-    { server: 'core', tool: 'read', arguments: { path: 'a.rs' }, error: false },
-    { server: 'core', tool: 'write', arguments: { path: 'b.rs', content: 'x' }, error: true },
-    { server: 'github', tool: 'issue.create', arguments: {}, error: true, denied: true },
-    { server: 'core', tool: 'edit', arguments: '<img onerror=x>', error: false },
-  ];
-  // A progress message retitles the row; the step is still the `code` call.
-  context.window.__toolStart(1, 'c2', 'code', 'core', { script }, [], 0);
-  const withCalls = session.toolRows.c2;
-  withCalls.item.classList.add('expanded');
-  context.window.__toolUpdate(1, 'c2', '[core] working', 'completed', output, calls);
-  const rows = withCalls.detail.innerHTML;
-  assert.ok(rows.indexOf('Calls') < rows.indexOf('Script'), 'the calls come first');
+  // ── The calls a script makes, sent as each one starts and ends ────────────
   const row = (outcome, name, args, mark) =>
     '<div class="tool-call ' + outcome + '"><span class="tool-call-arrow">▸</span><span class="tool-call-name">' + name +
     '</span><span class="tool-call-args">(' + escape(args) + ')</span><span class="tool-call-mark">' + mark + '</span></div>';
-  assert.ok(rows.includes(row('ok', 'core.read', 'path: "a.rs"', 'check')));
-  assert.ok(rows.includes(row('failed', 'core.write', 'path: "b.rs", content: "x"', 'fail')));
-  assert.ok(rows.includes(row('denied', 'github.issue.create', '', 'denied')));
-  assert.ok(rows.includes(row('ok', 'core.edit', '"<img onerror=x>"', 'check')));
+  const stepsBefore = session.toolDetails.length;
+  context.window.__toolStart(1, 'c2', 'code', 'core', { script }, [], 0);
+  const withCalls = session.toolRows.c2;
+  // The first call starts: its row shows under the step's row, the step closed.
+  context.window.__toolUpdate(1, 'c2', '', '', null,
+    [{ server: 'core', tool: 'read', arguments: { path: 'a.rs' }, status: 'running' }]);
+  assert.equal(withCalls.calls.innerHTML, row('running', 'core.read', 'path: "a.rs"', ''));
+  assert.equal(withCalls.detail.innerHTML, '', 'a closed step renders no detail');
+  assert.equal(session.toolDetails.at(-1).status, 'running', 'rows do not end the step');
+  // More calls, each row saying how its call went; one is still running.
+  const calls = [
+    { server: 'core', tool: 'read', arguments: { path: 'a.rs' }, status: 'completed' },
+    { server: 'core', tool: 'write', arguments: { path: 'b.rs', content: 'x' }, status: 'failed' },
+    { server: 'github', tool: 'issue.create', arguments: {}, status: 'running' },
+    { server: 'core', tool: 'edit', arguments: '<img onerror=x>', status: 'completed' },
+  ];
+  context.window.__toolUpdate(1, 'c2', '', '', null, calls);
+  const rows = withCalls.calls.innerHTML;
+  assert.equal(rows, row('ok', 'core.read', 'path: "a.rs"', 'check') +
+    row('failed', 'core.write', 'path: "b.rs", content: "x"', 'fail') +
+    row('running', 'github.issue.create', '', '') +
+    row('ok', 'core.edit', '"<img onerror=x>"', 'check'));
   assert.doesNotMatch(rows, /<img/);
-  // Rows say how each call went; what it printed is not repeated per call.
-  assert.equal(rows.match(/class="tool-call /g).length, 4);
-  // Script and Output fold away underneath, each open on demand.
-  assert.equal(rows.match(/<details>/g).length, 2);
-  assert.doesNotMatch(rows, /<details open>/);
-  assert.ok(rows.endsWith('<summary class="tool-detail-title">Output</summary><pre>' + escape(output) + '</pre></details>'));
-  assert.equal(restoredStep({ kind: 'core', title: 'code', status: 'completed', duration_ms: 9,
-    raw_input: { script }, raw_output: output, script_calls: calls }), rows);
+  // The calls are rows of the step, not steps.
+  assert.equal(session.toolDetails.length, stepsBefore + 1);
+  // A progress message and the step's result carry no rows: the rows stay.
+  withCalls.item.classList.add('expanded');
+  context.window.__toolUpdate(1, 'c2', '[core] working', '', null);
+  context.window.__toolUpdate(1, 'c2', '', 'completed', output);
+  assert.equal(withCalls.calls.innerHTML, rows);
+  // The detail is the script and what it printed, as for a script without calls.
+  assert.equal(withCalls.detail.innerHTML, today);
+  assert.deepEqual(restoredStep({ kind: 'core', title: 'code', status: 'completed', duration_ms: 9,
+    raw_input: { script }, raw_output: output, script_calls: calls }), { calls: rows, detail: today });
   // A later update keeps what the user folded.
   const [scriptBlock, outputBlock] = withCalls.detail.querySelectorAll('details');
   scriptBlock.open = false; outputBlock.open = true;
   context.window.__toolUpdate(1, 'c2', '[core] still working', '', null);
   const [scriptAgain, outputAgain] = withCalls.detail.querySelectorAll('details');
   assert.equal(scriptAgain.open, false); assert.equal(outputAgain.open, true);
-  // Opened while running — Script open, nothing on record — then the result
-  // brings its calls: the live row takes the calls layout's defaults, exactly
-  // the markup the restored record renders.
-  context.window.__toolStart(1, 'c6', 'code', 'core', { script }, [], 0);
-  const opened = session.toolRows.c6;
-  opened.item.classList.add('expanded');
-  context.window.__toolUpdate(1, 'c6', '[core] working', '', null);
-  assert.match(opened.detail.innerHTML, /^<details open><summary class="tool-detail-title">Script<\/summary>/);
-  assert.doesNotMatch(opened.detail.innerHTML, /Output|tool-call/);
-  context.window.__toolUpdate(1, 'c6', '', 'completed', output, calls);
-  assert.equal(opened.detail.innerHTML, rows);
-  // A message with no call metadata leaves the rows as they are; only the
-  // server's own (empty) list would clear them.
-  const [openedScript, openedOutput] = opened.detail.querySelectorAll('details');
-  openedScript.open = false; openedOutput.open = true;
-  context.window.__toolUpdate(1, 'c6', '[core] working', '', null);
-  context.window.__toolUpdate(1, 'c6', '', 'completed', output, undefined);
-  assert.ok(opened.detail.innerHTML.includes(row('denied', 'github.issue.create', '', 'denied')), 'no metadata keeps the rows');
-  const [keptScript, keptOutput] = opened.detail.querySelectorAll('details');
-  assert.equal(keptScript.open, false); assert.equal(keptOutput.open, true);
-  // Rows that lost their shape are no metadata, not a guess.
-  const shapeless = liveStep('c3', 'code', { script }, output, [{ tool: 'read', error: false }]).detail.innerHTML;
-  assert.equal(shapeless, today);
-  const notAList = liveStep('c4', 'code', { script }, output, 'core.read()').detail.innerHTML;
-  assert.equal(notAList, today);
+  // Rows that lost their shape are no rows, not a guess.
+  assert.equal(liveStep('c3', 'code', { script }, output,
+    [{ tool: 'read', status: 'completed' }, { server: 'core', tool: 'read' }, 'core.read()']).calls.innerHTML, '');
+  assert.equal(liveStep('c4', 'code', { script }, output, 'core.read()').calls.innerHTML, '');
   // Long arguments stay a summary.
   const long = liveStep('c5', 'code', { script }, output,
-    [{ server: 'core', tool: 'write', arguments: { content: 'y'.repeat(1000) }, error: false }]).detail.innerHTML;
+    [{ server: 'core', tool: 'write', arguments: { content: 'y'.repeat(1000) }, status: 'completed' }]).calls.innerHTML;
   assert.ok(long.includes('y'.repeat(390) + ' …'), 'a long argument is cut to a summary');
   assert.ok(!long.includes('y'.repeat(391)));
 
@@ -200,5 +188,5 @@ function checkToolDetail(html) {
   const noScript = liveStep('g2', 'code', { file: 'a.rs' }, output).detail.innerHTML;
   assert.match(noScript, /Input<\/div>/);
   assert.match(restoredStep({ kind: 'core', title: 'write', status: 'failed', duration_ms: 1,
-    raw_input: { path: 'a.rs' }, raw_output: 'nope' }), /Input<\/div>/);
+    raw_input: { path: 'a.rs' }, raw_output: 'nope' }).detail, /Input<\/div>/);
 }

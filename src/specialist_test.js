@@ -60,7 +60,7 @@ function specialistFixture(html, source) {
     rawInput: JSON.stringify({ action: 'run', session: run.run_id, prompt: 'p' }), rawOutput: null };
   const item = context.buildGroupItem(tool);
   s.container.appendChild(item);
-  const [row, detail] = item.children;
+  const [row, , detail] = item.children;
   context.window.__updateRun(1, { kind: 'snapshot', run }, []);
   context.toggleToolDetail(item, detail, tool);
   const tapRuns = vm.runInContext('tapRuns', context);
@@ -115,7 +115,7 @@ function checkSpecialist(html, source) {
   assert.equal(content.children[0].innerHTML, 'replayed');
   // Other steps never carry a log.
   const plain = { ...tool, title: 'read', toolName: 'read' };
-  const [plainRow, plainDetail] = context.buildGroupItem(plain).children;
+  const [plainRow, , plainDetail] = context.buildGroupItem(plain).children;
   context.toggleToolDetail(plainRow.parent, plainDetail, plain);
   assert.equal(plainRow.dataset.run, undefined);
   assert.equal(plainDetail.children.length, 0);

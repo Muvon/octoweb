@@ -1,6 +1,7 @@
-  // ── Tool detail — the expandable body under a tool row ────────────────────
-  // One renderer for live rows and restored history: both end in
-  // `fillToolDetail`, so a step looks the same the day it ran and after a restart.
+  // ── Tool detail — what a tool row shows beyond its title ────────────────────
+  // The expandable body under a row, and the calls a `code` script made, listed
+  // under its row. One renderer for live rows and restored history, so a step
+  // looks the same the day it ran and after a restart.
 
   function formatJson(val) {
     if (val === null || val === undefined) return null;
@@ -50,36 +51,31 @@
     return text.length > SCRIPT_CALL_ARGS_CAP ? text.slice(0, SCRIPT_CALL_ARGS_CAP) + ' …' : text;
   }
 
-  // One row per call the script made, exactly as the server reported it —
-  // never inferred from the source or the output. An entry missing what a row
-  // is built from is dropped rather than guessed at.
+  // One row per call a `code` script made, as the server reported each one
+  // when it started and when it ended — never inferred from the source or the
+  // output. A row says which tool, with what, and how it went; a call still
+  // running has no mark yet. An entry missing what a row is built from is
+  // dropped rather than guessed at.
   function renderScriptCalls(calls) {
     if (!Array.isArray(calls)) return '';
     const rows = calls.slice(0, SCRIPT_CALL_ROW_CAP).filter(c => c && typeof c === 'object'
-      && typeof c.server === 'string' && typeof c.tool === 'string' && typeof c.error === 'boolean');
-    if (!rows.length) return '';
-    let html = '<div class="tool-detail-title">Calls</div>';
+      && typeof c.server === 'string' && typeof c.tool === 'string' && typeof c.status === 'string');
+    let html = '';
     for (const c of rows) {
-      const outcome = c.denied === true ? 'denied' : c.error ? 'failed' : 'ok';
+      const outcome = c.status === 'failed' ? 'failed' : c.status === 'completed' ? 'ok' : 'running';
       html += '<div class="tool-call ' + outcome + '"><span class="tool-call-arrow">▸</span>' +
         '<span class="tool-call-name">' + escapeHtml(c.server + '.' + c.tool) + '</span>' +
         '<span class="tool-call-args">(' + escapeHtml(scriptCallArgs(c.arguments)) + ')</span>' +
-        '<span class="tool-call-mark">' + (outcome === 'denied' ? 'denied' : outcome === 'failed' ? ICON_X_CIRCLE : ICON_CHECK) + '</span></div>';
+        '<span class="tool-call-mark">' + (outcome === 'failed' ? ICON_X_CIRCLE : outcome === 'ok' ? ICON_CHECK : '') + '</span></div>';
     }
     return html;
   }
 
   function renderCodeDetail(t, script) {
-    const calls = renderScriptCalls(t.scriptCalls);
     const hasOutput = t.rawOutput !== null && t.rawOutput !== undefined;
-    // Nothing on record about the calls the script made: everything is open
-    // the moment the step expands. With the call rows on top, the two blocks
-    // fold away underneath them.
-    const fold = calls ? '<details>' : '<details open>';
-    return calls +
-      fold + '<summary class="tool-detail-title">Script</summary><pre>' + escapeHtml(script) + '</pre></details>' +
+    return '<details open><summary class="tool-detail-title">Script</summary><pre>' + escapeHtml(script) + '</pre></details>' +
       (hasOutput
-        ? fold + '<summary class="tool-detail-title">Output</summary><pre>' + escapeHtml(toolOutputText(t.rawOutput)) + '</pre></details>'
+        ? '<details open><summary class="tool-detail-title">Output</summary><pre>' + escapeHtml(toolOutputText(t.rawOutput)) + '</pre></details>'
         : '');
   }
 
@@ -100,13 +96,8 @@
 
   function fillToolDetail(detail, t) {
     const markup = renderToolDetail(t);
-    // Live rows re-render on every update; keep what the user folded. Call
-    // rows arriving changes the layout (Script and Output fold under them):
-    // that render opens like a restored one does, from its own defaults.
-    const hadCalls = detail.innerHTML.includes('class="tool-call ');
-    const folded = hadCalls === markup.includes('class="tool-call ')
-      ? Array.from(detail.querySelectorAll('details')).map(d => d.open)
-      : [];
+    // Live rows re-render on every update; keep what the user folded.
+    const folded = Array.from(detail.querySelectorAll('details')).map(d => d.open);
     detail.innerHTML = markup;
     detail.querySelectorAll('details').forEach((d, i) => { if (i < folded.length) d.open = folded[i]; });
     mountTapRun(detail, t);
