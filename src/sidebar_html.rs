@@ -805,6 +805,16 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .msg.user .msg-copy { padding: 5px; border-radius: 50%; }
   .msg.user .msg-copy span { display: none; }
   .msg-copy.copied { color: var(--dot-ok); opacity: 1; }
+  /* Agent bubbles carry Reply next to Copy: the pair sits where Copy alone sits
+     on user bubbles. The row lets clicks through until its pills show. */
+  .msg-actions {
+    position: absolute;
+    top: 6px; right: 6px;
+    display: flex;
+    gap: 4px;
+    pointer-events: none;
+  }
+  .msg-actions .msg-copy { position: static; }
 
   /* Show more button below collapsed bubbles */
   .msg-bubble.collapsed {
@@ -2255,6 +2265,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     text-overflow: ellipsis;
   }
   .cmd-item.active .cmd-desc { color: rgba(255,255,255,0.75); }
+  /* `>` picker rows are answer lines: prose, one line each. */
+  .cmd-item.quote .cmd-name {
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* ── Command output (Tahoe — minimal chrome, hairline dividers) ─── */
   .cmd-output {
@@ -3140,7 +3157,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         <button id="usage-model" type="button" aria-label="Change model"></button>
         <span id="usage-total"></span>
       </div>
-      <div id="composer-hint">↵ send, ⇧↵ newline</div>
+      <div id="composer-hint">↵ send, ⇧↵ newline, &gt; quote</div>
     </div>
     <div id="image-preview"></div>
     <div id="queue-list"></div>
@@ -4194,6 +4211,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   var cmdActiveIdx = 0;
   var cmdFiltered = [];
   var cmdVisible = false;
+  // Set while the sheet lists answer lines for a `>` quote (showQuoteDropdown).
+  var quoteMode = false;
 
   window.__setAvailableCommands = function(sid, json) {
     const s = sessions.get(sid);
@@ -4254,6 +4273,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   function hideCmdDropdown() {
     cmdDropdown.classList.remove('visible');
     cmdVisible = false;
+    quoteMode = false;
     cmdFiltered = [];
     cmdActiveIdx = 0;
   }
@@ -4263,10 +4283,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     for (var i = 0; i < cmdFiltered.length; i++) {
       var c = cmdFiltered[i];
       var div = document.createElement('div');
-      div.className = 'cmd-item' + (i === cmdActiveIdx ? ' active' : '');
+      div.className = 'cmd-item' + (c.quote ? ' quote' : '') + (i === cmdActiveIdx ? ' active' : '');
       var nameEl = document.createElement('div');
       nameEl.className = 'cmd-name';
-      nameEl.textContent = '/' + c.name;
+      nameEl.textContent = c.quote ? c.name : '/' + c.name;
       var descEl = document.createElement('div');
       descEl.className = 'cmd-desc';
       descEl.textContent = c.description;
@@ -4297,6 +4317,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   function selectCmd(idx) {
     var cmd = cmdFiltered[idx];
     if (!cmd) return;
+    if (cmd.quote) { selectQuoteLine(cmd.name); return; }
     input.value = '/' + cmd.name + ' ';
     if (cmd.hint) { input.placeholder = cmd.hint; }
     hideCmdDropdown();
@@ -4336,6 +4357,88 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   input.addEventListener('blur', function() {
     setTimeout(hideCmdDropdown, 150);
   });
+
+  // ── Reply: quote answers into the prompt ───────────────────────────────
+  // Same flow as octomind's CLI: the Reply pill quotes a whole answer
+  // (`/reply`), and `>` typed at a line start lists the lines of recent
+  // answers to quote one. A quote is markdown `> ` lines, which the model reads
+  // as the text being answered.
+  const QUOTE_PICKER_LIMIT = 50;
+
+  function quoteText(text) {
+    return text.split('\n').map(line => line.trim() ? '> ' + line : '>').join('\n');
+  }
+
+  // Put `quote` on its own lines at the caret, with the caret on a fresh line
+  // below it for the answer.
+  function insertQuote(quote) {
+    input.focus();
+    const before = input.value.slice(0, input.selectionStart);
+    const lead = before && !before.endsWith('\n') ? '\n' : '';
+    document.execCommand('insertText', false, lead + quote + '\n');
+    // scrollHeight under-measures a trailing "\n" (see Ctrl+J): keep the caret
+    // line in view when the quote landed at the end.
+    if (input.selectionStart === input.value.length) input.scrollTop = input.scrollHeight;
+  }
+
+  // Distinct lines of the session's answers that contain every typed word,
+  // newest answer first, each with the time its answer arrived.
+  function quoteLineItems(s, query) {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const seen = new Set();
+    const items = [];
+    for (let i = s.log.length - 1; i >= 0 && items.length < QUOTE_PICKER_LIMIT; i--) {
+      const rec = s.log[i];
+      if (rec.role !== 'agent' || !rec.text || tryParseCommandJson(rec.text)) continue;
+      const sent = rec.ts ? fmtTime(new Date(rec.ts)) : '';
+      for (const raw of rec.text.split('\n')) {
+        const line = raw.trim();
+        // A lone code fence carries nothing worth quoting.
+        if (!line || line.startsWith('```') || seen.has(line)) continue;
+        const lower = line.toLowerCase();
+        if (!words.every(w => lower.includes(w))) continue;
+        seen.add(line);
+        items.push({ name: line, description: sent, quote: true });
+        if (items.length >= QUOTE_PICKER_LIMIT) break;
+      }
+    }
+    return items;
+  }
+
+  // While the caret's line starts with `>`, the text typed after it: the
+  // picker's query. null on any other line.
+  function quoteQueryAtCaret() {
+    const caret = input.selectionStart;
+    const lineStart = input.value.lastIndexOf('\n', caret - 1) + 1;
+    const typed = input.value.slice(lineStart, caret);
+    return typed.charAt(0) === '>' ? typed.slice(1) : null;
+  }
+
+  // List matching lines in the command sheet. With no match the sheet hides
+  // but quote mode stays on, so deleting a word brings the lines back.
+  function showQuoteDropdown(query) {
+    if (!active) return;
+    quoteMode = true;
+    cmdFiltered = quoteLineItems(active, query);
+    cmdActiveIdx = 0;
+    const any = cmdFiltered.length > 0;
+    if (any) renderCmdDropdown();
+    cmdDropdown.classList.toggle('visible', any);
+    cmdVisible = any;
+  }
+
+  // Swap the `>query` before the caret for the chosen line, quoted, and move to
+  // a fresh line: ready for another `>` or the answer. Text after the caret
+  // stays, on the line below; a line break right at the caret is reused.
+  function selectQuoteLine(line) {
+    hideCmdDropdown();
+    const value = input.value;
+    const caret = input.selectionStart;
+    const start = value.lastIndexOf('\n', caret - 1) + 1;
+    input.focus();
+    input.setSelectionRange(start, value.charAt(caret) === '\n' ? caret + 1 : caret);
+    document.execCommand('insertText', false, quoteText(line) + '\n');
+  }
 
   // ── Markdown render helper ─────────────────────────────────────────────
   // Two fence problems marked.js can't handle on its own:
@@ -4508,6 +4611,20 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           '<span>Copy</span>';
       }, 1800);
     });
+    return btn;
+  }
+
+  // Reply pill: quotes the whole answer into the prompt (see insertQuote).
+  function makeReplyBtn(wrap) {
+    const btn = document.createElement('button');
+    btn.className = 'msg-copy msg-reply';
+    btn.title = 'Reply to this answer';
+    btn.innerHTML =
+      '<svg width="10" height="10" viewBox="0 0 12 12" fill="none" style="flex-shrink:0">' +
+        '<path d="M5 2.5L1.5 6L5 9.5M1.5 6H7a3.5 3.5 0 0 1 3.5 3.5V10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>' +
+      '</svg>' +
+      '<span>Reply</span>';
+    btn.addEventListener('click', () => insertQuote(quoteText((wrap.dataset.raw || '').trim())));
     return btn;
   }
 
@@ -5346,7 +5463,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return;
     }
 
-    bubble.appendChild(makeCopyBtn(wrap));
+    const actions = document.createElement('div');
+    actions.className = 'msg-actions';
+    if (!cmdObj && rawText.trim()) actions.appendChild(makeReplyBtn(wrap));
+    actions.appendChild(makeCopyBtn(wrap));
+    bubble.appendChild(actions);
 
     requestAnimationFrame(() => {
       if (bubble.scrollHeight > 240) {
@@ -6864,7 +6985,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       _ph.resetState();
     }
   });
-  input.addEventListener('input', () => {
+  input.addEventListener('input', (e) => {
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 120) + 'px';
     updateSendBtn();
@@ -6880,7 +7001,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         hideCmdDropdown();
       }
     } else {
-      hideCmdDropdown();
+      // `>` typed at a line start opens the answer-line picker; it then follows
+      // the typed words until the line stops being a `>` line.
+      const query = quoteQueryAtCaret();
+      if (query !== null && (quoteMode || (e.data === '>' && query === ''))) showQuoteDropdown(query);
+      else hideCmdDropdown();
     }
   });
 
