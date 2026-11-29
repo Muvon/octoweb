@@ -200,7 +200,13 @@ impl TabManager {
 		if incognito {
 			return false;
 		}
-		if let Some(entry) = self.history.iter_mut().rev().find(|e| e.url == url) {
+		let key = url.trim_end_matches('/');
+		if let Some(entry) = self
+			.history
+			.iter_mut()
+			.rev()
+			.find(|e| e.url.trim_end_matches('/') == key)
+		{
 			entry.title = title;
 			true
 		} else {
@@ -436,6 +442,19 @@ mod tests {
 		);
 		assert!(!tm.update_title(id, "Secret Page".into()));
 		assert!(tm.history().is_empty());
+	}
+
+	/// A revisit that differs only by a trailing slash shares one history entry,
+	/// so the title that arrives for it must land on that entry.
+	#[test]
+	fn title_backfills_the_entry_a_trailing_slash_revisit_shares() {
+		let mut tm = TabManager::new(10);
+		let id = tm.open("about:blank".into());
+		tm.update_url(id, "https://a.example/".into());
+		tm.update_url(id, "https://a.example".into());
+		assert!(tm.update_title(id, "A".into()));
+		assert_eq!(tm.history().len(), 1);
+		assert_eq!(tm.history()[0].title, "A");
 	}
 
 	fn visited(url: &str, visited_at: u64) -> HistoryEntry {
