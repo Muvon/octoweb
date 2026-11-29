@@ -114,6 +114,14 @@ fn looks_like_domain(input: &str) -> bool {
 		return false;
 	}
 
+	// No top-level domain is all-numeric (RFC 3696, section 2): `3.14`, `v1.2` and `999.1.1.1` are searches.
+	if labels
+		.last()
+		.is_some_and(|label| label.chars().all(|ch| ch.is_ascii_digit()))
+	{
+		return false;
+	}
+
 	labels.iter().all(|label| {
 		label.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 			&& !label.starts_with('-')
@@ -216,6 +224,15 @@ mod tests {
 			"https://example.com:8080/x?y#z"
 		);
 		assert_eq!(resolve_url("192.168.1.1:8080", SEARCH), "https://192.168.1.1:8080");
+	}
+
+	#[test]
+	fn input_with_an_all_numeric_last_label_is_a_search() {
+		assert_eq!(resolve_url("3.14", SEARCH), "https://search.test/?q=3.14");
+		assert_eq!(resolve_url("v1.2", SEARCH), "https://search.test/?q=v1.2");
+		assert_eq!(resolve_url("999.1.1.1", SEARCH), "https://search.test/?q=999.1.1.1");
+		assert_eq!(resolve_url("example.com", SEARCH), "https://example.com");
+		assert_eq!(resolve_url("v1.example", SEARCH), "https://v1.example");
 	}
 
 	#[test]
