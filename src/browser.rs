@@ -264,6 +264,18 @@ impl TabManager {
 		false
 	}
 
+	/// Points the tab at the URL that failed to load (a redirect target included),
+	/// so the address bar and the saved session keep it while the error page shows.
+	/// A failed load is not a visit: history is left alone.
+	pub fn set_failed_url(&mut self, id: usize, url: String) {
+		if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+			tab.url = url;
+			tab.title = String::new();
+			tab.page_bytes = 0;
+			tab.page_time_ms = 0;
+		}
+	}
+
 	/// Bump `last_active_at` to now — keeps the tab alive during hibernation scoring.
 	/// Call when MCP tools operate on a background tab.
 	pub fn touch(&mut self, id: usize) {

@@ -142,8 +142,11 @@ fn fire_error_callback(webview: *mut AnyObject, error: *mut AnyObject) {
 
 	tracing::debug!(code, ?webview, "Nav-error callback fired");
 
-	// Get the failing URL from NSError.userInfo[NSURLErrorFailingURLStringErrorKey]
-	// Falls back to empty string — the Rust side already knows the URL from NavigateTo.
+	// Get the failing URL from NSError.userInfo[NSURLErrorFailingURLErrorKey] (an NSURL).
+	// Network errors (connection refused, DNS, TLS) come straight from CFNetwork, which
+	// sets only this key, not NSErrorFailingURLStringKey. After a server redirect it
+	// holds the redirect target, the URL that actually failed.
+	// Falls back to empty string — the app then uses the URL the tab was asked to load.
 	let url_str: String = unsafe {
 		let user_info: *mut AnyObject = msg_send![&*error, userInfo];
 		if user_info.is_null() {
@@ -151,9 +154,14 @@ fn fire_error_callback(webview: *mut AnyObject, error: *mut AnyObject) {
 		} else {
 			let key: *mut AnyObject = msg_send![
 				objc2::class!(NSString),
-				stringWithUTF8String: c"NSErrorFailingURLStringKey".as_ptr()
+				stringWithUTF8String: c"NSErrorFailingURLKey".as_ptr()
 			];
-			let val: *mut AnyObject = msg_send![&*user_info, objectForKey: key];
+			let failing_url: *mut AnyObject = msg_send![&*user_info, objectForKey: key];
+			let val: *mut AnyObject = if failing_url.is_null() {
+				std::ptr::null_mut()
+			} else {
+				msg_send![&*failing_url, absoluteString]
+			};
 			if val.is_null() {
 				String::new()
 			} else {

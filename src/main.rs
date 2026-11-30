@@ -12371,9 +12371,12 @@ fn main() {
             Event::UserEvent(AppEvent::BrowserUrlChanged(tab_id, url)) => {
                 tracing::debug!(tab_id, %url, "BrowserUrlChanged");
                 tab_nav::bump(tab_id);
-                if url != "about:blank" {
-                    error_page_tabs.remove(&tab_id);
+                // The error page commits as about:blank (loadHTMLString); the tab
+                // keeps the URL that failed, set by the NavigationError handler.
+                if url == "about:blank" && error_page_tabs.contains(&tab_id) {
+                    return;
                 }
+                error_page_tabs.remove(&tab_id);
                 // During snapshot restore, suppress about:blank URL changes so the
                 // real URL in TabManager is not clobbered by the transient snapshot load.
                 if restoring_tabs.contains(&tab_id) {
@@ -12690,6 +12693,12 @@ fn main() {
                     let error_html = error_page_html::html(&url, &error);
                     if wv.load_html(&error_html).is_ok() {
                         error_page_tabs.insert(tab_id);
+                        if let Some(i) = workspace_manager.index_of_tab(tab_id) {
+                            workspace_manager.at(i).tabs.lock().unwrap().set_failed_url(tab_id, url.clone());
+                        }
+                        if tab_id == active_wv_id {
+                            update_address_bar_url!(url);
+                        }
                     }
                 }
                 // Abandon any deferred snapshot restore — error page replaces it
