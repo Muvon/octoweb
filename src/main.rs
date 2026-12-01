@@ -1121,6 +1121,7 @@ fn main() {
 		      workspace_id: &str,
 		      data_store_id: Option<[u8; 16]>,
 		      incognito: bool,
+		      block_autoplay: bool,
 		      proxy_rule: Option<config::ProxyRule>|
 		      -> WebView {
 			let p1 = proxy.clone();
@@ -1431,8 +1432,14 @@ fn main() {
 				None => data_store_id,
 			};
 			// The configuration carries the store; wry skips its own store setup.
-			let wv =
-				wv.with_webview_configuration(extensions::tab_configuration(url, workspace_id, store_id, incognito));
+			let config = extensions::tab_configuration(url, workspace_id, store_id, incognito);
+			if block_autoplay {
+				unsafe {
+					config.setMediaTypesRequiringUserActionForPlayback(objc2_web_kit::WKAudiovisualMediaTypes::All)
+				};
+			}
+			// wry's default autoplay=true would overwrite the WebKit gesture requirement.
+			let wv = wv.with_autoplay(!block_autoplay).with_webview_configuration(config);
 			let wv = match &proxy_rule {
 				Some(rule) => wv.with_proxy_config(site_proxy::wry_config(rule)),
 				None => wv,
@@ -1624,17 +1631,15 @@ fn main() {
 				vec![config::SessionTab {
 					url: home.clone(),
 					title: String::new(),
+					block_autoplay: false,
 				}]
 			});
 		for st in &session_tabs {
-			let tab_id = if st.title.is_empty() {
-				ws.tabs.lock().unwrap().open(st.url.clone())
-			} else {
-				ws.tabs
-					.lock()
-					.unwrap()
-					.open_with_title(st.url.clone(), st.title.clone())
-			};
+			let tab_id = ws
+				.tabs
+				.lock()
+				.unwrap()
+				.open_with_title(st.url.clone(), st.title.clone(), st.block_autoplay);
 			// Lazy loading: only create WebView for the overall active tab.
 			// Every other tab — this workspace's own background tabs, and
 			// every tab of every non-active workspace — is stored in
@@ -1655,6 +1660,7 @@ fn main() {
 					&ws.id,
 					ws.data_store_id,
 					false,
+					st.block_autoplay,
 					site_proxy::rule_for(&st.url),
 				);
 				if st.url == "about:blank" {
@@ -3625,6 +3631,7 @@ fn main() {
 			// Isolation flag lives on the tab metadata — read it at spawn
 			// time so every path (palette, popup, wake) builds correctly.
 			let incognito = is_isolated_tab(&workspace_manager, id);
+			let block_autoplay = workspace_manager.at(ws_i).tabs.lock().unwrap().blocks_autoplay(id);
 			let load_url: &str = $url;
 			let wv = make_webview(
 				id,
@@ -3632,6 +3639,7 @@ fn main() {
 				&workspace_manager.at(ws_i).id,
 				workspace_manager.at(ws_i).data_store_id,
 				incognito,
+				block_autoplay,
 				site_proxy::rule_for(load_url),
 			);
 			let _ = wv.set_visible(false);
@@ -3683,7 +3691,8 @@ fn main() {
                         .map(|(_, image)| image);
                     let load_url = if snapshot.is_some() { "about:blank" } else { url.as_str() };
                     let incognito = is_isolated_tab(&workspace_manager, target);
-                    let wv = make_webview(target, load_url, &workspace_manager.at(ws_i).id, workspace_manager.at(ws_i).data_store_id, incognito, site_proxy::rule_for(&url));
+                    let block_autoplay = workspace_manager.at(ws_i).tabs.lock().unwrap().blocks_autoplay(target);
+                    let wv = make_webview(target, load_url, &workspace_manager.at(ws_i).id, workspace_manager.at(ws_i).data_store_id, incognito, block_autoplay, site_proxy::rule_for(&url));
                     if snapshot.is_none() && url == "about:blank" {
                         let html =
                             newtab_html::html(&quickslots::to_json(&workspace_manager.at(ws_i).quick_slots), &later::to_json(&workspace_manager.at(ws_i).later));
@@ -6821,7 +6830,7 @@ fn main() {
                                 }
                             }
                             None => {
-                                let new_id = workspace_manager.at(ws_idx).tabs.lock().unwrap().open_background(resolved.clone());
+                                let new_id = workspace_manager.at(ws_idx).tabs.lock().unwrap().open_background(resolved.clone(), false, true);
                                 spawn_tab_webview_at!(ws_idx, new_id, &resolved);
                                 // Load it awake, so the page renders the way it would
                                 // for a user and the readiness probe sees that.
@@ -8277,7 +8286,7 @@ fn main() {
                                 continue; // workspace deleted since the extension asked
                             };
                             let url = url.unwrap_or_else(|| cfg.home_page.clone());
-                            let new_id = workspace_manager.at(ws_idx).tabs.lock().unwrap().open_background(url.clone());
+                            let new_id = workspace_manager.at(ws_idx).tabs.lock().unwrap().open_background(url.clone(), false, false);
                             spawn_tab_webview_at!(ws_idx, new_id, &url);
                             if active {
                                 let _ = proxy.send_event(AppEvent::JumpToTab(new_id));
@@ -8676,9 +8685,9 @@ fn main() {
                 let moved = {
                     let tm = workspace_manager.active().tabs.lock().unwrap();
                     tm.active_tab()
-                        .map(|t| (t.id, t.url.clone(), t.title.clone()))
+                        .map(|t| (t.id, t.url.clone(), t.title.clone(), t.block_autoplay))
                 };
-                let Some((tab_id, url, title)) = moved else {
+                let Some((tab_id, url, title, block_autoplay)) = moved else {
                     return;
                 };
                 if progress_visible {
@@ -8729,7 +8738,7 @@ fn main() {
                     .tabs
                     .lock()
                     .unwrap()
-                    .open_with_title(url.clone(), title);
+                    .open_with_title(url.clone(), title, block_autoplay);
                 pending_tabs.insert(new_tab_id, url);
                 macos::mru_push(&mut workspace_manager.at_mut(target_i).mru, new_tab_id);
 
@@ -9368,10 +9377,10 @@ fn main() {
                 // Popups from an isolated tab stay isolated — a persistent
                 // cookie jar would leak the private session into history.
                 let isolated = source.is_some_and(|src| is_isolated_tab(&workspace_manager, src));
-                let new_id = if isolated {
-                    workspace_manager.at(ws_idx).tabs.lock().unwrap().open_incognito_background(url.clone())
-                } else {
-                    workspace_manager.at(ws_idx).tabs.lock().unwrap().open_background(url.clone())
+                let new_id = {
+                    let mut tabs = workspace_manager.at(ws_idx).tabs.lock().unwrap();
+                    let quiet = source.is_some_and(|id| tabs.blocks_autoplay(id) || driven_tabs.is_awake(id, std::time::Instant::now()));
+                    tabs.open_background(url.clone(), isolated, quiet)
                 };
                 spawn_tab_webview_at!(ws_idx, new_id, &url);
                 tracing::debug!(new_id, ?source, "opened tab in background");
@@ -14735,6 +14744,7 @@ fn session_snapshot(workspace_manager: &WorkspaceManager) -> Vec<config::Workspa
 				.iter()
 				.filter(|t| !t.incognito)
 				.map(|t| config::SessionTab {
+					block_autoplay: t.block_autoplay,
 					url: t.url.clone(),
 					title: t.title.clone(),
 				})

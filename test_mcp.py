@@ -730,6 +730,18 @@ def nav_default_is_background():
 
 
 @test
+def agent_tab_blocks_scripted_autoplay():
+    """A background page cannot start audio on load, but an explicit play gesture works."""
+    with fixture_tab("autoplay.html") as tab:
+        result = lambda: js_text(tab, "result")
+        expect("NotAllowedError" in poll(result, lambda text: "NotAllowedError" in text),
+               "page-initiated play was not denied by the media policy")
+        tool_text("browser_click", {"tab_id": tab, "selector": "#play"})
+        expect("playing" in poll(result, lambda text: "playing" in text),
+               "explicit playback was blocked as well")
+
+
+@test
 def nav_in_place():
     """navigate with tab_id reuses the tab; no extra tab appears."""
     info = navigate(fixture_url("basic.html"))

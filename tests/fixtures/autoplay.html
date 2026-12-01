@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Background autoplay</title>
+<button id="play">Play</button>
+<output id="result"></output>
+<script>
+  // A short silent PCM WAV. Scripted play (no autoplay attribute) exercises WebKit, not the DOM filter.
+  const result = document.querySelector('#result');
+  const header = atob('UklGRvQHAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YdAHAAA=');
+  const wav = new Blob([Uint8Array.from(header, c => c.charCodeAt(0)), new Uint8Array(2000).fill(128)], {type: 'audio/wav'});
+  const audio = new Audio(URL.createObjectURL(wav));
+  function play() {
+    audio.play().then(() => result.textContent = 'playing', e => result.textContent = e.name);
+  }
+  document.querySelector('#play').onclick = play;
+  play();
+</script>

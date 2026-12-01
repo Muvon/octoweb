@@ -7,6 +7,8 @@ pub struct SessionTab {
 	pub url: String,
 	#[serde(default)]
 	pub title: String,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub block_autoplay: bool,
 }
 
 /// One workspace's persisted tabs + identity. `data_store_id` is `None` for
@@ -79,6 +81,7 @@ where
 			TabOrString::Url(url) => SessionTab {
 				url,
 				title: String::new(),
+				block_autoplay: false,
 			},
 		})
 		.collect())

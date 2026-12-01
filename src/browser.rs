@@ -26,6 +26,8 @@ pub struct Tab {
 	/// Isolated (incognito) tab — own in-memory data store; never recorded
 	/// in history or the saved session.
 	pub incognito: bool,
+	/// Agent-created pages must require a gesture for media, including after a WebView rebuild.
+	pub block_autoplay: bool,
 	/// When this tab was last the active (visible) tab.
 	pub last_active_at: Instant,
 }
@@ -80,6 +82,7 @@ impl TabManager {
 			page_bytes: 0,
 			page_time_ms: 0,
 			incognito: false,
+			block_autoplay: false,
 			last_active_at: Instant::now(),
 		});
 		self.active_id = Some(id);
@@ -98,6 +101,7 @@ impl TabManager {
 			page_bytes: 0,
 			page_time_ms: 0,
 			incognito: true,
+			block_autoplay: false,
 			last_active_at: Instant::now(),
 		});
 		self.active_id = Some(id);
@@ -106,7 +110,7 @@ impl TabManager {
 	/// Register a new tab WITHOUT making it active — MCP navigation must
 	/// never change which tab the user sees (is_active stays truthful for
 	/// browser_get_tabs / browser_get_current_tab and the sidebar highlight).
-	pub fn open_background(&mut self, url: String) -> usize {
+	pub fn open_background(&mut self, url: String, incognito: bool, block_autoplay: bool) -> usize {
 		let id = next_tab_id();
 		self.tabs.push(Tab {
 			id,
@@ -115,28 +119,8 @@ impl TabManager {
 			is_playing_audio: false,
 			page_bytes: 0,
 			page_time_ms: 0,
-			incognito: false,
-			last_active_at: Instant::now(),
-		});
-		// First tab ever: something must be active.
-		if self.active_id.is_none() {
-			self.active_id = Some(id);
-		}
-		id
-	}
-
-	/// As `open_incognito`, without making the tab active — background
-	/// popups (target=_blank) from an isolated tab must stay isolated.
-	pub fn open_incognito_background(&mut self, url: String) -> usize {
-		let id = next_tab_id();
-		self.tabs.push(Tab {
-			id,
-			title: String::new(),
-			url,
-			is_playing_audio: false,
-			page_bytes: 0,
-			page_time_ms: 0,
-			incognito: true,
+			incognito,
+			block_autoplay,
 			last_active_at: Instant::now(),
 		});
 		// First tab ever: something must be active.
@@ -147,7 +131,7 @@ impl TabManager {
 	}
 
 	/// Register a new tab with a pre-filled title (used for session restore).
-	pub fn open_with_title(&mut self, url: String, title: String) -> usize {
+	pub fn open_with_title(&mut self, url: String, title: String, block_autoplay: bool) -> usize {
 		let id = next_tab_id();
 		self.tabs.push(Tab {
 			id,
@@ -157,6 +141,7 @@ impl TabManager {
 			page_bytes: 0,
 			page_time_ms: 0,
 			incognito: false,
+			block_autoplay,
 			last_active_at: Instant::now(),
 		});
 		self.active_id = Some(id);
@@ -282,6 +267,10 @@ impl TabManager {
 		if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
 			tab.last_active_at = Instant::now();
 		}
+	}
+
+	pub fn blocks_autoplay(&self, id: usize) -> bool {
+		self.tabs.iter().any(|t| t.id == id && t.block_autoplay)
 	}
 
 	pub fn active_id(&self) -> Option<usize> {
@@ -423,14 +412,32 @@ mod tests {
 		let mut b = TabManager::new(100);
 		let a1 = a.open("https://a1".into());
 		let b1 = b.open("https://b1".into());
-		let a2 = a.open_background("https://a2".into());
-		let b2 = b.open_with_title("https://b2".into(), "b2".into());
+		let a2 = a.open_background("https://a2".into(), false, true);
+		let b2 = b.open_with_title("https://b2".into(), "b2".into(), false);
 		let ids = [a1, b1, a2, b2];
 		for i in 0..ids.len() {
 			for j in (i + 1)..ids.len() {
 				assert_ne!(ids[i], ids[j], "duplicate tab id {} across workspaces", ids[i]);
 			}
 		}
+	}
+
+	#[test]
+	fn autoplay_policy_is_per_tab_not_per_workspace_or_focus() {
+		let mut tm = TabManager::new(10);
+		let user = tm.open("user".into());
+		let agent = tm.open_background("agent".into(), false, true);
+		let ordinary_background = tm.open_background("mail link".into(), false, false);
+		let private_popup = tm.open_background("popup".into(), true, tm.blocks_autoplay(agent));
+		assert_eq!(tm.active_id(), Some(user));
+		assert!(!tm.blocks_autoplay(user));
+		assert!(!tm.blocks_autoplay(ordinary_background));
+		tm.switch(agent);
+		assert!(tm.blocks_autoplay(agent));
+		assert!(tm.blocks_autoplay(private_popup));
+		assert!(tm.tabs().iter().any(|t| t.id == private_popup && t.incognito));
+		let restored = tm.open_with_title("agent".into(), String::new(), tm.blocks_autoplay(agent));
+		assert!(tm.blocks_autoplay(restored));
 	}
 
 	/// Isolated tabs navigate normally but must never write history —
