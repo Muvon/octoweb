@@ -1436,6 +1436,7 @@ fn main() {
 			// compilation hasn't finished yet, the pointer is queued and
 			// applied when the completion block fires.
 			let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
+			download_patch::install_menu_download(wv_ptr, tab_id, proxy.clone());
 			content_rules::apply_to_webview(wv_ptr);
 			webview_utils::remove_ipc_global(wv_ptr);
 			webview_utils::expose_window_frame(wv_ptr);

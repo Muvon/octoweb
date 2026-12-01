@@ -7,33 +7,36 @@ fn main() {
 		"x86_64" => "x86_64",
 		other => panic!("unsupported macOS architecture: {other}"),
 	};
-	let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("video.o");
-	let status = Command::new("xcrun")
-		.args([
-			"--sdk",
-			"macosx",
-			"clang",
-			"-arch",
-			arch,
-			"-fobjc-arc",
-			"-O2",
-			"-Wall",
-			"-Werror",
-			"-c",
-			"src/video.m",
-			"-o",
-		])
-		.arg(&object)
-		.env(
-			"MACOSX_DEPLOYMENT_TARGET",
-			env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into()),
-		)
-		.status()
-		.expect("compile the AVFoundation bridge with Xcode Command Line Tools");
-	assert!(status.success(), "video.m compilation failed");
-	println!("cargo:rerun-if-changed=src/video.m");
+	for name in ["video", "menu_download"] {
+		let source = format!("src/{name}.m");
+		let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.o"));
+		let status = Command::new("xcrun")
+			.args([
+				"--sdk",
+				"macosx",
+				"clang",
+				"-arch",
+				arch,
+				"-fobjc-arc",
+				"-O2",
+				"-Wall",
+				"-Werror",
+				"-c",
+				&source,
+				"-o",
+			])
+			.arg(&object)
+			.env(
+				"MACOSX_DEPLOYMENT_TARGET",
+				env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "13.0".into()),
+			)
+			.status()
+			.expect("compile the native bridge with Xcode Command Line Tools");
+		assert!(status.success(), "{source} compilation failed");
+		println!("cargo:rerun-if-changed={source}");
+		println!("cargo:rustc-link-arg={}", object.display());
+	}
 	println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
-	println!("cargo:rustc-link-arg={}", object.display());
 	for framework in [
 		"AVFoundation",
 		"CoreMedia",

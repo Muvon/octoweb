@@ -29,6 +29,34 @@ type PolicyImp = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut 
 /// wry's original IMP, called for non-attachment responses. 0 until injected.
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 
+/// Route native context-menu downloads through the tab's usual notifications.
+pub fn install_menu_download(webview: usize, tab_id: usize, proxy: tao::event_loop::EventLoopProxy<crate::AppEvent>) {
+	use objc2::runtime::Bool;
+	use objc2_foundation::NSString;
+	extern "C" {
+		fn octoweb_install_menu_download(
+			view: *mut AnyObject,
+			notify: &block2::Block<dyn Fn(*const NSString, Bool, Bool)>,
+		);
+	}
+	let notify = block2::RcBlock::new(move |path: *const NSString, finished: Bool, success: Bool| {
+		let path = unsafe { path.as_ref() }.map(|s| s.to_string());
+		let name = path
+			.as_deref()
+			.and_then(|p| std::path::Path::new(p).file_name())
+			.map(|n| n.to_string_lossy().into_owned())
+			.unwrap_or_default();
+		let event = if finished.as_bool() {
+			crate::AppEvent::DownloadCompleted(name, path, success.as_bool())
+		} else {
+			crate::tab_nav::note_download(tab_id, &name);
+			crate::AppEvent::DownloadStarted(tab_id, name)
+		};
+		let _ = proxy.send_event(event);
+	});
+	unsafe { octoweb_install_menu_download(webview as *mut _, &notify) };
+}
+
 /// Install the override on the navigation delegate class of `webview_ptr`.
 /// Idempotent; the first call wins.
 pub fn inject_from_webview(webview_ptr: usize) {
