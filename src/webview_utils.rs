@@ -7,7 +7,7 @@ use wry::http::Response;
 use crate::browser;
 
 /// Copy UTF-8 text to the macOS general pasteboard.
-pub fn copy_text_to_pasteboard(text: &str) {
+pub fn copy_text_to_pasteboard(text: &str) -> bool {
 	use objc2::runtime::AnyObject;
 	use objc2::{class, msg_send};
 	use objc2_foundation::{NSArray, NSString};
@@ -17,7 +17,7 @@ pub fn copy_text_to_pasteboard(text: &str) {
 		let _: () = msg_send![pasteboard, clearContents];
 		let text = NSString::from_str(text);
 		let objects = NSArray::arrayWithObject(&*text);
-		let _: bool = msg_send![pasteboard, writeObjects: &*objects];
+		msg_send![pasteboard, writeObjects: &*objects]
 	}
 }
 

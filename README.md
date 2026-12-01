@@ -228,7 +228,16 @@ Claude Desktop / octomind / any MCP client
 
 **Workspace routing:** one server serves every workspace. A request's `X-Octoweb-Workspace` token says which workspace it acts on; callers that send no token fall through to the first workspace. The sidebar's agent sessions carry their token automatically, so an agent driving tabs in a background workspace never disturbs the one you're looking at.
 
-Point Claude Desktop at `http://localhost:3434/mcp` and it can browse, read, fill forms, and navigate — all while you watch.
+**Connect another agent:** Open **Settings (⌘,) → MCP**, choose the workspace, then **Copy local config**. The panel shows the actual bound address, including an `OCTOWEB_MCP_PORT` override. Paste the JSON into an HTTP MCP client that supports request headers (for example, a private Claude Code MCP config). Don't paste it into a chat or commit it: it contains a secret. In an Octoweb sidebar chat, `/mcp list` shows the servers and tools that *that agent* has loaded.
+
+**Connect from outside your Mac:** Do **not** forward port 3434 or the panel's local endpoint. It intentionally accepts headerless local clients. Instead:
+
+1. On the Mac, install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) with `brew install cloudflared`.
+2. In **Settings → MCP**, run the **Quick Tunnel** command shown for this run. It forwards a separate loopback port that requires a bearer secret on every request, including tool discovery. The command sets the origin Host header to `localhost`; there is no need to open a firewall port or relax the Origin checks.
+3. Choose the workspace and **Copy tunnel config**. In the remote agent's private config replace **only the URL** with the `https://…trycloudflare.com` address printed by cloudflared, followed by `/mcp`. Keep the copied `Authorization: Bearer …` header. Only workspaces for which you copy a tunnel config get a remote secret; local and sidebar tokens do not work on the tunnel. Use **Streamable HTTP**, not SSE. As a quick check, the tunnel's `/mcp` URL without credentials should return HTTP **401**; a configured client should be able to list tools and call `browser_get_tabs` for the selected workspace.
+4. Keep Octoweb and cloudflared running while connected. Press **Ctrl+C** in the tunnel terminal **before quitting Octoweb**. Starting a new Quick Tunnel changes the public URL; restarting Octoweb also changes the protected port and invalidates the workspace secrets. After a restart, repeat steps 2–3.
+
+The tunnel is read-only: it exposes tabs, page text, history, saved links, mail, calendar and tasks available to that workspace (including shared accounts). Browser control and writes remain local. Quick Tunnels are for temporary testing: the hostname is public and Cloudflare terminates TLS, so use only data you trust Cloudflare to handle. The tunnel publishes nothing until you run cloudflared; it is for a trusted agent, not a public MCP catalog. Cloudflare Quick Tunnels use a temporary hostname and do not support SSE; Octoweb uses stateless JSON responses.
 
 **Seeing and pausing agents.** While an agent works in a tab, the address bar shows a chip (`Agent in 2 tabs`) until two minutes after its last call, and those tabs carry an `Agent` pill in the command palette. Clicking the chip pauses every agent: each tool call is refused with a message telling the agent not to retry, until you click the chip again. The pause is not kept across a restart.
 

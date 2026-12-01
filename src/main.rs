@@ -182,67 +182,71 @@ enum AppEvent {
 	// An MCP action navigated tab `.0`: answer `.1` once the destination has
 	// settled, as `<.2 verb> → page navigated to …`.
 	McpSettleNav(usize, McpReply, String),
-	Reload(bool),                                                // (hard) ⌘R / ⌘⇧R — hard skips the HTTP cache
-	Back,                                                        // ⌘[ — history back in the focused tab
-	Forward,                                                     // ⌘] — history forward in the focused tab
-	NewTab,                                                      // ⌘N — open the home page in a new foreground tab
-	ReopenTab,                                                   // ⌘⇧T — reopen the last tab closed in this workspace
-	FollowLink,                                                  // ⌘⇧F — toggle the keyboard link-hint overlay
-	StopLoad,                                                    // ⌘. — stop the current load
-	MediaPlaying(usize, String, bool), // (tab_id, frame, is_playing) — one frame's audio/video state changed
-	MediaReset(usize),                 // (tab_id) — top document replaced, no frame plays
-	PageInfo(usize, u64, u64),         // (tab_id, bytes, ms) — page load stats from PerformanceNavigationTiming
-	RemoveHistory(String),             // URL to remove from history
-	QuickSlotOpen(usize),              // ⌘1–⌘0 — open saved URL in slot 0–9
-	QuickSlotSave(usize),              // ⌘⇧1–⌘⇧0 — save current page to slot 0–9
+	Reload(bool),                                    // (hard) ⌘R / ⌘⇧R — hard skips the HTTP cache
+	Back,                                            // ⌘[ — history back in the focused tab
+	Forward,                                         // ⌘] — history forward in the focused tab
+	NewTab,                                          // ⌘N — open the home page in a new foreground tab
+	ReopenTab,                                       // ⌘⇧T — reopen the last tab closed in this workspace
+	FollowLink,                                      // ⌘⇧F — toggle the keyboard link-hint overlay
+	StopLoad,                                        // ⌘. — stop the current load
+	MediaPlaying(usize, String, bool),               // (tab_id, frame, is_playing) — one frame's audio/video state changed
+	MediaReset(usize),                               // (tab_id) — top document replaced, no frame plays
+	PageInfo(usize, u64, u64), // (tab_id, bytes, ms) — page load stats from PerformanceNavigationTiming
+	RemoveHistory(String),     // URL to remove from history
+	QuickSlotOpen(usize),      // ⌘1–⌘0 — open saved URL in slot 0–9
+	QuickSlotSave(usize),      // ⌘⇧1–⌘⇧0 — save current page to slot 0–9
 	QuickSlotSaveUrl(usize, usize, String), // origin tab, slot, raw URL from new-tab card
 	QuickSlotReorder(String, usize, usize), // workspace, source, destination
-	QuickSlotRemove(usize),            // remove slot (from footer bar ✕ or newtab page)
+	QuickSlotRemove(usize),    // remove slot (from footer bar ✕ or newtab page)
 	InternalPageIpc(usize, InternalPageAction), // restricted IPC from new-tab/error pages
-	TogglePin,                         // ⌘⇧N — pin/unpin current tab to quickslots
-	AcpWake,                           // lightweight wake — ACP thread pokes event loop
-	AcpReconnect(u64, u64),            // (session_id, gen) — scheduled reconnection attempt for given session
-	AcpSignIn(u64),                    // sidebar "Sign in" button — start `/login` for the session
-	AcpRefreshAccount(u64),            // re-probe `/usage` (login poller tick, or manual refresh)
-	DownloadStarted(usize, String),    // (tab_id, filename) — navigation became a download, close the tab
+	TogglePin,                 // ⌘⇧N — pin/unpin current tab to quickslots
+	AcpWake,                   // lightweight wake — ACP thread pokes event loop
+	AcpReconnect(u64, u64),    // (session_id, gen) — scheduled reconnection attempt for given session
+	AcpSignIn(u64),            // sidebar "Sign in" button — start `/login` for the session
+	AcpRefreshAccount(u64),    // re-probe `/usage` (login poller tick, or manual refresh)
+	DownloadStarted(usize, String), // (tab_id, filename) — navigation became a download, close the tab
 	DownloadCompleted(String, Option<String>, bool), // (filename, saved path, success) — show notification toast
-	DismissNotification,               // user clicked X on notification toast
-	ToggleSettings,                    // ⌘, — toggle settings modal
-	HideSettings,                      // JS Esc / backdrop click in settings modal
-	CheckForUpdates,                   // settings "Check for Updates…" — Sparkle's window
-	UpdateConfig(String, String),      // (key, value) — config field changed in settings UI
-	ImportHistory(String),             // settings "Import" — id of the browser to read history from
+	DismissNotification,       // user clicked X on notification toast
+	ToggleSettings,            // ⌘, — toggle settings modal
+	CopyMcpConfig {
+		workspace: String,
+		tunnel: bool,
+	},
+	HideSettings,                                                // JS Esc / backdrop click in settings modal
+	CheckForUpdates,                                             // settings "Check for Updates…" — Sparkle's window
+	UpdateConfig(String, String),                                // (key, value) — config field changed in settings UI
+	ImportHistory(String), // settings "Import" — id of the browser to read history from
 	HistoryImported(Result<Vec<browser::HistoryEntry>, String>), // that browser's pages, read off the event loop
-	OpenExternalLink(String),          // a link another app opened — may belong to a workspace (link routes)
-	ToggleAgentPause,                  // address bar's agent chip — pause or resume every MCP agent
+	OpenExternalLink(String), // a link another app opened — may belong to a workspace (link routes)
+	ToggleAgentPause,      // address bar's agent chip — pause or resume every MCP agent
 	ProxyStatus([u8; 16], ssh_tunnel::Status), // SSH tunnel proxy changed state
-	ToggleWorkspaces,                  // ⌘⇧O — toggle workspace switcher popover
-	HideWorkspaces,                    // JS Esc / backdrop click in workspace switcher
-	SwitchWorkspace(String),           // (workspace_id) — switch active workspace
-	SwitchWorkspaceByIndex(usize),     // ⌘1–⌘0 while the popover is open
-	JumpToTab(usize),                  // switcher "live" row — activate a tab in whichever workspace owns it
-	CreateWorkspace,                   // "+ New Workspace" row
-	RenameWorkspace(String, String),   // (workspace_id, name)
+	ToggleWorkspaces,      // ⌘⇧O — toggle workspace switcher popover
+	HideWorkspaces,        // JS Esc / backdrop click in workspace switcher
+	SwitchWorkspace(String), // (workspace_id) — switch active workspace
+	SwitchWorkspaceByIndex(usize), // ⌘1–⌘0 while the popover is open
+	JumpToTab(usize),      // switcher "live" row — activate a tab in whichever workspace owns it
+	CreateWorkspace,       // "+ New Workspace" row
+	RenameWorkspace(String, String), // (workspace_id, name)
 	ReorderWorkspace(String, String, bool), // source id, target id, insert after
-	DeleteWorkspace(String),           // (workspace_id)
-	MoveTabPicker,                     // ⌘⇧M — open the switcher in "move current tab" mode
-	MoveTabToWorkspace(String),        // (workspace_id) — move the active tab there and reload it
-	ToggleShortcuts,                   // ⌘/ — toggle keyboard shortcuts overlay
-	HideShortcuts,                     // JS Esc / backdrop click in shortcuts overlay
-	ToggleFindBar,                     // ⌘F — toggle find-in-page bar
-	HideFindBar,                       // Esc / close button in find bar
-	SidebarFind,                       // ⌘F while the sidebar has key — search the chats
-	FindInPage(String),                // search query from find bar input
-	FindNext,                          // next match (Enter in find bar)
-	FindPrev,                          // previous match (⇧Enter in find bar)
-	FindCount(usize, usize),           // (current, total) — match count from tab WebView
-	WebContentTerminated(usize),       // (tab_id) — WebContent XPC process killed by OS
-	ScrollDown,                        // ⌃D — scroll down one full screen
-	ScrollUp,                          // ⌃U — scroll up one full screen
-	ScrollTop,                         // ⌃T — scroll to top of page
-	ScrollBottom,                      // ⌃B — scroll to bottom of page
-	Screenshot,                        // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
-	ScreenshotFullPage,                // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
+	DeleteWorkspace(String), // (workspace_id)
+	MoveTabPicker,         // ⌘⇧M — open the switcher in "move current tab" mode
+	MoveTabToWorkspace(String), // (workspace_id) — move the active tab there and reload it
+	ToggleShortcuts,       // ⌘/ — toggle keyboard shortcuts overlay
+	HideShortcuts,         // JS Esc / backdrop click in shortcuts overlay
+	ToggleFindBar,         // ⌘F — toggle find-in-page bar
+	HideFindBar,           // Esc / close button in find bar
+	SidebarFind,           // ⌘F while the sidebar has key — search the chats
+	FindInPage(String),    // search query from find bar input
+	FindNext,              // next match (Enter in find bar)
+	FindPrev,              // previous match (⇧Enter in find bar)
+	FindCount(usize, usize), // (current, total) — match count from tab WebView
+	WebContentTerminated(usize), // (tab_id) — WebContent XPC process killed by OS
+	ScrollDown,            // ⌃D — scroll down one full screen
+	ScrollUp,              // ⌃U — scroll up one full screen
+	ScrollTop,             // ⌃T — scroll to top of page
+	ScrollBottom,          // ⌃B — scroll to bottom of page
+	Screenshot,            // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
+	ScreenshotFullPage,    // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
 	SnapshotCaptured(usize, String, String), // (tab_id, page_url, base64_data_uri) — frozen tab snapshot for instant restore
 	FaviconCacheLoaded(HashMap<String, String>), // background-loaded favicon cache from disk
 	InlineEditRequest,                       // ⌘⇧E — capture selection, show modal
@@ -1855,6 +1859,7 @@ fn main() {
 	let settings_win = Arc::new(settings_win);
 	let settings_wv = WebViewBuilder::new()
 		.with_html(settings_html::html())
+		.with_navigation_handler(|url| url == "about:blank")
 		.with_transparent(true)
 		.with_ipc_handler({
 			let p = proxy.clone();
@@ -1872,6 +1877,14 @@ fn main() {
 							sw.set_visible(false);
 							let _ = p.send_event(AppEvent::HideSettings);
 							let _ = p.send_event(AppEvent::CheckForUpdates);
+						}
+						Some("copy_mcp_config") => {
+							if let (Some(workspace), Some(tunnel)) = (v["workspace"].as_str(), v["tunnel"].as_bool()) {
+								let _ = p.send_event(AppEvent::CopyMcpConfig {
+									workspace: workspace.into(),
+									tunnel,
+								});
+							}
 						}
 						Some("import_history") => {
 							if let Some(source) = v["source"].as_str() {
@@ -8199,11 +8212,22 @@ fn main() {
                         ));
                     }
                     let _ = settings_wv.evaluate_script(&extensions::settings_script(&workspace_manager));
+                    if let Some(handle) = &mcp_handle {
+                        let _ = settings_wv.evaluate_script(&handle.settings_script(&workspace_manager));
+                    }
                     let _ = settings_wv.evaluate_script(&updates::settings_script());
                     let _ = settings_wv.evaluate_script(&history_import::settings_script());
                     settings_win.set_visible(true);
                     settings_win.set_focus();
                     settings_visible = true;
+                }
+            }
+            Event::UserEvent(AppEvent::CopyMcpConfig { workspace, tunnel }) => {
+                if settings_visible {
+                    let copied = workspace_manager.index_of(&workspace)
+                        .and_then(|i| mcp_handle.as_ref()?.client_config(workspace_manager.at(i), tunnel))
+                        .is_some_and(|config| webview_utils::copy_text_to_pasteboard(&config));
+                    let _ = settings_wv.evaluate_script(&format!("window.__mcpCopied({copied}, {tunnel})"));
                 }
             }
             Event::UserEvent(AppEvent::HideSettings) => {

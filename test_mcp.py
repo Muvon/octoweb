@@ -406,6 +406,19 @@ def _tools_by_name():
 
 
 @test
+def local_mcp_rejects_browser_origin():
+    """The native-only listener must reject browser requests even from its own origin."""
+    origin = urlparse(MCP_URL)._replace(path="", params="", query="", fragment="").geturl()
+    try:
+        _http_post_json({"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        DEFAULT_TIMEOUT, {"Origin": origin})
+    except MCPError as exc:
+        expect(str(exc).startswith("HTTP 403 "), f"expected origin rejection, got {exc}")
+        return
+    raise TestFailure("local listener accepted a browser Origin header")
+
+
+@test
 def tools_list_surface_is_pinned():
     """Every documented tool is present and nothing extra crept in."""
     tools = _tools_by_name()

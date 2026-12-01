@@ -1,0 +1,128 @@
+//! Credentials and the HTTP boundary for the tunnel-only listener.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Request header naming the caller's workspace. Its value is that workspace's
+/// token, minted at registration. Absent → the first workspace, which is what
+/// keeps agent configs written before workspaces existed working unchanged.
+pub const WORKSPACE_HEADER: &str = "x-octoweb-workspace";
+
+/// What a token grants. Every token names a workspace; tokens minted for one
+/// agent process also name the sidebar session that spawned it, which is how
+/// `render_ui` puts its surface in the chat the user is actually talking to.
+#[derive(Clone)]
+pub struct TokenScope {
+	pub workspace_id: String,
+	pub session_id: Option<u64>,
+}
+
+/// token → scope, shared between the HTTP thread and the main loop.
+pub type WorkspaceTokens = Arc<std::sync::RwLock<HashMap<String, TokenScope>>>;
+
+/// Never trust the routing header on the tunnel. Only the authenticated bearer
+/// chooses the workspace, even when the client also supplies routing metadata.
+fn tunnel_workspace(headers: &axum::http::HeaderMap, tokens: &WorkspaceTokens) -> Option<axum::http::HeaderValue> {
+	use axum::http::header::AUTHORIZATION;
+	let mut values = headers.get_all(AUTHORIZATION).iter();
+	let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+	if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {
+		return None;
+	}
+	let tokens = tokens.read().ok()?;
+	tokens.get(token).filter(|s| s.session_id.is_none())?;
+	let mut header = axum::http::HeaderValue::from_str(token).ok()?;
+	header.set_sensitive(true);
+	Some(header)
+}
+
+pub(super) async fn authenticate_tunnel(
+	axum::extract::State(tokens): axum::extract::State<WorkspaceTokens>,
+	mut request: axum::extract::Request,
+	next: axum::middleware::Next,
+) -> axum::response::Response {
+	use axum::http::{header, StatusCode};
+	use axum::response::IntoResponse;
+	let Some(token) = tunnel_workspace(request.headers(), &tokens) else {
+		return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+	};
+	request.headers_mut().remove(header::AUTHORIZATION);
+	request.headers_mut().insert(WORKSPACE_HEADER, token);
+	next.run(request).await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
+
+	#[tokio::test]
+	async fn tunnel_requires_auth_before_dispatch_and_replaces_the_routing_header() {
+		use axum::{middleware, routing::post, Router};
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let tokens: WorkspaceTokens = Arc::default();
+		tokens.write().unwrap().insert(
+			"key-a".into(),
+			TokenScope {
+				workspace_id: "a".into(),
+				session_id: None,
+			},
+		);
+		let app = Router::new()
+			.route(
+				"/mcp",
+				post(|headers: HeaderMap| async move {
+					assert!(!headers.contains_key(AUTHORIZATION));
+					assert_eq!(&headers[WORKSPACE_HEADER], "key-a");
+					"workspace A"
+				}),
+			)
+			.layer(middleware::from_fn_with_state(tokens.clone(), authenticate_tunnel));
+		let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+		for (auth, status) in [
+			("", 401),
+			("Authorization: Bearer other", 401),
+			("Authorization: Bearer key-a", 200),
+		] {
+			let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+			let req = format!("POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 0\r\nX-Octoweb-Workspace: key-b\r\n{auth}\r\n\r\n");
+			conn.write_all(req.as_bytes()).await.unwrap();
+			let mut reply = String::new();
+			conn.read_to_string(&mut reply).await.unwrap();
+			assert!(reply.starts_with(&format!("HTTP/1.1 {status} ")), "{reply}");
+			assert_eq!(reply.ends_with("workspace A"), status == 200);
+		}
+		server.abort();
+	}
+
+	#[test]
+	fn only_a_live_workspace_bearer_can_choose_the_route() {
+		let tokens: WorkspaceTokens = Arc::default();
+		for (key, session_id) in [("workspace-a", None), ("chat-a", Some(1))] {
+			tokens.write().unwrap().insert(
+				key.into(),
+				TokenScope {
+					workspace_id: "a".into(),
+					session_id,
+				},
+			);
+		}
+		let mut headers = HeaderMap::new();
+		headers.insert(WORKSPACE_HEADER, HeaderValue::from_static("workspace-b"));
+		assert!(tunnel_workspace(&headers, &tokens).is_none());
+		for value in ["Basic workspace-a", "Bearer ", "Bearer stale", "Bearer chat-a"] {
+			headers.insert(AUTHORIZATION, HeaderValue::from_static(value));
+			assert!(tunnel_workspace(&headers, &tokens).is_none());
+		}
+		headers.insert(AUTHORIZATION, HeaderValue::from_static("bearer workspace-a"));
+		assert_eq!(tunnel_workspace(&headers, &tokens).unwrap(), "workspace-a");
+		headers.append(AUTHORIZATION, HeaderValue::from_static("Bearer workspace-b"));
+		assert!(tunnel_workspace(&headers, &tokens).is_none());
+		headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer workspace-a"));
+		tokens.write().unwrap().clear();
+		assert!(tunnel_workspace(&headers, &tokens).is_none());
+	}
+}

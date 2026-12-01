@@ -262,6 +262,11 @@ pub fn html() -> String {
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
 
+  #tab-mcp .row-hint { max-width: none; color: var(--label); }
+  #tab-mcp .kb-reset-all { background: var(--fill-hover); color: var(--label); }
+  #tab-mcp button:disabled { opacity: .45; cursor: default; }
+  #mcp-command { width: 100%; font-family: monospace; }
+
   /* Keybindings */
   .keys { display: inline-flex; align-items: center; gap: 2px; }
   kbd.kbd {
@@ -461,6 +466,7 @@ pub fn html() -> String {
     <div class="tabs">
       <button class="tab active" data-pane="tab-general">General</button>
       <button class="tab" data-pane="tab-keybindings">Keyboard shortcuts</button>
+      <button class="tab" data-pane="tab-mcp">MCP</button>
       <button class="tab" data-pane="tab-proxies">Proxies</button>
       <button class="tab" data-pane="tab-extensions">Extensions</button>
       <button class="tab" data-pane="tab-mail">Mail</button>
@@ -680,6 +686,47 @@ pub fn html() -> String {
       </div>
     </div>
 
+    <div id="tab-mcp" class="tab-pane">
+      <div class="section">
+        <div class="section-title">Agent connection</div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" for="mcp-workspace">Copy config for workspace</label>
+            <span class="row-hint">The built-in octoweb server has one address per connection type. The secret in the copied config selects the workspace. Sidebar agents connect automatically; type /mcp list in a chat to see its servers and tools.</span>
+          </div>
+          <select id="mcp-workspace"></select>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <span class="row-label">On this Mac · Streamable HTTP</span>
+            <code id="mcp-local">Unavailable</code>
+            <span class="row-hint" id="mcp-local-hint">Paste the config into a trusted agent’s MCP settings. Its X-Octoweb-Workspace header selects this workspace. Never tunnel this local endpoint: it also accepts clients without a secret.</span>
+          </div>
+          <button type="button" class="kb-reset-all" id="mcp-copy-local" aria-describedby="mcp-local-hint" disabled>Copy local config</button>
+        </div>
+      </div>
+      <div class="section">
+        <div class="section-title">From another device · Cloudflare Quick Tunnel</div>
+        <div class="row with-hint"><div class="row-label-stack">
+          <label class="row-label" for="mcp-command">1. Start the tunnel on this Mac</label>
+          <span class="row-hint">Install once with <code>brew install cloudflared</code>. Run this command in Terminal. For temporary testing only: Cloudflare terminates HTTPS. This command forwards the read-only listener, not the local control endpoint.</span>
+          <textarea id="mcp-command" readonly rows="2" spellcheck="false">Unavailable</textarea>
+        </div></div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <span class="row-label">2. Connect a trusted remote agent</span>
+            <span class="row-hint" id="mcp-tunnel-hint">Copy the config and replace its placeholder URL with the printed HTTPS address plus /mcp. Keep the Authorization header. Anyone with this clipboard secret can read the selected workspace’s pages, history, mail, calendar and tasks, including shared accounts.</span>
+          </div>
+          <button type="button" class="kb-reset-all" id="mcp-copy-tunnel" aria-describedby="mcp-tunnel-hint" disabled>Copy tunnel config</button>
+        </div>
+        <div class="row with-hint"><div class="row-label-stack">
+          <span class="row-label">3. Stop sharing</span>
+          <span class="row-hint">Press Ctrl+C in Terminal before quitting Octoweb. Restarting Octoweb expires the secret; copy fresh config and use the new tunnel command next time.</span>
+        </div></div>
+      </div>
+      <div class="row" id="mcp-feedback" role="status"></div>
+    </div>
+
     <div id="tab-proxies" class="tab-pane">
       <div id="proxy-list"></div>
       <div class="kb-footer">
@@ -789,6 +836,31 @@ pub fn html() -> String {
   function ipc(msg) {
     window.ipc.postMessage(JSON.stringify(msg));
   }
+
+  var mcpWorkspace = document.getElementById('mcp-workspace');
+  var mcpFeedback = document.getElementById('mcp-feedback');
+  window.__setMcp = function(data) {
+    mcpWorkspace.replaceChildren();
+    data.workspaces.forEach(function(w) { mcpWorkspace.add(new Option(w[1], w[0], false, w[0] === data.active)); });
+    document.getElementById('mcp-local').textContent = data.local ? 'http://127.0.0.1:' + data.local + '/mcp' : 'Unavailable';
+    document.getElementById('mcp-command').value = data.tunnel
+      ? 'cloudflared tunnel --url http://127.0.0.1:' + data.tunnel + ' --http-host-header localhost' : 'Tunnel listener unavailable. Reopen Settings or restart Octoweb.';
+    document.getElementById('mcp-copy-local').disabled = !data.local || !mcpWorkspace.value;
+    document.getElementById('mcp-copy-tunnel').disabled = !data.tunnel || !mcpWorkspace.value;
+    mcpFeedback.textContent = '';
+  };
+  document.getElementById('mcp-command').addEventListener('focus', function() { this.select(); });
+  ['local', 'tunnel'].forEach(function(mode) {
+    document.getElementById('mcp-copy-' + mode).addEventListener('click', function() {
+      ipc({ type: 'copy_mcp_config', workspace: mcpWorkspace.value, tunnel: mode === 'tunnel' });
+    });
+  });
+  mcpWorkspace.addEventListener('change', function() { mcpFeedback.textContent = ''; });
+  window.__mcpCopied = function(ok, tunnel) {
+    mcpFeedback.textContent = !ok ? 'Could not copy. Reopen Settings to refresh the connection.'
+      : tunnel ? 'Tunnel config copied. Replace its URL with the printed HTTPS address plus /mcp.'
+      : 'Local config copied. Paste it only into a trusted agent.';
+  };
 
   function close() {
     cancelRecord();
