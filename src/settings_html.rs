@@ -706,10 +706,21 @@ pub fn html() -> String {
         </div>
       </div>
       <div class="section">
-        <div class="section-title">From another device · Cloudflare Quick Tunnel</div>
+        <div class="section-title">From another device</div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" for="mcp-provider">Tunnel provider</label>
+            <span id="mcp-setup" class="row-hint"></span>
+          </div>
+          <select id="mcp-provider" aria-describedby="mcp-setup">
+            <option data-setup="Install with brew install cloudflared. No account required." data-command="cloudflared tunnel --url http://127.0.0.1:PORT --http-host-header localhost">Cloudflare Quick Tunnel</option>
+            <option data-setup="Install with brew install --cask ngrok. Run the add-authtoken command from your ngrok dashboard once; use your ngrok token, not your MCP secret." data-command="ngrok http http://127.0.0.1:PORT --host-header=localhost --inspect=false">ngrok</option>
+            <option data-setup="Install with brew install localtunnel. No account required." data-command="lt --port PORT --local-host 127.0.0.1">Localtunnel</option>
+          </select>
+        </div>
         <div class="row with-hint"><div class="row-label-stack">
           <label class="row-label" for="mcp-command">1. Start the tunnel on this Mac</label>
-          <span class="row-hint">Install once with <code>brew install cloudflared</code>. Run this command in Terminal. For temporary testing only: Cloudflare terminates HTTPS. This command forwards the read-only listener, not the local control endpoint.</span>
+          <span class="row-hint">Run the command in Terminal. It forwards only the read-only MCP listener. The provider terminates HTTPS and can see requests and responses, so choose one you trust.</span>
           <textarea id="mcp-command" readonly rows="2" spellcheck="false">Unavailable</textarea>
         </div></div>
         <div class="row with-hint">
@@ -839,12 +850,23 @@ pub fn html() -> String {
 
   var mcpWorkspace = document.getElementById('mcp-workspace');
   var mcpFeedback = document.getElementById('mcp-feedback');
+  var mcpProvider = document.getElementById('mcp-provider');
+  var mcpTunnelPort;
+  function showTunnelCommand() {
+    var option = mcpProvider.selectedOptions[0];
+    document.getElementById('mcp-setup').textContent = option.dataset.setup;
+    document.getElementById('mcp-command').value = mcpTunnelPort
+      ? option.dataset.command.replace('PORT', mcpTunnelPort)
+      : 'Tunnel listener unavailable. Reopen Settings or restart Octoweb.';
+  }
+  mcpProvider.addEventListener('change', showTunnelCommand);
+  showTunnelCommand();
   window.__setMcp = function(data) {
     mcpWorkspace.replaceChildren();
     data.workspaces.forEach(function(w) { mcpWorkspace.add(new Option(w[1], w[0], false, w[0] === data.active)); });
     document.getElementById('mcp-local').textContent = data.local ? 'http://127.0.0.1:' + data.local + '/mcp' : 'Unavailable';
-    document.getElementById('mcp-command').value = data.tunnel
-      ? 'cloudflared tunnel --url http://127.0.0.1:' + data.tunnel + ' --http-host-header localhost' : 'Tunnel listener unavailable. Reopen Settings or restart Octoweb.';
+    mcpTunnelPort = data.tunnel;
+    showTunnelCommand();
     document.getElementById('mcp-copy-local').disabled = !data.local || !mcpWorkspace.value;
     document.getElementById('mcp-copy-tunnel').disabled = !data.tunnel || !mcpWorkspace.value;
     mcpFeedback.textContent = '';
