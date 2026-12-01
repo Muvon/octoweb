@@ -284,7 +284,7 @@ Every shortcut is configurable in Settings (`⌘,`) — remaps persist to `~/.co
 | `⌘E` | Edit address |
 | `⌘S` | Screenshot (viewport) — copy to clipboard |
 | `⌘⇧S` | Screenshot (full page) — copy to clipboard |
-| `⌘F` | Toggle find-in-page bar |
+| `⌘F` | Find in the focused page, assistant, or terminal pane |
 | `⌘⇧F` | Follow a link on the page by keyboard |
 | `⌘/` | Show keyboard shortcuts |
 | `⌘,` | Settings |
@@ -427,7 +427,7 @@ Prompt history works the same as the sidebar (`Ctrl+P/N/R/E/U`).
 
 ### Find-in-page (`⌘F`)
 
-Full-text search with highlighting. Uses CSS Custom Highlight API for fast, native rendering.
+On a page, matches use the CSS Custom Highlight API. In the terminal, Find searches only the focused split’s output, including scrollback; Escape returns the keyboard to that shell.
 
 | Shortcut | Action |
 |----------|--------|

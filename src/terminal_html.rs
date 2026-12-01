@@ -20,6 +20,7 @@
 
 const XTERM_JS: &str = include_str!("../assets/lib/xterm.min.js");
 const XTERM_CSS: &str = include_str!("../assets/lib/xterm.css");
+const SEARCH_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-search.min.js");
 const FIT_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-fit.min.js");
 const WEB_LINKS_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-web-links.min.js");
 const WEBGL_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-webgl.min.js");
@@ -137,7 +138,14 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   .tab:hover .close, .tab.active .close { opacity: 1; }
   .tab .close:hover { background: var(--fill-hover); }
 
-  #new-btn, #fullscreen-btn, #close-btn {
+  #find:not([hidden]) { display: flex; align-items: center; gap: 2px; }
+  #find-query {
+    width: min(160px, 26vw); padding: 3px 6px; border: none; border-radius: var(--r-ctl);
+    background: var(--fill); color: var(--label); font: inherit;
+  }
+  #find-status { color: var(--label-2); font-variant-numeric: tabular-nums; }
+
+  #find button, #new-btn, #fullscreen-btn, #close-btn {
     flex-shrink: 0;
     display: flex;
     align-items: center;
@@ -152,7 +160,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     transition: background var(--t-fast), color var(--t-fast);
   }
   #new-btn svg, #fullscreen-btn svg, #close-btn svg { width: 14px; height: 14px; }
-  #new-btn:hover, #fullscreen-btn:hover, #close-btn:hover { background: var(--fill-hover); }
+  #find button:hover, #new-btn:hover, #fullscreen-btn:hover, #close-btn:hover { background: var(--fill-hover); }
   #new-btn:active, #fullscreen-btn:active, #close-btn:active { background: var(--fill-press); }
   #fullscreen-btn.active {
     color: var(--accent);
@@ -181,6 +189,13 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   <div id="resize-handle" role="separator" aria-label="Resize terminal" aria-orientation="horizontal" tabindex="0"></div>
   <div id="bar">
     <div id="tabs" role="tablist" aria-label="Terminals"></div>
+    <div id="find" role="search" aria-label="Terminal pane" hidden>
+      <input id="find-query" type="text" placeholder="Find in pane" aria-label="Find in focused terminal pane" autocomplete="off" spellcheck="false">
+      <span id="find-status" role="status"></span>
+      <button id="find-prev" title="Previous match (⇧Enter)" aria-label="Previous match" aria-keyshortcuts="Shift+Enter">↑</button>
+      <button id="find-next" title="Next match (Enter)" aria-label="Next match" aria-keyshortcuts="Enter">↓</button>
+      <button id="find-close" title="Close find (Esc)" aria-label="Close find" aria-keyshortcuts="Escape">×</button>
+    </div>
     <button id="new-btn" type="button" title="New terminal" aria-label="New terminal">
       <svg width="10" height="10" viewBox="0 0 10 10" fill="none">
         <path d="M5 1v8M1 5h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
@@ -205,6 +220,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   <div id="terms"></div>
 </div>
 <script>/*@@XTERM_JS@@*/</script>
+<script>/*@@SEARCH_ADDON_JS@@*/</script>
 <script>/*@@FIT_ADDON_JS@@*/</script>
 <script>/*@@WEB_LINKS_ADDON_JS@@*/</script>
 <script>/*@@WEBGL_ADDON_JS@@*/</script>
@@ -445,6 +461,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   }
 
   function disposePane(p) {
+    if (findPane === p) closeFind();
     panes.delete(p.id);
     ipc({ type: 'close', id: p.id });
     p.term.dispose();
@@ -689,6 +706,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   // is the lowest pane id free in every workspace.
   window.__termSpace = function(ws, layout, floor) {
     nextId = Math.max(nextId, floor);
+    if (findPane && space.ws !== ws) closeFind();
     if (space) space.tabsEl.hidden = space.termsEl.hidden = true;
     space = spaces.get(ws);
     if (!space) {
@@ -712,6 +730,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   window.__termDrop = function(ws) {
     const s = spaces.get(ws);
     if (!s) return;
+    if (findPane && findPane.tab.space === s) closeFind();
     panes.forEach(function(p) {
       if (p.tab.space !== s) return;
       panes.delete(p.id);
@@ -737,6 +756,82 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     if (error) p.term.write('\x1b[31m' + error + '\x1b[0m\r\n');
     else pump(p);
   };
+
+  const find = document.getElementById('find');
+  const query = document.getElementById('find-query');
+  const status = document.getElementById('find-status');
+  const prev = document.getElementById('find-prev');
+  const next = document.getElementById('find-next');
+  let findPane = null, search = null;
+
+  window.__termFind = function() {
+    const pane = space && space.active && space.active.focused;
+    if (!pane) return;
+    if (findPane !== pane) {
+      closeFind();
+      findPane = pane;
+      search = new SearchAddon.SearchAddon();
+      pane.term.loadAddon(search);
+      const order = Array.from(pane.tab.el.querySelectorAll('.pane'));
+      query.placeholder = order.length === 1 ? 'Find in pane' : 'Find in pane ' + (order.indexOf(pane.el) + 1);
+      query.setAttribute('aria-label', query.placeholder + ': ' + pane.title);
+      search.onDidChangeResults(function(r) {
+        const label = !query.value ? '' : !r.resultCount ? 'No matches' :
+          r.resultCount === 1000 ? '1000+ matches' : (r.resultIndex + 1) + ' of ' + r.resultCount;
+        if (status.textContent !== label) status.textContent = label;
+        prev.disabled = next.disabled = !r.resultCount;
+      });
+      prev.disabled = next.disabled = true;
+      find.hidden = false;
+    }
+    query.focus();
+    query.select();
+  };
+
+  function closeFind() {
+    if (!findPane) return;
+    if (query.value) findPane.term.clearSelection();
+    search.dispose();
+    findPane = search = null;
+    find.hidden = true;
+    query.value = status.textContent = '';
+  }
+
+  function returnToShell() {
+    const pane = findPane;
+    closeFind();
+    pane.term.focus();
+  }
+
+  function findMatch(backward, incremental) {
+    const colors = theme();
+    const options = { incremental, decorations: {
+      matchBorder: '#888888', matchOverviewRuler: '#888888',
+      activeMatchBorder: colors.foreground, activeMatchColorOverviewRuler: colors.foreground
+    } };
+    if (backward) search.findPrevious(query.value, options);
+    else search.findNext(query.value, options);
+  }
+
+  query.addEventListener('input', function() { findMatch(false, true); });
+  find.addEventListener('keydown', function(e) {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') returnToShell();
+    else if (e.key === 'Enter' && e.target === query) findMatch(e.shiftKey, false);
+    else return;
+    e.preventDefault();
+  });
+  find.addEventListener('focusout', function(e) {
+    if (!find.contains(e.relatedTarget)) closeFind();
+  });
+  // Safari doesn't focus buttons on click. Keep the field from blurring
+  // (and dismissing Find) before the button's click is delivered.
+  find.addEventListener('mousedown', function(e) {
+    if (e.target.closest('button')) e.preventDefault();
+  });
+  prev.onclick = function() { findMatch(true, false); query.focus(); };
+  next.onclick = function() { findMatch(false, false); query.focus(); };
+  document.getElementById('find-close').onclick = returnToShell;
 
   window.__termNew = openTab;
 
@@ -797,6 +892,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
         .replace("/*@@XTERM_CSS@@*/", XTERM_CSS)
         .replace("/*@@XTERM_JS@@*/", XTERM_JS)
         .replace("/*@@FIT_ADDON_JS@@*/", FIT_ADDON_JS)
+        .replace("/*@@SEARCH_ADDON_JS@@*/", SEARCH_ADDON_JS)
         .replace("/*@@WEB_LINKS_ADDON_JS@@*/", WEB_LINKS_ADDON_JS)
         .replace("/*@@WEBGL_ADDON_JS@@*/", WEBGL_ADDON_JS)
         .replace("/*@@UNICODE11_ADDON_JS@@*/", UNICODE11_ADDON_JS)

@@ -493,6 +493,7 @@ fn terminal_keybind_to_event(action: keybindings::Action) -> Option<AppEvent> {
 		A::Inbox => AppEvent::ToggleInbox,
 		A::Calendar => AppEvent::ToggleCalendar,
 		A::SidebarFullscreen => AppEvent::ToggleTerminalFullscreen,
+		A::Find => AppEvent::TerminalScript("window.__termFind()"),
 		A::NewSession => AppEvent::TerminalScript("window.__termNew()"),
 		A::CloseTab => AppEvent::TerminalScript("window.__termClose()"),
 		A::Back => AppEvent::TerminalScript("window.__termPane(-1)"),
@@ -15486,6 +15487,11 @@ mod keybinding_dispatch_tests {
 				action.id()
 			);
 		}
+		assert!(matches!(idle(A::Find), Some(AppEvent::ToggleFindBar)));
+		assert!(matches!(
+			terminal_keybind_to_event(A::Find),
+			Some(AppEvent::TerminalScript("window.__termFind()"))
+		));
 		for action in [A::NewSession, A::CloseTab, A::Back, A::Forward] {
 			assert!(matches!(
 				terminal_keybind_to_event(action),
