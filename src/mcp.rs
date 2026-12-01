@@ -20,7 +20,7 @@
 //! actions auto-retry until actionable — see dom_actions.rs):
 //! - `browser_click` / `browser_hover` / `browser_type`
 //! - `browser_press_key` / `browser_select_option`
-//! - `browser_scroll` / `browser_wait` / `browser_screenshot` / `browser_start_video` / `browser_stop_video`
+//! - `browser_scroll` / `browser_wait` / `browser_screenshot` / `browser_control_animations` / `browser_start_video` / `browser_stop_video`
 //! - `browser_handle_dialog` / `browser_upload_file` — arm answers for native
 //!   dialogs and file choosers before the click that triggers them
 //!
@@ -887,6 +887,24 @@ pub struct FillFormRequest {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationAction {
+	Pause,
+	Seek,
+	Resume,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AnimationRequest {
+	#[schemars(description = "Tab to target. Omit for this workspace's current tab.")]
+	pub tab_id: Option<usize>,
+	#[schemars(description = "Pause at current times, seek and hold, or resume animations this tool paused.")]
+	pub action: AnimationAction,
+	#[schemars(description = "Local animation time in milliseconds. Required only for seek.")]
+	pub time_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct StartVideoRequest {
 	#[schemars(description = "Tab to record. Omit for this workspace's current tab.")]
 	pub tab_id: Option<usize>,
@@ -1710,6 +1728,33 @@ impl McpServer {
 	}
 
 	#[tool(
+		description = "Pause, seek or resume current CSS animations, transitions and Web Animations in this tab and its same-origin frames. Seek sets each effect's local time, waits for paint, and holds it for browser_screenshot. Does not control video, JavaScript timers or scroll timelines."
+	)]
+	async fn browser_control_animations(
+		&self,
+		Parameters(req): Parameters<AnimationRequest>,
+	) -> Result<CallToolResult, McpError> {
+		let (action, time) = match (req.action, req.time_ms) {
+			(AnimationAction::Pause, None) => ("pause", 0),
+			(AnimationAction::Resume, None) => ("resume", 0),
+			(AnimationAction::Seek, Some(time)) => ("seek", time),
+			_ => {
+				return Ok(err_result(
+					"time_ms is required for seek and not accepted for pause or resume".into(),
+				))
+			}
+		};
+		self.browser_execute_js(Parameters(ExecuteJsRequest {
+			tab_id: req.tab_id,
+			script: include_str!("animation_control.js")
+				.replace("__ACTION__", action)
+				.replace("__TIME_MS__", &time.to_string()),
+			timeout_ms: None,
+		}))
+		.await
+	}
+
+	#[tool(
 		description = "Start a silent MP4 of one tab's viewport, including a background tab. Returns the tab_id after the first frame: perform the actions you want to capture, then call browser_stop_video on the same tab. One active recording per browser, maximum 15 seconds, longest edge at most 1280 pixels. No desktop, browser chrome or audio."
 	)]
 	async fn browser_start_video(
@@ -1724,7 +1769,7 @@ impl McpServer {
 	}
 
 	#[tool(
-		description = "Finish the tab's recording (use the tab_id from start; collect within two minutes after its 15-second limit). Returns a local MP4 path, encoded frame count, size and duration without closing the tab. The caller owns the file. Closing the tab discards an uncollected clip."
+		description = "Finish the tab's recording (use the tab_id from start; collect within two minutes after its 15-second limit). Returns a local MP4 path, encoded frame count, size, duration_ms, skipped_capture_attempts, longest_gap_ms and a bounded timestamped trace of main-document clicks, navigations, console errors and failed requests. The caller owns the file. Closing the tab discards an uncollected clip."
 	)]
 	async fn browser_stop_video(&self, Parameters(req): Parameters<TabIdRequest>) -> Result<CallToolResult, McpError> {
 		self.video(req.tab_id, None).await

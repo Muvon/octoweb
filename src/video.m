@@ -12,14 +12,17 @@ typedef int32_t (^Reply)(int32_t, const char *);
 static const double limit = 15.0;
 static char recorderKey;
 
-@interface OWRecorder : NSObject <AVAssetWriterDelegate> {
+@interface OWRecorder : NSObject <AVAssetWriterDelegate, WKScriptMessageHandler> {
 @public
     __weak WKWebView *view;
     Reply started, stopped;
     NSString *failure;
     BOOL finishing, finished, busy;
     NSInteger width, height, frames;
-    double began, duration, requestedAt;
+    NSUInteger skipped, traceDropped;
+    double began, duration, requestedAt, lastFrame, longestGap;
+    NSMutableArray *trace;
+    __weak WKUserContentController *controller;
     NSMutableData *movie; // Compressed segments only. Nothing touches disk until explicit collection.
     WKSnapshotConfiguration *snapshot;
     dispatch_source_t timer;
@@ -82,6 +85,9 @@ static __weak OWRecorder *active;
     [writer startSessionAtSourceTime:kCMTimeZero];
     encoder = dispatch_queue_create("octoweb.video.encode", DISPATCH_QUEUE_SERIAL);
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    trace = [NSMutableArray array];
+    controller = view.configuration.userContentController;
+    [controller addScriptMessageHandler:self name:@"octowebVideoEvent"];
     requestedAt = CACurrentMediaTime();
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / fps, NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{ [self tick]; });
@@ -124,7 +130,9 @@ static __weak OWRecorder *active;
     if (began && now - began >= limit) { [self finish:nil]; return; }
     if (!frames && now - requestedAt > 4) { [self finish:@"Timed out capturing the first frame"]; return; }
     // Backpressure: skip this tick instead of accumulating snapshots or duplicating a late frame.
-    if (busy || !input.readyForMoreMediaData) return;
+    unsigned long ticks = dispatch_source_get_data(timer);
+    if (ticks > 1) skipped += ticks - 1; // Timer expirations coalesced while the main queue was busy.
+    if (busy || !input.readyForMoreMediaData) { skipped++; return; }
     CGSize size = view.bounds.size;
     if (size.width < 2 || size.height < 2) { [self finish:@"Tab has no drawable viewport"]; return; }
     snapshot.snapshotWidth = @(size.width * MIN(width / size.width, height / size.height)
@@ -145,6 +153,8 @@ static __weak OWRecorder *active;
             dispatch_async(dispatch_get_main_queue(), ^{
                 self->busy = NO;
                 if (problem) { [self finish:problem]; return; }
+                self->longestGap = MAX(self->longestGap, offset - self->lastFrame);
+                self->lastFrame = offset;
                 self->frames++;
                 if (self->started && !self->finishing) {
                     Reply reply = self->started;
@@ -156,10 +166,22 @@ static __weak OWRecorder *active;
     }];
 }
 
+// Timestamp receipt, on the same monotonic clock as video PTS; never retain arbitrary page data.
+- (void)userContentController:(WKUserContentController *)sender didReceiveScriptMessage:(WKScriptMessage *)msg {
+    if (!began || finishing || msg.webView != view || !msg.frameInfo.isMainFrame) return;
+    double offset = CACurrentMediaTime() - began;
+    if (offset >= limit) return;
+    id kind = msg.body;
+    if (![kind isKindOfClass:NSString.class] || ![@[@"click", @"navigation", @"console_error", @"request_failed"] containsObject:kind]) return;
+    if (trace.count >= 128) { traceDropped++; return; }
+    [trace addObject:@{ @"time_ms":@(llround(offset * 1000)), @"kind":kind }];
+}
+
 - (void)finish:(NSString *)error {
     if (error) failure = error;
     if (finishing) return;
     finishing = YES;
+    [controller removeScriptMessageHandlerForName:@"octowebVideoEvent"];
     dispatch_source_cancel(timer);
     timer = nil;
     duration = began ? MIN(limit, CACurrentMediaTime() - began) : 0;
@@ -219,7 +241,8 @@ static __weak OWRecorder *active;
     if (failure) stopped(false, failure.UTF8String);
     else {
         NSDictionary *result = @{ @"path":file.path, @"mime_type":@"video/mp4", @"frames":@(frames),
-            @"bytes":@(movie.length), @"width":@(width), @"height":@(height), @"duration_ms":@(llround(duration * 1000)) };
+            @"skipped_capture_attempts":@(skipped), @"longest_gap_ms":@(llround(MAX(longestGap, duration - lastFrame) * 1000)),
+            @"trace":trace, @"trace_dropped":@(traceDropped), @"bytes":@(movie.length), @"width":@(width), @"height":@(height), @"duration_ms":@(llround(duration * 1000)) };
         NSData *json = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
         handedOff = stopped(true, [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
     }

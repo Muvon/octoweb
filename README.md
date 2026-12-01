@@ -57,7 +57,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard �
 - **AI sidebar** (`⌘⇧A`) — Chat with a local AI agent about the current page. Streaming responses, code blocks with copy.
 - **Inline AI edit** (`⌘⇧E`) — Select text on any page, transform it with AI. Rewrite, summarize, translate.
 - **Proactive learning** — Background agent periodically analyzes your browsing and memorizes patterns. **Off by default** — it reads your tabs, history and page text, so you turn it on deliberately in Settings (`⌘,`).
-- **MCP server** — 46 tools for AI clients to control the browser. Navigate, click, type, screenshot, extract content, read and search mail, read the calendar and draft events, list and add tasks.
+- **MCP server** — 47 tools for AI clients to control the browser. Navigate, click, type, screenshot, extract content, read and search mail, read the calendar and draft events, list and add tasks.
 - **Mail** (`⌘⇧I`) — Gmail, iCloud, Outlook, Private Email, or any IMAP account in a pane beside the page: Important and Other, single-key triage, snooze, undo send, send later, search, attachment previews. Accounts are scoped per workspace.
 - **Calendar** (`⌘⇧D`) — The calendars of those same accounts (Google Calendar, Outlook, iCloud, CalDAV) in the pane: the next meeting with a Join button, an alert before it starts, `⌘J` to join from anywhere, list/day/week views, RSVP, quick add in plain English ("Lunch with anna@x.com tomorrow 1pm"), and your free times copied as text. Subscribe to `webcal://` / ICS feeds, import `.ics` files (drop them on the pane), and answer invitations right in the mail message. With mail AI on: an event drafted from an email, free times offered in a reply, meeting prep from the guests' mail and last notes, and tasks or a follow-up from the meeting's notes.
 - **Notes** (`⌘⇧J`) — One markdown file per workspace. `⌥⌘J` captures the page as a task, or the selection as a quote.
@@ -201,6 +201,7 @@ Claude Desktop / octomind / any MCP client
 | `browser_press_key` | Press a key; Enter on a form input submits like a real keypress |
 | `browser_select_option` | Select an option in a `<select>` by value or label |
 | `browser_screenshot` | Take a screenshot (`full_page: true` for entire page) |
+| `browser_control_animations` | Pause, seek to a reproducible frame, or resume CSS and Web Animations. |
 | `browser_start_video` / `browser_stop_video` | Record and collect a silent H.264 MP4 of one tab, including off-screen animations. [Limits, ownership and comparison](docs/video-capture.md) |
 | `browser_console_messages` | Recent console output + JS errors of the page |
 | `browser_network_requests` | Recent fetch/XHR activity with statuses and timings |

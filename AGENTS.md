@@ -12,7 +12,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── notes.rs              ← Per-workspace notes file and its tasks (specs/003-tasks): task lines, 📅 dates, meeting sections
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
-   ├── mcp.rs                ← MCP server — 46 browser, mail, calendar and tasks tools over HTTP JSON-RPC
+   ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
    ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation
    │
    ├── calendar.rs           ← Calendar engine (specs/002-calendar): store, sync thread, next meeting, availability
@@ -93,13 +93,13 @@ Every assistant runs as a session on ONE `octomind server` process, reached over
 
 ### MCP — Browser Control Server (`mcp.rs`)
 
-HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CONFIG_DIR` isolates the profile for side-by-side instances). External AI agents control the browser via 46 tools:
+HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CONFIG_DIR` isolates the profile for side-by-side instances). External AI agents control the browser via 47 tools:
 
 | Category | Tools |
 |----------|-------|
 | Navigation | `browser_navigate` (always background), `browser_go_back`, `browser_go_forward`, `browser_reload`, `browser_wait` |
 | Tab management | `browser_get_tabs`, `browser_get_current_tab`, `browser_switch_tab`, `browser_close_tab` |
-| Page content | `browser_snapshot`, `browser_get_page_info`, `browser_get_page_content`, `browser_execute_js`, `browser_screenshot`, `browser_start_video`, `browser_stop_video` |
+| Page content | `browser_snapshot`, `browser_get_page_info`, `browser_get_page_content`, `browser_execute_js`, `browser_screenshot`, `browser_control_animations`, `browser_start_video`, `browser_stop_video` |
 | Interaction | `browser_click`, `browser_hover`, `browser_type`, `browser_fill_form`, `browser_scroll`, `browser_press_key`, `browser_select_option`, `browser_dismiss_overlay` |
 | Dialogs & uploads | `browser_handle_dialog`, `browser_upload_file` (arm before the triggering click) |
 | Diagnostics | `browser_console_messages`, `browser_network_requests` |

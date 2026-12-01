@@ -207,6 +207,10 @@ pub const COMBINED_SCRIPT: &str = r#"
   var _ipcHandler = window.webkit.messageHandlers.ipc;
   function _ipc(obj) { _ipcHandler.postMessage(JSON.stringify(obj)); }
 
+  // Only the recording view has this handler. Never send URLs, text or request bodies.
+  function videoEvent(kind) { window.webkit?.messageHandlers?.octowebVideoEvent?.postMessage(kind); }
+  videoEvent('navigation');
+
   // ── Native-function masking ───────────────────────────────────────────────
   // The instrumentation below replaces natives (fetch, XHR, console,
   // addEventListener, History, getUserMedia). Bot deterrents fingerprint that
@@ -319,6 +323,7 @@ pub const COMBINED_SCRIPT: &str = r#"
       var url = location.href;
       if (url !== _lastUrl) {
         _lastUrl = url;
+        videoEvent('navigation');
         _ipc({ type: 'url_changed', url: url });
       }
     }
@@ -738,7 +743,10 @@ pub const COMBINED_SCRIPT: &str = r#"
     var netSeq = 0;
     function ring(seq) {
       var b = [];
-      b.push2 = function (e) { if (seq) { e.seq = ++netSeq; window.__octoweb_netseq = netSeq; } b.push(e); if (b.length > 200) b.shift(); };
+      b.push2 = function (e) {
+        if (e.level === 'error') videoEvent('console_error');
+        if (e.status >= 400 || e.error || (e.type === 'xhr' && e.status === 0)) videoEvent('request_failed');
+        if (seq) { e.seq = ++netSeq; window.__octoweb_netseq = netSeq; } b.push(e); if (b.length > 200) b.shift(); };
       return b;
     }
     var con = ring(false), net = ring(true), res = ring(true);
@@ -902,6 +910,7 @@ pub const COMBINED_SCRIPT: &str = r#"
   // they bypass this listener and go through the native handler where
   // window.opener is preserved.
   document.addEventListener('click', function (e) {
+    videoEvent('click');
     var el = e.target;
     while (el && el.tagName !== 'A') el = el.parentElement;
     if (!el) return;

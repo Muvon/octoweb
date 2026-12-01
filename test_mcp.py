@@ -375,7 +375,7 @@ EXPECTED_TOOLS = {
     "browser_close_tab", "browser_snapshot", "browser_get_page_info",
     "browser_get_page_content", "browser_execute_js", "browser_click", "browser_type",
     "browser_fill_form", "browser_dismiss_overlay", "browser_hover", "browser_scroll",
-    "browser_press_key", "browser_select_option", "browser_screenshot", "browser_start_video", "browser_stop_video",
+    "browser_press_key", "browser_select_option", "browser_screenshot", "browser_control_animations", "browser_start_video", "browser_stop_video",
     "browser_console_messages", "browser_network_requests", "browser_handle_dialog",
     "browser_upload_file", "browser_get_history", "browser_search_history_content",
     "browser_get_later", "browser_get_playing_tabs", "render_ui",
@@ -1178,6 +1178,9 @@ def recorded_clip(tab):
            and path.name == "viewport.mp4", "not a recorder artifact in the test user's temporary directory")
     try:
         expect(0 < path.stat().st_size == clip["bytes"] <= 8 * 1024 * 1024, str(clip))
+        expect(isinstance(clip["skipped_capture_attempts"], int) and clip["skipped_capture_attempts"] >= 0, str(clip))
+        # All inter-frame gaps plus the final hold sum to the duration.
+        expect(clip["duration_ms"] / clip["frames"] - 1 <= clip["longest_gap_ms"] <= clip["duration_ms"], str(clip))
         yield clip, path
     finally:
         path.unlink()
@@ -1199,6 +1202,76 @@ def video_is_tab_scoped_and_time_bounded():
         })()""", "timeout_ms": 22000}, timeout=25)
         with recorded_clip(tab) as (clip, _):
             expect(clip["duration_ms"] == 15000 and 1 < clip["frames"] <= 31, str(clip))
+
+
+@test
+def video_animation_control_holds_repeatable_frames():
+    with fixture_tab("video.html") as tab:
+        def control(action, **kwargs):
+            return json.loads(tool_text("browser_control_animations", {"tab_id": tab, "action": action, **kwargs}))
+
+        expect(call_tool("browser_control_animations", {"tab_id": tab, "action": "seek"})[0], "missing seek time accepted")
+        expect(control("pause")["affected"] == 0, "empty document has animations")
+        exec_js(tab, """(() => {
+          document.body.style.animationDuration = '100s';
+          document.body.classList.add('playing');
+          const button = document.querySelector('button');
+          button.style.transition = 'opacity 100s linear';
+          getComputedStyle(button).opacity;
+          button.style.opacity = 0;
+          const child = document.body.appendChild(document.createElement('iframe')).contentDocument;
+          const held = child.body.animate([{opacity: 0}, {opacity: 1}], 100000);
+          held.pause();
+        })()""")
+        expect(control("pause")["affected"] == 3, "did not pause CSS animation, transition and WAAPI effect")
+        pixels = []
+        for t in (50000, 25000, 50000):
+            expect(control("seek", time_ms=t)["affected"] == 3, "held animation disappeared")
+            state = json.loads(exec_js(tab, """({
+              times: [...document.getAnimations(), ...frames[0].document.getAnimations()].map(a => a.currentTime),
+              opacity: Number(getComputedStyle(document.querySelector('button')).opacity)
+            })"""))
+            expect(state["times"] == [t] * 3 and state["opacity"] == 1 - t / 100000, str(state))
+            error, content, text = call_tool("browser_screenshot", {"tab_id": tab})
+            expect(not error, text)
+            png = next(item["data"] for item in content if item["type"] == "image")
+            pixels.append(json.loads(exec_js(tab, """(async () => {
+              const image = new Image();
+              image.src = 'data:image/png;base64,""" + png + """';
+              await image.decode();
+              const ctx = document.createElement('canvas').getContext('2d');
+              ctx.drawImage(image, image.width / 2, image.height / 2, 1, 1, 0, 0, 1, 1);
+              return Array.from(ctx.getImageData(0, 0, 1, 1).data);
+            })()""")))
+        expect(pixels[0] == pixels[2] and pixels[0] != pixels[1], f"seek did not reproduce painted pixels: {pixels}")
+        expect(control("resume")["affected"] == 2, "resumed an originally paused effect")
+        expect(control("resume")["affected"] == 0, "double resume restarted effects")
+        expect(json.loads(exec_js(tab, "frames[0].document.getAnimations()[0].playState"))
+               == "paused", "page-owned pause lost")
+
+
+@test
+def video_trace_follows_the_recorded_document():
+    with fixture_tab("video.html") as tab, fixture_tab("video.html") as other:
+        tool_text("browser_start_video", {"tab_id": tab})
+        exec_js(other, "console.error('other tab')")
+        tool_text("browser_click", {"tab_id": tab, "selector": "button", "expect": "text:Finished"})
+        exec_js(tab, "fetch('/missing-video-resource').then(r => r.status)")
+        navigate(fixture_url("basic.html"), tab)
+        exec_js(tab, "console.error('after navigation')")
+        with recorded_clip(tab) as (clip, _):
+            trace = clip["trace"]
+            kinds = [e["kind"] for e in trace]
+            expect(kinds[0] == "click" and "request_failed" in kinds
+                   and "navigation" in kinds[kinds.index("request_failed")+1:] and kinds[-1] == "console_error", str(trace))
+            times = [e["time_ms"] for e in trace]
+            expect(times == sorted(times) and 0 <= times[0] <= times[-1] <= clip["duration_ms"], str(trace))
+            expect(clip["trace_dropped"] == 0, str(clip))
+        tool_text("browser_start_video", {"tab_id": tab})
+        exec_js(tab, "Array.from({length: 130}, () => console.error('bounded trace'))")
+        with recorded_clip(tab) as (clip, _):
+            expect([e["kind"] for e in clip["trace"]] == ["console_error"] * 128
+                   and clip["trace_dropped"] == 2, str(clip))
 
 
 @test
