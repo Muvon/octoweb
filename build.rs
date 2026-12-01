@@ -7,7 +7,7 @@ fn main() {
 		"x86_64" => "x86_64",
 		other => panic!("unsupported macOS architecture: {other}"),
 	};
-	for name in ["video", "menu_download"] {
+	for name in ["video", "menu_download", "sidebar_player"] {
 		let source = format!("src/{name}.m");
 		let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{name}.o"));
 		let status = Command::new("xcrun")
@@ -39,6 +39,7 @@ fn main() {
 	println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
 	for framework in [
 		"AVFoundation",
+		"AVKit",
 		"CoreMedia",
 		"CoreVideo",
 		"VideoToolbox",

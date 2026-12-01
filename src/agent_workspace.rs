@@ -24,6 +24,14 @@ fn workspace_dir(shared: &Path, workspace_id: &str, role: &str) -> PathBuf {
 	}
 }
 
+pub fn root(workspace_id: &str, role: &str) -> Option<PathBuf> {
+	Some(workspace_dir(
+		&dirs::home_dir()?.join(".local/share/octoweb"),
+		workspace_id,
+		role,
+	))
+}
+
 /// Preserve Default's existing Octomind scope and give other assistant
 /// workspaces their own cwd. All roles retain the same local tool setup.
 pub fn prepare(workspace_id: &str, role: &str) -> anyhow::Result<PathBuf> {

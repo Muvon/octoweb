@@ -1163,6 +1163,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   /* ── Markdown content inside agent bubbles ──────────────────────────────── */
   .msg.agent .msg-bubble p { margin: 0 0 8px; }
   .msg.agent .msg-bubble p:last-child { margin-bottom: 0; }
+  .play-video {
+    font: inherit; color: var(--accent); text-decoration: underline; cursor: pointer;
+    padding: 0; border: 0; background: transparent;
+  }
+  .play-video:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   /* Markdown images: fit the bubble, keep aspect ratio, small images stay native size */
   .msg.agent .msg-bubble img {
     max-width: 100%;
@@ -3181,6 +3186,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   const ICON_CHECK_CIRCLE = '/* ICON_CHECK_CIRCLE */';
   const ICON_X_CIRCLE     = '/* ICON_X_CIRCLE */';
 
+  function isLocalMovie(target) {
+    return !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(target.replace(/^file:\/\/\//i, '/')) &&
+      /\.(mp4|m4v|mov)$/i.test(target);
+  }
+
   // Configure marked with an explicit allowlist boundary. Agent Markdown is
   // untrusted: raw HTML is displayed as text, URLs are scheme-checked, and
   // every value inserted into generated HTML is escaped first.
@@ -3211,6 +3221,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       },
       link(href, title, text) {
         const target = String(href == null ? '' : href).trim();
+        if (isLocalMovie(target)) {
+          return '<button type="button" class="play-video" aria-haspopup="dialog" data-movie="' +
+            escapeAttr(target) + '">' + text + '</button>';
+        }
         if (!/^(https?:\/\/|mailto:)/i.test(target)) return text;
         const titleAttr = title == null ? '' : ' title="' + escapeAttr(title) + '"';
         return '<a href="' + escapeAttr(target) + '"' + titleAttr + ' rel="noopener">' + text + '</a>';
@@ -4532,6 +4546,17 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       .replace(/'/g,'&#39;');
   }
   function escapeAttr(s) { return escapeHtml(s); }
+
+  messagesHost.addEventListener('click', e => {
+    const button = e.target.closest('button.play-video');
+    if (!button || !e.isTrusted) return;
+    const rect = button.getBoundingClientRect();
+    const raw = button.dataset.movie.replace(/^file:\/\/\//i, '/');
+    let path;
+    try { path = decodeURIComponent(raw); } catch { path = raw; }
+    window.ipc.postMessage(JSON.stringify({ type: 'play_video', session_id: activeSid, path,
+      x: (rect.left + rect.width / 2) / innerWidth, y: rect.bottom / innerHeight }));
+  });
 
   // Per-code-block copy — called from inline onclick in custom renderer
   window.__copyCode = function(btn) {
@@ -8267,6 +8292,35 @@ mod tests {
 			"sidebar script does not parse:\n{}",
 			String::from_utf8_lossy(&out.stderr),
 		);
+	}
+
+	#[test]
+	fn workspace_movie_link_is_a_button_not_an_inert_label() {
+		let html = super::html(50, false);
+		let renderer = &html[html.find("function isLocalMovie(").unwrap()..html.find("// ── DOM refs").unwrap()];
+		let escape = &html[html.find("function escapeHtml(").unwrap()
+			..html
+				.find("messagesHost.addEventListener('click', e => {\n    const button")
+				.unwrap()];
+		let script = format!(
+			r#"
+			const marked = require({lib}), assert = require('node:assert/strict');
+			{escape}
+			{renderer}
+			const render = target => marked.parse('▶ **[Play the finished demo](' + target + ')**');
+			for (const target of ['/workspace/demo.mp4','./render/cut.MOV','file:///workspace/a%20b.m4v']) {{
+				assert.match(render(target), /<button [^>]*class="play-video"[^>]*>Play the finished demo<\/button>/);
+			}}
+			for (const target of ['/workspace/.env','javascript:demo.mp4','data:video.mp4','//server/demo.mp4']) {{
+				assert.doesNotMatch(render(target), /<(button|a)\b/);
+			}}
+			assert.match(render('https://example.com/guide'), /<a href=/);
+		"#,
+			lib = serde_json::to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/lib/marked.min.js")).unwrap()
+		);
+		if let Some(out) = crate::a2ui_js::run_node("movie-link", &script, &[]) {
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		}
 	}
 
 	/// The tool-detail renderer, spliced from `tool_detail.js`: the `code` step

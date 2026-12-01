@@ -65,6 +65,7 @@ mod sanitize;
 mod settings_html;
 mod shortcuts_html;
 mod sidebar_html;
+mod sidebar_video;
 mod site_permissions;
 mod site_proxy;
 mod snapshot_js;
@@ -133,6 +134,7 @@ enum AppEvent {
 	ToggleSidebarFullscreen, // ⌘⇧Return / icon — sidebar expands to full window width inside chrome
 	/// (session title) — the sidebar took the keyboard; `None` when it lost it.
 	SidebarFocus(Option<String>),
+	PlaySidebarVideo(u64, String, f64, f64),
 	/// (session_id, text, images, display) — a prompt for the agent. `display`
 	/// overrides what the chat shows for it; A2UI clicks send the agent a full
 	/// instruction block but show the user a one-liner.
@@ -2208,6 +2210,16 @@ fn main() {
 							let tag = v["tag"].as_str().unwrap_or("").to_string();
 							if !tag.is_empty() {
 								let _ = p.send_event(AppEvent::AcpSessionCreate(title, tag));
+							}
+						}
+						Some("play_video") => {
+							if let (Some(sid), Some(path), Some(x), Some(y)) = (
+								v["session_id"].as_u64(),
+								v["path"].as_str(),
+								v["x"].as_f64(),
+								v["y"].as_f64(),
+							) {
+								let _ = p.send_event(AppEvent::PlaySidebarVideo(sid, path.to_owned(), x, y));
 							}
 						}
 						Some("acp_session_close") => {
@@ -5090,6 +5102,7 @@ fn main() {
 			// skipping this when `!sidebar_visible` would leave the outgoing
 			// workspace's tabs mounted forever (ToggleSidebar's open path
 			// doesn't rebuild the strip, only `SidebarReady`/these macros do).
+			sidebar_video::close();
 			let keep_queue: bool = $keep_queue;
 			for s in $ws.acp_sessions.iter() {
 				let sid = s.id;
@@ -9601,6 +9614,7 @@ fn main() {
             Event::UserEvent(AppEvent::ToggleSidebar) => {
                 let sz = browser_win.inner_size();
                 if sidebar_visible {
+                    sidebar_video::close();
                     let _ = sidebar_wv.set_visible(false);
                     sidebar_visible = false;
                     sidebar_fullscreen = false; // reset on hide so next open is normal-width
@@ -10117,6 +10131,18 @@ fn main() {
                 }
             }
 
+            Event::UserEvent(AppEvent::PlaySidebarVideo(sid, path, x, y)) => {
+                let ws = workspace_manager.active();
+                if sidebar_visible && ws.acp_active_session_id == sid {
+                    if let Some(session) = ws.acp_sessions.iter().find(|s| s.id == sid) {
+                        let root = agent_workspace::root(&ws.id, &session.tag);
+                        if !root.is_some_and(|r| sidebar_video::play(&sidebar_wv, &r, &path, x, y)) {
+                            toast!("Video unavailable in this assistant workspace.", "▶", "Video");
+                        }
+                    }
+                }
+            }
+
             // ── ⌘W in sidebar — close currently active session ─────────────────────
             Event::UserEvent(AppEvent::AcpSessionCloseActive) => {
                 let sid = workspace_manager.active().acp_active_session_id;
@@ -10150,6 +10176,7 @@ fn main() {
                     pending_elicitations.retain(|_, p| p.sid != sid);
                     // If we closed the active session, fall back to the first one.
                     if workspace_manager.active().acp_active_session_id == sid {
+                        sidebar_video::close();
                         workspace_manager.active_mut().acp_active_session_id = workspace_manager.active().acp_sessions[0].id;
                         let new_active = workspace_manager.active().acp_active_session_id;
                         let _ = sidebar_wv.evaluate_script(&format!(
@@ -10216,6 +10243,7 @@ fn main() {
             Event::UserEvent(AppEvent::AcpSessionSwitch(sid))
                 if workspace_manager.active().acp_sessions.iter().any(|s| s.id == sid) =>
             {
+                sidebar_video::close();
                 workspace_manager.active_mut().acp_active_session_id = sid;
                 // Lazy-spawn: if this session has no live handle (persisted
                 // but not yet connected this run), bring it up now.
