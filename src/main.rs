@@ -826,6 +826,10 @@ fn main() {
 	if let Ok(id) = std::env::var(ssh_tunnel::ASKPASS_ENV) {
 		ssh_tunnel::askpass(&id);
 	}
+	if std::env::args_os().skip(1).any(|arg| arg == "--help" || arg == "-h") {
+		println!("Usage: octoweb [-h | --help]\n\nStart the Octoweb browser, or print this help and exit.");
+		return;
+	}
 	// Initialize tracing: RUST_LOG env controls verbosity (e.g. RUST_LOG=debug).
 	tracing_subscriber::fmt()
 		.with_env_filter(
