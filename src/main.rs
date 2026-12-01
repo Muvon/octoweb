@@ -572,6 +572,8 @@ fn meeting_notes(
 /// A `render_ui` call parked until the user clicks one of its buttons. The
 /// agent's MCP request is blocked on `response` the whole time.
 struct PendingA2ui {
+	/// None for a workspace-level MCP caller with no sidebar turn of its own.
+	caller_sid: Option<u64>,
 	/// Workspace whose sidebar owns the bubble. The surface is only painted
 	/// while that workspace is on screen; elsewhere it waits in the log.
 	workspace_id: String,
@@ -8049,7 +8051,7 @@ fn main() {
                             }
                             pending_a2ui.insert(
                                 call_id,
-                                PendingA2ui { workspace_id: ws_id, sid, await_events, response },
+                                PendingA2ui { workspace_id: ws_id, sid, caller_sid: session_id, await_events, response },
                             );
                         } else {
                             let _ = response.send(Ok(serde_json::json!({
@@ -10905,20 +10907,13 @@ fn main() {
                     ));
                     return;
                 }
-                // The click marked the session busy until the turn's Done. A
-                // surface from an autonomous turn — one octomind began itself,
-                // after a tap-run reply was injected — has no Done coming, so
-                // the session would stay busy until the user pressed Stop.
-                let in_prompt = workspace_manager
+                let turn_active = workspace_manager
                     .at(ws_idx)
                     .acp_sessions
                     .iter()
-                    .any(|s| s.id == pending.sid && s.prompt_in_flight);
-                if !in_prompt {
-                    let _ = sidebar_wv.evaluate_script(&format!(
-                        "window.__setThinking && window.__setThinking({},false)",
-                        pending.sid
-                    ));
+                    .any(|s| s.id == pending.sid && (s.prompt_in_flight || s.turn_started.is_some()));
+                if let Some(script) = sidebar_html::after_a2ui_answer(pending.sid, pending.caller_sid, turn_active) {
+                    let _ = sidebar_wv.evaluate_script(&script);
                 }
             }
             // ── A2UI control that failed to render ──────────────────────────

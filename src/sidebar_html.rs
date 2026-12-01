@@ -8273,6 +8273,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         .replace("/* ICON_X_CIRCLE */", crate::icons::X_CIRCLE)
 }
 
+/// An external MCP caller has no sidebar turn to finish. Release its click lock
+/// only if the displayed chat is idle; otherwise Done or BackgroundDone owns it.
+pub fn after_a2ui_answer(sid: u64, caller_sid: Option<u64>, turn_active: bool) -> Option<String> {
+	(caller_sid != Some(sid) && !turn_active)
+		.then(|| format!("window.__setThinking && window.__setThinking({sid},false)"))
+}
+
 #[cfg(test)]
 mod tests {
 	/// The sidebar is one long inline script assembled from several Rust
