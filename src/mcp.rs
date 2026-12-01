@@ -20,7 +20,7 @@
 //! actions auto-retry until actionable — see dom_actions.rs):
 //! - `browser_click` / `browser_hover` / `browser_type`
 //! - `browser_press_key` / `browser_select_option`
-//! - `browser_scroll` / `browser_wait` / `browser_screenshot`
+//! - `browser_scroll` / `browser_wait` / `browser_screenshot` / `browser_start_video` / `browser_stop_video`
 //! - `browser_handle_dialog` / `browser_upload_file` — arm answers for native
 //!   dialogs and file choosers before the click that triggers them
 //!
@@ -198,6 +198,12 @@ pub enum McpCommand {
 		/// Internal: true when re-issued by a watchdog after the first eval's
 		/// callback was discarded. Suppresses a second retry so we don't loop.
 		is_retry: bool,
+	},
+	RecordVideo {
+		tab_id: Option<usize>,
+		/// Some(fps) begins capture; None finalizes and returns the artifact.
+		fps: Option<u32>,
+		response: oneshot::Sender<Result<String, String>>,
 	},
 	/// Take a screenshot of a tab (viewport or full page).
 	/// Ok variant carries base64-encoded PNG data.
@@ -552,6 +558,7 @@ impl McpCommand {
 			Self::Tasks { .. } => "Tasks",
 			Self::Reload { .. } => "Reload",
 			Self::GetPageContent { .. } => "GetPageContent",
+			Self::RecordVideo { .. } => "RecordVideo",
 			Self::Screenshot { .. } => "Screenshot",
 			Self::Scroll { .. } => "Scroll",
 			Self::PressKey { .. } => "PressKey",
@@ -877,6 +884,14 @@ pub struct FillFormRequest {
 	pub submit: Option<String>,
 	#[schemars(description = "Optional expected outcome after submit (see browser_click's expect).")]
 	pub expect: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct StartVideoRequest {
+	#[schemars(description = "Tab to record. Omit for this workspace's current tab.")]
+	pub tab_id: Option<usize>,
+	#[schemars(description = "Target frames per second, 1–30 (default 15). Late frames are skipped, not queued.")]
+	pub fps: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1295,6 +1310,14 @@ impl McpServer {
 		}
 	}
 
+	async fn video(&self, tab_id: Option<usize>, fps: Option<u32>) -> Result<CallToolResult, McpError> {
+		let result = browser_try!(
+			self.send_command(|response| McpCommand::RecordVideo { tab_id, fps, response })
+				.await?
+		);
+		Ok(CallToolResult::success(vec![ContentBlock::text(result)]))
+	}
+
 	/// Send a command to the main event loop and wait for the response
 	/// (`COMMAND_TIMEOUT`).
 	///
@@ -1684,6 +1707,27 @@ impl McpServer {
 			.await?
 		);
 		Ok(CallToolResult::success(vec![ContentBlock::image(b64_png, "image/png")]))
+	}
+
+	#[tool(
+		description = "Start a silent MP4 of one tab's viewport, including a background tab. Returns the tab_id after the first frame: perform the actions you want to capture, then call browser_stop_video on the same tab. One active recording per browser, maximum 15 seconds, longest edge at most 1280 pixels. No desktop, browser chrome or audio."
+	)]
+	async fn browser_start_video(
+		&self,
+		Parameters(req): Parameters<StartVideoRequest>,
+	) -> Result<CallToolResult, McpError> {
+		let fps = req.fps.unwrap_or(15);
+		if !(1..=30).contains(&fps) {
+			return Ok(err_result("fps must be between 1 and 30".into()));
+		}
+		self.video(req.tab_id, Some(fps)).await
+	}
+
+	#[tool(
+		description = "Finish the tab's recording (use the tab_id from start; collect within two minutes after its 15-second limit). Returns a local MP4 path, encoded frame count, size and duration without closing the tab. The caller owns the file. Closing the tab discards an uncollected clip."
+	)]
+	async fn browser_stop_video(&self, Parameters(req): Parameters<TabIdRequest>) -> Result<CallToolResult, McpError> {
+		self.video(req.tab_id, None).await
 	}
 
 	// ── Interaction ─────────────────────────────────────────────────

@@ -77,6 +77,7 @@ mod terminal_html;
 mod theme;
 mod updates;
 mod url;
+mod video;
 mod webview_utils;
 mod workspace;
 mod workspace_switcher_html;
@@ -6670,6 +6671,7 @@ fn main() {
                     | McpCommand::ExecuteJs { tab_id, .. }
                     | McpCommand::GetPageContent { tab_id, .. }
                     | McpCommand::Snapshot { tab_id, .. }
+                    | McpCommand::RecordVideo { tab_id, .. }
                     | McpCommand::Screenshot { tab_id, .. }
                     | McpCommand::Reload { tab_id, .. }
                     | McpCommand::GoBack { tab_id, .. }
@@ -7405,6 +7407,20 @@ fn main() {
                         } else {
                             let _ = response.send(Err("Tab not found".to_string()));
                         }
+                    }
+                    McpCommand::RecordVideo { tab_id, fps, response } => {
+                        let id = tab_id.unwrap_or(mcp_default_tab);
+                        if mcp_ensure_tab!(ws_idx, id) {
+                            if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
+                                if mcp::AGENTS_PAUSED.load(Ordering::Relaxed) {
+                                    let _ = response.send(Err("Agent tools are paused".into()));
+                                } else {
+                                    video::record(wv, id, fps, response);
+                                }
+                                continue;
+                            }
+                        }
+                        let _ = response.send(Err("Tab not found".into()));
                     }
                     McpCommand::Screenshot { tab_id, full_page, response } => {
                         let target_id = tab_id.unwrap_or(mcp_default_tab);
@@ -8786,7 +8802,9 @@ fn main() {
 
             // ── Address bar's agent chip: pause or resume every MCP agent ──
             Event::UserEvent(AppEvent::ToggleAgentPause) => {
-                mcp::AGENTS_PAUSED.fetch_xor(true, Ordering::Relaxed);
+                if !mcp::AGENTS_PAUSED.fetch_xor(true, Ordering::Relaxed) {
+                    video::cancel();
+                }
                 push_agent_chip!();
             }
             Event::UserEvent(AppEvent::UpdateConfig(key, val)) => {

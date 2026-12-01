@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Video capture fixture</title>
+<style>
+  body { background: red; }
+  @keyframes change { from { background: red; } to { background: blue; } }
+  body.playing { animation: change 1s linear forwards; }
+</style>
+<button onclick="document.body.classList.add('playing')">Animate</button>
+<output></output>
+<script>
+  document.body.onanimationend = () => document.querySelector('output').textContent = 'Finished';
+</script>

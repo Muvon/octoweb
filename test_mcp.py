@@ -26,6 +26,7 @@ Python 3 stdlib only. Exit code 1 if any test fails.
 """
 
 import argparse
+import base64
 import html
 import json
 import os
@@ -40,6 +41,7 @@ import urllib.request
 from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
 MCP_URL = "http://127.0.0.1:3434/mcp"
@@ -373,7 +375,7 @@ EXPECTED_TOOLS = {
     "browser_close_tab", "browser_snapshot", "browser_get_page_info",
     "browser_get_page_content", "browser_execute_js", "browser_click", "browser_type",
     "browser_fill_form", "browser_dismiss_overlay", "browser_hover", "browser_scroll",
-    "browser_press_key", "browser_select_option", "browser_screenshot",
+    "browser_press_key", "browser_select_option", "browser_screenshot", "browser_start_video", "browser_stop_video",
     "browser_console_messages", "browser_network_requests", "browser_handle_dialog",
     "browser_upload_file", "browser_get_history", "browser_search_history_content",
     "browser_get_later", "browser_get_playing_tabs", "render_ui",
@@ -1165,6 +1167,86 @@ def snapshot_scroll_header():
         meta = next((ln for ln in lines if ln.lower().startswith("page: ")), "")
         expect(re.search(r"viewport \d+-\d+ of \d+px", meta.lower()) is not None,
                f"snapshot header lacks scroll/height info: {meta!r}")
+
+
+@contextmanager
+def recorded_clip(tab):
+    clip = json.loads(tool_text("browser_stop_video", {"tab_id": tab}))
+    path = Path(clip["path"]).resolve()
+    expect(path.parent.parent == Path(tempfile.gettempdir()).resolve()
+           and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", path.parent.name)
+           and path.name == "viewport.mp4", "not a recorder artifact in the test user's temporary directory")
+    try:
+        expect(0 < path.stat().st_size == clip["bytes"] <= 8 * 1024 * 1024, str(clip))
+        yield clip, path
+    finally:
+        path.unlink()
+        path.parent.rmdir()
+
+
+@test
+def video_is_tab_scoped_and_time_bounded():
+    with fixture_tab("video.html") as tab, fixture_tab("basic.html") as other:
+        started = json.loads(tool_text("browser_start_video", {"tab_id": tab, "fps": 2}))
+        expect(started["tab_id"] == tab, str(started))
+        expect(call_tool("browser_stop_video", {"tab_id": other})[0], "another tab collected the clip")
+        expect(call_tool("browser_start_video", {"tab_id": other})[0], "second encoder started")
+        # Wait on the animation completion, deliberately longer than the recording budget.
+        tool_text("browser_execute_js", {"tab_id": tab, "script": """(async () => {
+          document.body.style.animationDuration = '16s';
+          document.body.classList.add('playing');
+          await document.body.getAnimations()[0].finished;
+        })()""", "timeout_ms": 22000}, timeout=25)
+        with recorded_clip(tab) as (clip, _):
+            expect(clip["duration_ms"] == 15000 and 1 < clip["frames"] <= 31, str(clip))
+
+
+@test
+def video_close_discards_the_recording():
+    with fixture_tab("basic.html") as tab:
+        tool_text("browser_start_video", {"tab_id": tab})
+    expect(call_tool("browser_stop_video", {"tab_id": tab})[0], "a closed tab exposed its clip")
+    with fixture_tab("basic.html") as other:
+        tool_text("browser_start_video", {"tab_id": other})
+        with recorded_clip(other) as (clip, _):
+            expect(clip["frames"] >= 1, "new tab did not capture its first frame")
+
+
+@test
+def video_records_background_animation():
+    """Decode the delivered MP4, not just its container header or the live page."""
+    with fixture_tab("video.html") as tab:
+        args = {"tab_id": tab}
+        for fps in (0, 31):
+            expect(call_tool("browser_start_video", {**args, "fps": fps})[0], f"accepted fps={fps}")
+        expect(call_tool("browser_stop_video", args)[0], "stopped a nonexistent recording")
+        tool_text("browser_start_video", args)
+        expect(call_tool("browser_start_video", args)[0], "overlapping start succeeded")
+        tool_text("browser_click", {**args, "selector": "button", "expect": "text:Finished"})
+        with recorded_clip(tab) as (clip, path):
+            expect(clip["frames"] > 2 and max(clip["width"], clip["height"]) <= 1280, str(clip))
+            expect(clip["duration_ms"] <= 15000 and clip["mime_type"] == "video/mp4", str(clip))
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+        expect(call_tool("browser_stop_video", args)[0], "collected the same clip twice")
+        colors = parse_json_text(exec_js(tab, """(async () => {
+          const v = document.createElement('video');
+          v.muted = true;
+          await new Promise((ok, no) => {
+            v.onloadedmetadata = ok; v.onerror = () => no(Error('Cannot decode recording'));
+            v.src = 'data:video/mp4;base64,""" + data + """';
+          });
+          const ctx = document.createElement('canvas').getContext('2d');
+          const colors = [];
+          for (const t of [0.001, ...[.2,.4,.6,.8].map(f => f*v.duration), v.duration - 0.01]) {
+            await new Promise(ok => { v.onseeked = ok; v.currentTime = t; });
+            ctx.drawImage(v, 0, 0, 100, 100);
+            colors.push([...ctx.getImageData(50, 50, 1, 1).data]);
+          }
+          return colors;
+        })()"""), "decoded frames")
+        first, *middle, last = colors
+        expect(first[0] > 200 and last[2] > 200 and last[0] < 50, f"expected red → blue, got {colors}")
+        expect(any(r > 40 and b > 40 for r, _, b, _ in middle), f"missing intermediate animation frames: {colors}")
 
 
 @test
