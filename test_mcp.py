@@ -19,6 +19,7 @@ tab afterwards.
 Usage:
     python3 test_mcp.py                    # run everything
     python3 test_mcp.py --filter nav       # run tests whose name contains "nav"
+    python3 test_mcp.py --foreground       # include caret ownership tests with the browser frontmost
     python3 test_mcp.py --list             # list test names
     python3 test_mcp.py --mcp-url URL      # non-default MCP endpoint
 
@@ -1370,6 +1371,24 @@ def page_content_and_info():
                f"page info lacks fixture title/url: {info[:300]!r}")
 
 
+def background_field_keeps_foreground_caret():
+    """Editing an off-screen field must not take the visible field's keyboard."""
+    with fixture_tab("textarea.html") as front:
+        tool_text("browser_switch_tab", {"tab_id": front})
+        tool_text("browser_click", {"tab_id": front, "selector": "#ta"})
+        exec_js(front, "(() => { ta.value = 'abcd'; ta.setSelectionRange(2, 2); return true })()")
+        caret = "document.hasFocus() && document.activeElement === ta && ta.selectionStart === 2 && ta.selectionEnd === 2"
+        expect(exec_js(front, caret) == "true", "foreground fixture did not acquire the caret")
+        with fixture_tab("textarea.html") as back:
+            tool_text("browser_click", {"tab_id": back, "selector": "#ta"})
+            expect(exec_js(back, "document.activeElement === ta") == "true",
+                   "agent could not focus its own DOM field")
+            expect(exec_js(front, caret) == "true", "background field stole the foreground caret")
+            tool_text("browser_switch_tab", {"tab_id": back})
+            expect(poll(lambda: exec_js(back, "document.hasFocus()"), lambda v: v == "true") == "true",
+                   "formerly parked tab could not take focus when selected")
+
+
 @test
 def trusted_click():
     """Native click: the page sees isTrusted=true and the effect line names the new text."""
@@ -1996,15 +2015,19 @@ def main():
     parser.add_argument("--list", action="store_true", help="list test names and exit")
     parser.add_argument("--extensions", action="store_true",
                         help="also run the browser-extension tests (needs tests/fixtures/extension installed)")
+    parser.add_argument("--foreground", action="store_true",
+                        help="also run keyboard-focus tests (browser must be the frontmost application)")
     args = parser.parse_args()
     MCP_URL = args.mcp_url
 
     if args.list:
-        for fn in TESTS + EXTENSION_TESTS:
+        for fn in TESTS + EXTENSION_TESTS + [background_field_keeps_foreground_caret]:
             print(fn.__name__)
         return 0
 
     pool = TESTS + (EXTENSION_TESTS if args.extensions else [])
+    if args.foreground:
+        pool = pool + [background_field_keeps_foreground_caret]
     selected = [fn for fn in pool if args.filter in fn.__name__]
     if not selected:
         print(f"no tests match filter {args.filter!r}")

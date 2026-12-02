@@ -36,6 +36,31 @@ pub const PROTECT: Duration = Duration::from_secs(900);
 /// enough to show any of it.
 pub const PARK_X: i32 = -100_000;
 
+/// A parked tab paints like the foreground tab but must never take the
+/// window's keyboard. DOM focus inside the page still works for agent input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TabPresentation {
+	Foreground,
+	Parked,
+	Hidden,
+}
+
+impl TabPresentation {
+	pub fn apply(self, wv: &wry::WebView) {
+		use objc2::{msg_send, sel};
+		let wk = wv.webview();
+		// with_focused(false) only governs construction. Later, a DOM focus
+		// change in a rendered WKWebView can request makeFirstResponder: on
+		// the shared NSWindow. Suppress that request before unhiding the view.
+		unsafe {
+			if msg_send![&*wk, respondsToSelector: sel!(_setShouldSuppressFirstResponderChanges:)] {
+				let _: () = msg_send![&*wk, _setShouldSuppressFirstResponderChanges: self != Self::Foreground];
+			}
+		}
+		wk.setHidden(self == Self::Hidden);
+	}
+}
+
 /// Keep `wv` rendering while its window is covered by other windows (`on`),
 /// or hand it back to WebKit's normal occlusion handling. Uses the WebKit SPI
 /// `_windowOcclusionDetectionEnabled` (macOS 10.13.4+); a WebKit without it

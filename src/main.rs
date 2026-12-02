@@ -101,6 +101,7 @@ use wry::{
 	WebViewExtMacOS,
 };
 
+use agent_tabs::TabPresentation;
 use browser::TabManager;
 use config::Config;
 use mcp::{interpret_dom_result, HistoryInfo, McpCommand, PageInfo, TabInfo};
@@ -1686,7 +1687,7 @@ fn main() {
 				dialog_patch::register(wv_ptr, tab_id, move |info| {
 					let _ = pd.send_event(AppEvent::JsDialog(info));
 				});
-				let _ = wv.set_visible(true);
+				TabPresentation::Foreground.apply(&wv);
 				ws.webviews.insert(tab_id, wv);
 				restored_active_id = Some(tab_id);
 			} else {
@@ -3649,7 +3650,7 @@ fn main() {
 				block_autoplay,
 				site_proxy::rule_for(load_url),
 			);
-			let _ = wv.set_visible(false);
+			TabPresentation::Hidden.apply(&wv);
 			let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
 			let p = proxy.clone();
 			nav_error_patch::register(wv_ptr, move |url, code| {
@@ -3729,7 +3730,7 @@ fn main() {
                         deferred_nav.insert(target, url);
                         restoring_tabs.insert(target);
                     }
-                    let _ = wv.set_visible(false);
+                    TabPresentation::Hidden.apply(&wv);
                     workspace_manager.at_mut(ws_i).webviews.insert(target, wv);
                 }
             }
@@ -4492,7 +4493,7 @@ fn main() {
 			let mut bounds = tab_bounds!();
 			bounds.position = tao::dpi::PhysicalPosition::new(agent_tabs::PARK_X, address_bar_h as i32).into();
 			let _ = wv.set_bounds(bounds);
-			let _ = wv.set_visible(true);
+			TabPresentation::Parked.apply(wv);
 			agent_tabs::keep_rendering(wv, true);
 		}};
 	}
@@ -4508,14 +4509,14 @@ fn main() {
 				if driven_tabs.is_awake(tid, now) {
 					park_tab!(wv);
 				} else {
-					let _ = wv.set_visible(false);
+					TabPresentation::Hidden.apply(wv);
 				}
 			}
 			if let Some(wv) = workspace_manager.active().webviews.get(&target) {
 				// Re-pin bounds on every show — a tab created for a previous
 				// window size keeps stale bounds otherwise.
 				let _ = wv.set_bounds(tab_bounds!());
-				let _ = wv.set_visible(true);
+				TabPresentation::Foreground.apply(wv);
 			}
 			active_wv_id = target;
 			pending_swap = None;
@@ -5369,11 +5370,11 @@ fn main() {
                 visibility_reconcile_next_at = now + std::time::Duration::from_secs(1);
                 for (&tid, wv) in workspace_manager.active().webviews.iter() {
                     if tid == active_wv_id {
-                        let _ = wv.set_visible(true);
+                        TabPresentation::Foreground.apply(wv);
                     } else if driven_tabs.is_awake(tid, now) {
                         park_tab!(wv);
                     } else {
-                        let _ = wv.set_visible(false);
+                        TabPresentation::Hidden.apply(wv);
                     }
                 }
             }
@@ -5405,7 +5406,7 @@ fn main() {
                     if let Some(wv) = workspace_manager.webview_of_tab(tid) {
                         agent_tabs::keep_rendering(wv, false);
                         if tid != active_wv_id && tid != on_screen {
-                            let _ = wv.set_visible(false);
+                            TabPresentation::Hidden.apply(wv);
                         }
                     }
                 }
@@ -8407,7 +8408,7 @@ fn main() {
                 // one still painted and the new one loading behind it.
                 for tid in [active_wv_id, visible_tab_id(active_wv_id, pending_swap)] {
                     if let Some(wv) = workspace_manager.active().webviews.get(&tid) {
-                        let _ = wv.set_visible(false);
+                        TabPresentation::Hidden.apply(wv);
                     }
                 }
                 teardown_acp_sessions_from_sidebar!(workspace_manager.active(), true);
@@ -8464,7 +8465,7 @@ fn main() {
             }
             Event::UserEvent(AppEvent::CreateWorkspace) => {
                 if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                    let _ = wv.set_visible(false);
+                    TabPresentation::Hidden.apply(wv);
                 }
                 teardown_acp_sessions_from_sidebar!(workspace_manager.active(), true);
                 reset_cross_workspace_ui_state!();
@@ -8605,7 +8606,7 @@ fn main() {
                 pending_a2ui.retain(|_, p| p.workspace_id != id);
                 if id == workspace_manager.active().id {
                     if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                        let _ = wv.set_visible(false);
+                        TabPresentation::Hidden.apply(wv);
                     }
                     teardown_acp_sessions_from_sidebar!(workspace_manager.active(), false);
                     reset_cross_workspace_ui_state!();
@@ -9481,7 +9482,7 @@ fn main() {
                             // resize since then left it painting under the footer.
                             if let Some(wv) = workspace_manager.active().webviews.get(&new_id) {
                                 let _ = wv.set_bounds(tab_bounds!());
-                                let _ = wv.set_visible(true);
+                                TabPresentation::Foreground.apply(wv);
                             }
                             pending_swap_at = None;
                         } else {
