@@ -244,11 +244,11 @@ pub fn html(keybindings_json: &str) -> String {
   .msg-text .quote { color: var(--label-3); display: none; }
   .msg-text.quotes .quote { display: inline; }
   .msg-text a, .linkish { color: var(--accent); }
-  /* Shown once it has its height: no white box flashing, then jumping. */
-  iframe.mail { width: 100%; border: none; display: block; background: #fff; border-radius: 10px; min-height: 40px; opacity: 0; transition: opacity 0.16s var(--ease); }
+  /* Reveal at the fitted height without a fade: hidden WebViews can pause opacity transitions. */
+  iframe.mail { width: 100%; border: none; display: block; background: #fff; border-radius: 10px; min-height: 40px; visibility: hidden; }
   iframe.mail.plain, iframe.mail.adaptive { background: transparent; }
   iframe.mail.plain { border-radius: 0; }
-  iframe.mail.fitted { opacity: 1; }
+  iframe.mail.fitted { visibility: visible; }
   .images-bar { margin: 2px 14px 8px; padding: 5px 6px 5px 12px; border-radius: var(--r-capsule); background: var(--fill); font-size: 12px; color: var(--label-2); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
   .images-bar span { flex: 1; }
   .images-bar .pill { background: var(--card); box-shadow: 0 0 0 0.5px var(--hairline); }
@@ -1456,7 +1456,7 @@ pub fn html(keybindings_json: &str) -> String {
     root.querySelectorAll('iframe.mail').forEach(function(f) {
       const i = Number(f.dataset.i), m = t.messages[i];
       if (heights[i]) f.style.height = heights[i];
-      f.addEventListener('load', function() { wireFrame(f); f.classList.add('fitted'); });
+      f.addEventListener('load', function() { wireFrame(f); });
       f.srcdoc = frameDoc(m.html, imagesOn(t, m, i), frameKind(m.html));
       whenParsed(f);
     });
@@ -1504,12 +1504,12 @@ pub fn html(keybindings_json: &str) -> String {
     const doc = f.contentDocument;
     if (f._wired || !doc || doc.URL !== 'about:srcdoc' || !doc.body) return;
     f._wired = true;
-    f.classList.add('fitted');
     if (f.classList.contains('plain')) readableInDark(doc);
     // The body's own height: the document's is at least the frame's, so it
     // would never shrink below the iframe default.
     const fit = function() { f.style.height = Math.ceil(doc.body.getBoundingClientRect().height) + 'px'; };
     fit();
+    f.classList.add('fitted');
     // Again whenever its content grows, as images arrive.
     if (window.ResizeObserver) new ResizeObserver(fit).observe(doc.body);
     else setTimeout(fit, 300);
@@ -2822,6 +2822,26 @@ pub fn html(keybindings_json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	#[ignore = "requires a macOS GUI session and Swift"]
+	fn hidden_mail_reply_is_visible_when_fitted() {
+		use std::io::Write;
+		use std::process::{Command, Stdio};
+
+		let mut child = Command::new("xcrun")
+			.args(["swift", "tests/mail_reply_visibility.swift"])
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		child
+			.stdin
+			.take()
+			.unwrap()
+			.write_all(super::html("null").as_bytes())
+			.unwrap();
+		assert!(child.wait().unwrap().success());
+	}
+
 	#[test]
 	fn mail_page_search_and_workspace_draft_restoration() {
 		let source = format!(
