@@ -1159,7 +1159,7 @@ pub struct MailCreateDraftRequest {
 	#[schemars(description = "Cc recipients, comma-separated")]
 	#[serde(default)]
 	pub cc: Option<String>,
-	#[schemars(description = "Subject; replies default to Re: <subject>")]
+	#[schemars(description = "Subject (required for a new message); replies default to Re: <original subject>")]
 	#[serde(default)]
 	pub subject: Option<String>,
 	#[schemars(
@@ -2107,7 +2107,7 @@ impl McpServer {
 	}
 
 	#[tool(
-		description = "Open a draft in the user's mail composer for review. This does not send mail; only the user can send it."
+		description = "Save a draft for review in Mail → Drafts. If Mail is visible in this workspace, open it in the composer. Only the user can send it."
 	)]
 	async fn mail_create_draft(
 		&self,
@@ -2123,7 +2123,8 @@ impl McpServer {
 			body: req.body,
 			..Default::default()
 		};
-		self.mail(crate::mail::McpRequest::CreateDraft { draft }).await
+		self.mail(crate::mail::McpRequest::CreateDraft { draft: Box::new(draft) })
+			.await
 	}
 
 	#[tool(

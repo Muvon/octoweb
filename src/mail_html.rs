@@ -509,7 +509,8 @@ pub fn html(keybindings_json: &str) -> String {
   const GLIDE_MS = 260, GHOST_MS = 200;
   const REDUCED = matchMedia('(prefers-reduced-motion: reduce)');
 
-  const S = {
+  const spaces = new Map();
+  function newSpace() { return {
     ws: null, accounts: [], ai: false, blockImages: false,
     view: null, scheduled: [], drafts: [],
     mode: 'inbox', query: '', hits: [], searching: false, searchError: null, aiSearch: null,
@@ -518,9 +519,10 @@ pub fn html(keybindings_json: &str) -> String {
     thread: null, fromNotes: false, composer: null, composerError: '', writers: new Map(),
     undo: null, sending: new Map(), fullscreen: false, chords: {},
     gone: new Map(), enter: '', focusKey: null,
-  };
+  }; }
+  let S = newSpace();
 
-  function ipc(msg) { window.ipc.postMessage(JSON.stringify(msg)); }
+  function ipc(msg) { window.ipc.postMessage(JSON.stringify(Object.assign({ ws: S.ws }, msg))); }
   function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
   function key(item) { return item.account + '\u0000' + item.thread; }
   // A list row's identity across redraws, for focus and motion.
@@ -1377,7 +1379,7 @@ pub fn html(keybindings_json: &str) -> String {
   // same is not redrawn, so its message frames do not reload.
   function headSig(t) {
     const r = t.row || {};
-    return [t.messages[0].subject, r.pinned, r.class, r.summary, S.ai].join('\u0001');
+    return [t.messages[0]?.subject, r.pinned, r.class, r.summary, S.ai].join('\u0001');
   }
   function bodySig(t) {
     return (t.images || []).slice().sort().join(',') + '\u0001' + t.messages.map(function(m) {
@@ -1389,6 +1391,13 @@ pub fn html(keybindings_json: &str) -> String {
     const t = S.thread;
     if (!t || !t.messages) return;
     const k = key(t), same = detail._k === k;
+    if (!t.messages.length) {
+      // Old drafts can point at a conversation that is no longer stored.
+      detail.innerHTML = '<div class="empty">Original conversation unavailable.</div><div id="reply-slot"></div>';
+      detail._k = k;
+      if (S.composer) renderComposer();
+      return;
+    }
     // Unread messages open, and stay open once read.
     if (!t.open) t.open = new Set(t.messages.map(function(m, i) { return m.seen ? -1 : i; }).filter(function(i) { return i >= 0; }));
     // Redrawn in place it keeps its scroll and its frames' heights; another
@@ -1823,11 +1832,11 @@ pub fn html(keybindings_json: &str) -> String {
   }
   function reply(mode) {
     const t = S.thread;
-    if (!t || !t.messages) return;
+    if (!t || !t.messages || !t.messages.length) return;
     const me = t.me;
     const theirs = t.messages.slice().reverse().find(function(m) { return m.from.addr !== me; }) || t.messages[t.messages.length - 1];
     const subject = theirs.subject || '';
-    const d = { key: 'reply:' + t.account + ':' + t.thread, account: t.account, mode: mode, thread: t.thread, message: theirs.id, to: '', cc: '', bcc: '', body: '', attachments: [] };
+    const d = { key: 'reply:' + t.account + ':' + t.thread, account: t.account, mode: mode, thread: t.thread, thread_account: t.account, message: theirs.id, to: '', cc: '', bcc: '', body: '', attachments: [] };
     if (mode === 'forward') {
       d.key = newKey();
       d.subject = /^fwd?:/i.test(subject) ? subject : 'Fwd: ' + subject;
@@ -1844,15 +1853,18 @@ pub fn html(keybindings_json: &str) -> String {
     openComposer(d);
   }
   function openComposer(d) {
+    if (S.composer && S.composer !== d) {
+      // The incoming revision of the same saved draft is newer than its
+      // pending debounce. Never write the superseded copy over it.
+      if (draftPending === S.composer && S.composer.key === d.key) { clearTimeout(draftTimer); draftPending = null; }
+      leaveComposer();
+    }
+    const owner = d.thread_account || d.account;
+    if (d.thread && (!S.thread || S.thread.account !== owner || S.thread.thread !== d.thread)) {
+      openThread(owner, d.thread, false);
+    }
     S.composer = d;
     S.composerError = '';
-    if (d.thread && (!S.thread || S.thread.thread !== d.thread)) {
-      openThread(d.account, d.thread, false);
-      S.composer = d;
-      // Opened from what was kept: the thread is there to reply under.
-      if (S.thread.messages) renderComposer();
-      return;
-    }
     if (!d.thread) { S.thread = null; panel.classList.add('detail'); detail.innerHTML = ''; detail._k = null; detail.dataset.enter = ''; markOpen(null); }
     renderComposer();
   }
@@ -2123,7 +2135,7 @@ pub fn html(keybindings_json: &str) -> String {
 
   let draftTimer = 0, draftPending = null;
   function cleanDraft(d) {
-    return { key: d.key, account: d.account, mode: d.mode, thread: d.thread, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [] };
+    return { key: d.key, account: d.account, mode: d.mode, thread: d.thread, thread_account: d.thread_account, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [] };
   }
   function scheduleDraftSave() {
     clearTimeout(draftTimer);
@@ -2557,24 +2569,54 @@ pub fn html(keybindings_json: &str) -> String {
 
   // ── From Rust ───────────────────────────────────────────────────────────────
   window.__mail = {
+    forget: function(ws) { spaces.delete(ws); if (S.ws === ws) S.ws = null; },
     setup: function(data) {
-      const switched = data.ws !== S.ws;
+      const accounts = data.accounts || [];
+      const scope = accounts.map(a => a.key).sort().join(' ');
+      const switched = data.ws !== S.ws || scope !== S.scope;
+      if (switched) {
+        closePreview(); closePopover(); hideUndo();
+        clearTimeout(searchTimer); clearTimeout(refreshTimer); clearTimeout(prefetchTimer);
+        if (S.ws) {
+          const composer = S.composer;
+          leaveComposer(); // flush debounced edits under the outgoing workspace id
+          S.composer = composer;
+          Array.from(S.writers.keys()).forEach(stopWriter);
+          S.aiSearch = null;
+          S.searchText = search.value;
+          S.listTop = list.scrollTop; S.detailTop = detail.scrollTop;
+          spaces.set(S.ws, S);
+        }
+        const saved = spaces.get(data.ws);
+        const chords = S.chords, fullscreen = S.fullscreen;
+        S = saved && saved.scope === scope ? saved : newSpace();
+        spaces.delete(data.ws);
+        S.scope = scope; S.chords = chords; S.fullscreen = fullscreen;
+        threads.clear(); asked.clear();
+        panel.classList.toggle('detail', !!(S.thread || S.composer));
+        detail.innerHTML = ''; detail._k = null;
+        search.value = S.searchText || '';
+      }
       S.ws = data.ws;
-      S.accounts = data.accounts || [];
+      S.accounts = accounts;
       S.ai = !!data.ai;
       const images = S.blockImages !== !!data.block_images;
       S.blockImages = !!data.block_images;
       $('brief-btn').hidden = !S.ai || !S.accounts.length;
       panel.classList.toggle('multi', S.accounts.length > 1);
-      if (switched) {
-        closePreview();
-        clearTimeout(searchTimer); S.aiSearch = null; S.searching = false; S.searchError = null; S.briefing = null;
-        S.view = null; S.thread = null; S.composer = null; Array.from(S.writers.keys()).forEach(stopWriter); S.mode = 'inbox'; S.selected.clear(); S.expanded.clear(); S.focus = 0;
-        S.gone.clear(); threads.clear(); asked.clear();
-        panel.classList.remove('detail'); detail.innerHTML = ''; detail._k = null; search.value = '';
-      } else if (images) renderThread();
       renderBanner();
       render();
+      if (switched) {
+        if (S.thread) {
+          if (S.thread.messages) renderThread(); else pendingThread(key(S.thread));
+          ipc({ type: 'thread', account: S.thread.account, thread: S.thread.thread, peek: !S.thread.loading });
+        } else if (S.composer) renderComposer();
+        list.scrollTop = S.listTop || 0; detail.scrollTop = S.detailTop || 0;
+        if (search.value.trim() && S.mode !== 'show') {
+          S.mode = 'search'; S.query = search.value.trim();
+          ipc({ type: 'search', query: S.query, server: true });
+        }
+      } else if (images) renderThread();
       if (S.accounts.length) ipc({ type: 'inbox' });
     },
     status: function(acc, state, message) {
@@ -2632,7 +2674,9 @@ pub fn html(keybindings_json: &str) -> String {
     undo: function() { undoKey(); },
     swipe: onSwipe,
     mailto: function(href) {
-      compose({ to: decodeURIComponent(href.slice(7).split('?')[0]) });
+      const [address, query] = href.slice(7).split('?');
+      const fields = new URLSearchParams((query || '').replace(/\+/g, '%2B'));
+      compose({ to: decodeURIComponent(address), subject: fields.get('subject') || '' });
     },
     preview: function(d) {
       if (d.data && PV.m) PV.cache.set(d.message + ':' + d.index, d.data);
@@ -2668,6 +2712,16 @@ pub fn html(keybindings_json: &str) -> String {
       document.querySelectorAll('[data-inv="' + d.message + '"]').forEach(function(el) {
         el.outerHTML = inviteCard(d.message, INVITES[d.message]);
       });
+    },
+    draftSaved: function({ ws, draft }) {
+      const space = ws === S.ws ? S : spaces.get(ws);
+      if (!space) return; // first mount will read the store
+      if (space.composer ? space.composer.key === draft.key :
+          space.thread && space.thread.thread === draft.thread && space.thread.account === draft.thread_account) {
+        space.composer = draft;
+        if (space === S) renderComposer();
+      }
+      if (space === S) ipc({ type: 'inbox' });
     },
     openDraft: function(draft) { draft.attachments = draft.attachments || []; openComposer(draft); showUndo('Draft ready — review and send', null, 4000); },
     // The writer's reply so far for the composer with draft key `key`.
@@ -2769,7 +2823,7 @@ pub fn html(keybindings_json: &str) -> String {
 #[cfg(test)]
 mod tests {
 	#[test]
-	fn native_search_rejects_stale_answers_and_shows_errors() {
+	fn mail_page_search_and_workspace_draft_restoration() {
 		let source = format!(
 			"{}\ncheckSearch({});",
 			include_str!("mail_search_test.js"),

@@ -6,7 +6,7 @@ function checkSearch(html) {
   let timerId = 0;
   class Element {
     constructor() {
-      this.value = ''; this.style = {}; this.listeners = new Map(); this.children = [];
+      this.value = ''; this.style = {}; this.dataset = {}; this.textContent = ''; this.listeners = new Map(); this.children = [];
       const classes = new Set();
       this.classList = {
         add: (...names) => names.forEach(name => classes.add(name)),
@@ -32,6 +32,8 @@ function checkSearch(html) {
       return null;
     }
     querySelectorAll() { return []; }
+    matches() { return false; }
+    scrollIntoView() {}
     focus() { context.document.activeElement = this; }
   }
   const start = html.indexOf('<script>') + '<script>'.length;
@@ -39,6 +41,7 @@ function checkSearch(html) {
   const context = {
     document: { body: new Element(), getElementById: id => nodes.get(id), addEventListener() {} },
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
+    URLSearchParams,
     matchMedia: () => ({ matches: true }),
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: id => timers.delete(id),
@@ -60,7 +63,7 @@ function checkSearch(html) {
   }
 
   setup('work'); type('invoice');
-  assert.deepEqual(last(), { type: 'search', query: 'invoice', server: true });
+  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'invoice', server: true });
   assert.match(list.innerHTML, /Results · All mail/);
   mail.search({ query: 'invoice', hits: [], searching: true, error: null });
   assert.match(list.innerHTML, /Searching all mail…/);
@@ -87,7 +90,7 @@ function checkSearch(html) {
   assert.equal(messages.length, count);
   ready(first);
   assert.equal(search.value, 'from:Anna invoice');
-  assert.deepEqual(last(), { type: 'search', query: 'from:Anna invoice', server: true });
+  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'from:Anna invoice', server: true });
   ready(first, 'from:Duplicate');
   assert.equal(search.value, 'from:Anna invoice');
   mail.search({ query: search.value, hits: [], searching: false, error: null });
@@ -115,7 +118,7 @@ function checkSearch(html) {
   const entered = ask();
   search.focus();
   mail.key({ key: 'Enter', shift: false });
-  assert.deepEqual(last(), { type: 'search', query: 'invoice', server: true });
+  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'invoice', server: true });
   ready(entered);
   assert.equal(search.value, 'invoice');
   nodes.get('back-inbox').fire('click');
@@ -124,9 +127,9 @@ function checkSearch(html) {
 
   type('invoice');
   const switched = ask();
-  setup('other'); setup('work');
+  setup('other'); assert.equal(search.value, ''); setup('work');
   ready(switched);
-  assert.equal(search.value, '');
+  assert.equal(search.value, 'invoice');
   type('invoice');
   const newer = ask();
   assert.ok(newer.id > switched.id);
@@ -134,5 +137,45 @@ function checkSearch(html) {
   assert.equal(search.value, 'invoice');
   ready(newer);
   assert.equal(search.value, 'from:Anna invoice');
+  const draft = { key: 'new:1', account: 'acc', mode: 'new', subject: 'Original subject', to: 'a@x', body: '', attachments: [] };
+  mail.openDraft(draft);
+  const subject = nodes.get('c-subject');
+  subject.value = 'Edited just before switching'; subject.fire('input');
+  setup('other');
+  assert.ok(messages.some(m => m.ws === 'work' && m.type === 'save_draft' && m.draft.subject === subject.value));
+  assert.ok(!nodes.get('panel').classList.contains('detail'));
+  setup('work');
+  assert.ok(nodes.get('panel').classList.contains('detail'));
+  assert.match(nodes.get('detail-pane').innerHTML, /value="Edited just before switching"/);
+
+  mail.mailto('mailto:user@example.com?subject=Meeting%20%26%20notes');
+  assert.match(nodes.get('detail-pane').innerHTML, /value="Meeting &amp; notes"/);
+  // Two accounts can have the same thread id. Click a saved reply whose
+  // From was changed: it belongs under the original account's messages.
+  function team() { mail.setup({ ws: 'team', accounts: [{ key: 'from' }, { key: 'owner' }] }); }
+  team();
+  const reply = { ...draft, key: 'reply:owner:same', mode: 'reply', account: 'from', thread_account: 'owner',
+    thread: 'same', message: 7, subject: 'Re: Proposal', body: 'Reply text' };
+  const inbox = { view: { new_senders: [], important: [], other: [] }, drafts: [reply] };
+  mail.inbox(inbox);
+  assert.match(list.innerHTML, /Drafts[\s\S]*Re: Proposal/);
+  mail.open('from', 'same', false);
+  const message = { id: 7, date: 1, subject: 'Proposal', from: {addr: 'a@x'}, to: [], cc: [], text: 'Context', seen: true, body_loaded: true };
+  mail.thread({ account: 'from', thread: 'same', messages: [{ ...message, subject: 'Wrong conversation' }] });
+  list.listeners.get('click')[0]({ target: { closest: selector => selector === '.row' ? { dataset: {i: '0'} } : null } });
+  assert.deepEqual(last(), { ws: 'team', type: 'thread', account: 'owner', thread: 'same' });
+  mail.thread({ account: 'owner', thread: 'same', messages: [message] });
+  assert.match(nodes.get('detail-pane').innerHTML, /<h1 class="subject">Proposal<\/h1>/);
+  assert.match(nodes.get('reply-slot').innerHTML, /value="Re: Proposal"/);
+  assert.match(nodes.get('reply-slot').innerHTML, /Reply text/);
+  setup('other');
+  mail.draftSaved({ ws: 'team', draft: { ...reply, subject: 'Revised subject', body: 'AI revision' } });
+  assert.ok(!nodes.get('panel').classList.contains('detail'));
+  team();
+  assert.match(nodes.get('detail-pane').innerHTML, /Context/);
+  assert.match(nodes.get('reply-slot').innerHTML, /value="Revised subject"/);
+  assert.match(nodes.get('reply-slot').innerHTML, /AI revision/);
+  mail.setup({ws: 'team', accounts: [{key: 'from'}]});
+  assert.ok(!nodes.get('panel').classList.contains('detail'), 'revoked account cannot be restored');
   assert.ok(messages.every(message => message.type !== 'ai'));
 }

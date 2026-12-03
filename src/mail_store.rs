@@ -532,6 +532,16 @@ impl Store {
 		p.message_id.clone()
 	}
 
+	pub fn has_thread(&self, account: &str, thread: &str) -> bool {
+		self.conn
+			.query_row(
+				"SELECT EXISTS(SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2)",
+				params![account, thread],
+				|r| r.get(0),
+			)
+			.expect("thread exists")
+	}
+
 	pub fn thread_of(&self, account: &str, message_id: &str) -> Option<String> {
 		self.conn
 			.query_row(

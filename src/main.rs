@@ -105,7 +105,7 @@ use agent_tabs::TabPresentation;
 use browser::TabManager;
 use config::Config;
 use mcp::{interpret_dom_result, HistoryInfo, McpCommand, PageInfo, TabInfo};
-use workspace::{WorkspaceManager, DEFAULT_WORKSPACE_ID};
+use workspace::{PaneTab, WorkspaceManager, DEFAULT_WORKSPACE_ID};
 
 #[derive(Debug)]
 enum AppEvent {
@@ -508,14 +508,6 @@ fn terminal_keybind_to_event(action: keybindings::Action) -> Option<AppEvent> {
 		A::Fullscreen => AppEvent::ToggleFullscreen,
 		_ => return None,
 	})
-}
-
-/// Which tab of the right-hand pane has the keyboard.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PaneTab {
-	Notes,
-	Mail,
-	Calendar,
 }
 
 /// Map a keybinding while the right-hand pane has the keyboard. `None` hands
@@ -4143,6 +4135,11 @@ fn main() {
                 "ws": ws.id, "accounts": accounts, "ai": cfg.mail_ai, "block_images": cfg.mail_block_images,
             });
             let _ = mail_wv.evaluate_script(&format!("window.__mail && window.__mail.setup({setup})"));
+            if mail_visible {
+                if let Some(script) = pending_mail_briefs.remove(&ws.id) {
+                    let _ = mail_wv.evaluate_script(&script);
+                }
+            }
             push_mail_unread!();
             push_tasks_due!();
         }};
@@ -4786,6 +4783,51 @@ fn main() {
 				"window.__setWorkspace && window.__setWorkspace(`{}`, `{escaped_name}`)",
 				ws.color
 			));
+		}};
+	}
+
+	// All three tabs share one pane; a workspace left with it closed must not
+	// inherit whichever tab its neighbour had open.
+	macro_rules! leave_workspace_pane {
+		() => {{
+			let tab = if mail_visible {
+				Some(PaneTab::Mail)
+			} else if notes_visible {
+				let _ = notes_wv.evaluate_script("window.__notesFlush()");
+				Some(PaneTab::Notes)
+			} else if calendar_visible {
+				Some(PaneTab::Calendar)
+			} else {
+				None
+			};
+			workspace_manager.active_mut().pane = tab.map(|tab| (tab, pane_fullscreen));
+		}};
+	}
+	macro_rules! restore_workspace_pane {
+		() => {{
+			let state = workspace_manager.active().pane;
+			let tab = state.map(|(tab, _)| tab);
+			pane_fullscreen = state.is_some_and(|(_, full)| full);
+			mail_visible = tab == Some(PaneTab::Mail);
+			notes_visible = tab == Some(PaneTab::Notes);
+			calendar_visible = tab == Some(PaneTab::Calendar);
+			let _ = notes_wv.set_visible(notes_visible);
+			let _ = calendar_wv.set_visible(calendar_visible);
+			let _ = mail_wv.set_visible(mail_visible);
+			layout_terminal!();
+			// Rebind even while hidden: a late inbox response or a draft save
+			// must not be applied to the workspace we just left.
+			mount_mail!();
+			if mail_visible {
+				let _ =
+					mail_wv.evaluate_script(&format!("window.__mail && window.__mail.fullscreen({pane_fullscreen})"));
+			} else if notes_visible {
+				mount_notes!(false);
+				let _ = notes_wv.evaluate_script(&format!("window.__notesFullscreen({pane_fullscreen})"));
+			} else if calendar_visible {
+				mount_calendar!();
+				let _ = calendar_wv.evaluate_script(&calendar::script("fullscreen", &[pane_fullscreen.into()]));
+			}
 		}};
 	}
 
@@ -6557,7 +6599,7 @@ fn main() {
                             engine.send(mail::Command::Mcp {
                                 accounts: mail::accounts_in(&cfg.mail_accounts, &ws),
                                 ws,
-                                req: mail::McpRequest::CreateDraft { draft },
+                                req: mail::McpRequest::CreateDraft { draft: Box::new(draft) },
                                 reply,
                             });
                         }
@@ -8412,6 +8454,7 @@ fn main() {
                     }
                 }
                 teardown_acp_sessions_from_sidebar!(workspace_manager.active(), true);
+                leave_workspace_pane!();
                 reset_cross_workspace_ui_state!();
                 if !workspace_manager.switch(&id) {
                     return; // unknown id
@@ -8441,21 +8484,7 @@ fn main() {
                 reset_sys_stats!();
                 push_acp_sessions_to_sidebar!();
                 mount_terminal_space!();
-                if notes_visible {
-                    mount_notes!(false);
-                }
-                if calendar_visible {
-                    mount_calendar!();
-                }
-                if mail_visible {
-                    mount_mail!();
-                } else {
-                    push_mail_unread!();
-                }
-                if let Some(script) = pending_mail_briefs.remove(&id) {
-                    show_mail!();
-                    let _ = mail_wv.evaluate_script(&script);
-                }
+                restore_workspace_pane!();
                 relive_pending_a2ui!();
                 sync_quickslots_ui!();
                 sync_later_ui!();
@@ -8468,6 +8497,7 @@ fn main() {
                     TabPresentation::Hidden.apply(wv);
                 }
                 teardown_acp_sessions_from_sidebar!(workspace_manager.active(), true);
+                leave_workspace_pane!();
                 reset_cross_workspace_ui_state!();
                 let name = format!("Workspace {}", workspace_manager.list().len() + 1);
                 let color =
@@ -8528,17 +8558,7 @@ fn main() {
                 reset_sys_stats!();
                 push_acp_sessions_to_sidebar!();
                 mount_terminal_space!();
-                if notes_visible {
-                    mount_notes!(false);
-                }
-                if calendar_visible {
-                    mount_calendar!();
-                }
-                if mail_visible {
-                    mount_mail!();
-                } else {
-                    push_mail_unread!();
-                }
+                restore_workspace_pane!();
                 sync_quickslots_ui!();
                 sync_later_ui!();
                 refresh_workspace_switcher!();
@@ -8604,6 +8624,8 @@ fn main() {
                 // `render_ui` for this workspace gets an error instead of
                 // hanging on a surface that is about to disappear.
                 pending_a2ui.retain(|_, p| p.workspace_id != id);
+                pending_mail_briefs.remove(&id);
+                let _ = mail_wv.evaluate_script(&mail::script("forget", &id));
                 if id == workspace_manager.active().id {
                     if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
                         TabPresentation::Hidden.apply(wv);
@@ -8642,17 +8664,7 @@ fn main() {
                     reset_sys_stats!();
                     push_acp_sessions_to_sidebar!();
                     mount_terminal_space!();
-                    if notes_visible {
-                        mount_notes!(false);
-                    }
-                    if calendar_visible {
-                        mount_calendar!();
-                    }
-                    if mail_visible {
-                        mount_mail!();
-                    } else {
-                        push_mail_unread!();
-                    }
+                    restore_workspace_pane!();
                     relive_pending_a2ui!();
                     save_quickslots!();
                     sync_quickslots_ui!();
@@ -12043,7 +12055,11 @@ fn main() {
                         let _ = settings_wv.evaluate_script("window.__showTab && window.__showTab('tab-mail')");
                     }
                 },
-                mail::Message::Engine(req) => {
+                mail::Message::Engine { ws, req } => {
+                    if ws != workspace_manager.active().id &&
+                        !(matches!(req.as_ref(), mail::PageRequest::SaveDraft { .. }) && workspace_manager.index_of(&ws).is_some()) {
+                        return;
+                    }
                     let mut req = *req;
                     let Some(engine) = &mail_engine else {
                         return;
@@ -12093,7 +12109,6 @@ fn main() {
                             });
                         }
                     }
-                    let ws = workspace_manager.active().id.clone();
                     let accounts = mail::accounts_in(&cfg.mail_accounts, &ws);
                     engine.send(mail::Command::Page { ws, accounts, req });
                 }
@@ -12257,14 +12272,13 @@ fn main() {
                     }
                 }
                 mail::Event::OpenDraft { ws, draft } => {
-                    if ws == workspace_manager.active().id {
-                        show_mail!();
-                        let _ = mail_wv.evaluate_script(&format!(
-                            "window.__mail && window.__mail.openDraft({})",
-                            serde_json::to_string(&draft).unwrap()
-                        ));
+                    if ws == workspace_manager.active().id && mail_visible {
+                        let _ = mail_wv.evaluate_script(&mail::script("openDraft", &draft));
                     } else {
-                        toast!("A draft is ready in another workspace.", "\u{2709}\u{FE0F}", "Mail");
+                        // Update a parked copy of this very reply, but don't navigate
+                        // away from another conversation or open a closed pane.
+                        let _ = mail_wv.evaluate_script(&mail::script("draftSaved", &serde_json::json!({ "ws": ws, "draft": draft })));
+                        toast!("A draft is ready in Mail → Drafts.", "\u{2709}\u{FE0F}", "Mail");
                     }
                 }
                 mail::Event::Show { ws, items, title } => {

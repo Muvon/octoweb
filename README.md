@@ -214,7 +214,7 @@ Claude Desktop / octomind / any MCP client
 | `mail_list_inbox` | The workspace's inbox: Important, Other, New senders |
 | `mail_search` | Search mail; understands `from:`, `to:`, `has:attachment`, `is:unread`, `before:`, `after:` |
 | `mail_read_thread` | Read a conversation, fenced as untrusted |
-| `mail_create_draft` | Put a draft in the composer for the user to review — never sends |
+| `mail_create_draft` | Save a draft for review in Mail → Drafts, opening it if Mail is visible — never sends |
 | `mail_show` | Show a list of conversations in the mail pane |
 | `mail_set_summaries` | Attach one-line summaries to inbox rows |
 | `mail_add_tasks` | Add tasks linked to a conversation to the workspace notes |

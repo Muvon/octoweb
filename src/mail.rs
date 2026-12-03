@@ -398,6 +398,9 @@ pub struct Draft {
 	pub mode: String,
 	#[serde(default)]
 	pub thread: Option<String>,
+	/// Conversation owner, independent of the editable From account.
+	#[serde(default)]
+	pub thread_account: Option<String>,
 	/// Store id of the message replied to or forwarded.
 	#[serde(default)]
 	pub message: Option<i64>,
@@ -570,7 +573,11 @@ pub enum Pane {
 #[serde(untagged)]
 pub enum Message {
 	Pane(Pane),
-	Engine(Box<PageRequest>),
+	Engine {
+		ws: String,
+		#[serde(flatten)]
+		req: Box<PageRequest>,
+	},
 }
 
 /// What agents may ask over MCP (spec AI-7). Nothing here sends, archives or
@@ -580,7 +587,7 @@ pub enum McpRequest {
 	Search { query: String },
 	ReadThread { account: String, thread: String },
 	ListInbox,
-	CreateDraft { draft: Draft },
+	CreateDraft { draft: Box<Draft> },
 	SetSummaries { summaries: Vec<(Item, String)> },
 	Show { items: Vec<Item>, title: String },
 	AddTasks { item: Item, tasks: Vec<String> },
@@ -1890,9 +1897,10 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				.store()
 				.drafts()
 				.into_iter()
-				.filter(|(key, _)| key.starts_with("new:"))
 				.filter_map(|(_, json)| stored_draft(&json))
-				.filter(|d| accounts.contains(&d.account))
+				.filter(|d| {
+					accounts.contains(&d.account) && d.thread_account.as_ref().is_none_or(|a| accounts.contains(a))
+				})
 				.collect();
 			to_page(script(
 				"inbox",
@@ -2013,6 +2021,9 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 			});
 		}
 		PageRequest::SaveDraft { mut draft } => {
+			if !accounts.contains(&draft.account) {
+				return;
+			}
 			// Stored drafts go back into the page's editor as HTML.
 			draft.body = clean_body(&draft.body);
 			let json = serde_json::to_string(&draft).expect("draft");
@@ -2194,6 +2205,14 @@ async fn send_thread(shared: &Shared, ws: &str, account_key: &str, thread: &str,
 /// kept before the body was HTML, agents' among them, are cleaned like new ones.
 fn stored_draft(json: &str) -> Option<Draft> {
 	let mut draft: Draft = serde_json::from_str(json).ok()?;
+	// Replies saved before thread_account was recorded carry it in the key.
+	if draft.thread_account.is_none() && draft.thread.is_some() {
+		draft.thread_account = draft
+			.key
+			.strip_prefix("reply:")
+			.and_then(|k| k.split_once(':'))
+			.map(|(account, _)| account.to_owned());
+	}
 	draft.body = clean_body(&draft.body);
 	Some(draft)
 }
@@ -3648,6 +3667,91 @@ fn add_tasks(shared: &Shared, ws: String, accounts: &[String], item: &Item, task
 	Ok(entry.len())
 }
 
+/// Resolve the conversation before saving: thread ids are only unique within
+/// an account, and the first account in a workspace need not own the reply.
+fn prepare_agent_draft(store: &Store, accounts: &[AccountRef], draft: &mut Draft) -> Result<(), String> {
+	let eligible = |a: &&AccountRef| draft.account.is_empty() || a.key == draft.account;
+	if let Some(thread) = &draft.thread {
+		let mut owners = accounts
+			.iter()
+			.filter(eligible)
+			.filter(|a| store.has_thread(&a.key, thread));
+		let owner = owners
+			.next()
+			.ok_or("Thread not found in the requested workspace/account.")?;
+		if owners.next().is_some() {
+			return Err("Thread exists in multiple accounts; supply its account key.".into());
+		}
+		let messages = store.thread(&owner.key, thread);
+		let last = messages
+			.iter()
+			.rev()
+			.find(|m| !m.from.addr.eq_ignore_ascii_case(&owner.address))
+			.or(messages.last())
+			.ok_or("Thread is empty.")?;
+		draft.account.clone_from(&owner.key);
+		draft.thread_account = Some(owner.key.clone());
+		draft.message = Some(last.id);
+		if draft.mode.is_empty() {
+			draft.mode = "reply".into();
+		}
+		if draft.mode != "forward" && draft.to.is_empty() {
+			draft.to = if last.from.addr.eq_ignore_ascii_case(&owner.address) {
+				last.to.iter().map(|a| a.addr.as_str()).collect::<Vec<_>>().join(", ")
+			} else {
+				last.reply_to.as_ref().unwrap_or(&last.from).addr.clone()
+			};
+		}
+		draft.key = if draft.mode == "forward" {
+			format!("new:{}", random_hex())
+		} else {
+			format!("reply:{}:{thread}", owner.key)
+		};
+		// Creating a revision of a reply must not reset its edited subject.
+		if draft.subject.trim().is_empty() && draft.mode != "forward" {
+			if let Some(existing) = store
+				.draft(&draft.key)
+				.and_then(|json| serde_json::from_str::<Draft>(&json).ok())
+			{
+				draft.subject = existing.subject;
+			}
+		}
+		if draft.subject.trim().is_empty() {
+			let prefix = if draft.mode == "forward" { "Fwd:" } else { "Re:" };
+			let subject = if last.subject.trim().is_empty() {
+				messages
+					.iter()
+					.rev()
+					.map(|m| m.subject.trim())
+					.find(|s| !s.is_empty())
+					.unwrap_or("")
+			} else {
+				last.subject.trim()
+			};
+			draft.subject = if subject.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
+				subject.to_string()
+			} else {
+				format!("{prefix} {subject}")
+			};
+		}
+	} else {
+		if matches!(draft.mode.as_str(), "reply" | "all" | "forward") {
+			return Err("Supply the thread id for a reply or forward.".into());
+		}
+		if draft.subject.trim().is_empty() {
+			return Err("Supply a subject for a new message.".into());
+		}
+		let account = accounts
+			.iter()
+			.find(eligible)
+			.ok_or("No such account in this workspace.")?;
+		draft.account.clone_from(&account.key);
+		draft.mode = "new".into();
+		draft.key = format!("new:{}", random_hex());
+	}
+	Ok(())
+}
+
 async fn mcp(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: McpRequest) -> Result<String, String> {
 	let refs = shared.refs_for(&accounts);
 	if refs.is_empty() {
@@ -3671,41 +3775,13 @@ async fn mcp(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: McpRe
 			thread_text(shared, &item).ok_or_else(|| "No such conversation.".into())
 		}
 		McpRequest::CreateDraft { mut draft } => {
-			if !accounts.contains(&draft.account) {
-				draft.account = accounts[0].clone();
-			}
-			if let Some(thread) = draft.thread.clone() {
-				let store = shared.store();
-				let messages = store.thread(&draft.account, &thread);
-				let me = shared.account(&draft.account).map(|a| a.address).unwrap_or_default();
-				if let Some(last) = messages.iter().rev().find(|m| m.from.addr != me).or(messages.last()) {
-					draft.message = Some(last.id);
-					if draft.to.is_empty() {
-						draft.to = last.reply_to.clone().unwrap_or_else(|| last.from.clone()).addr;
-					}
-					if draft.subject.is_empty() {
-						let s = last.subject.trim();
-						draft.subject = if s.to_lowercase().starts_with("re:") {
-							s.to_string()
-						} else {
-							format!("Re: {s}")
-						};
-					}
-				}
-				if draft.mode.is_empty() {
-					draft.mode = "reply".into();
-				}
-				draft.key = format!("reply:{}:{thread}", draft.account);
-			} else {
-				draft.mode = "new".into();
-				draft.key = format!("new:{}", random_hex());
-			}
+			prepare_agent_draft(&shared.store(), &refs, &mut draft)?;
 			// Agents write light markdown; the composer edits HTML.
 			draft.body = markdown_html(&draft.body);
 			let json = serde_json::to_string(&draft).expect("draft");
 			shared.store().save_draft(&draft.key, &json, now());
-			shared.emit(Event::OpenDraft { ws, draft });
-			Ok("The draft is in the composer for the user to review and send. It has not been sent.".into())
+			shared.emit(Event::OpenDraft { ws, draft: *draft });
+			Ok("The draft is saved in Mail → Drafts for the user to review and send. It has not been sent.".into())
 		}
 		McpRequest::SetSummaries { summaries } => {
 			let n = save_summaries(shared, &accounts, &summaries);
@@ -3772,6 +3848,156 @@ mod tests {
 		assert_eq!(long.dismiss_ms(), 10_000);
 	}
 
+	fn test_mail_account(key: &str) -> Account {
+		Account {
+			key: key.into(),
+			provider: MailProvider::Other,
+			address: "me@example.com".into(),
+			name: String::new(),
+			signature: String::new(),
+			gatekeeper: false,
+			imap_host: String::new(),
+			imap_port: 0,
+			imap_tls: false,
+			imap_logins: Vec::new(),
+			smtp_host: String::new(),
+			smtp_port: 0,
+			smtp_security: SmtpSecurity::Plain,
+			smtp_login: String::new(),
+			archive_folder: String::new(),
+			password: String::new(),
+			oauth: None,
+		}
+	}
+
+	#[tokio::test]
+	async fn mcp_reply_is_listed_and_reopens_on_its_own_account_and_thread() {
+		let store = Store::in_memory();
+		let parsed = mail_parse::parse(
+			b"Message-ID: <q@x>\r\nFrom: Anna <anna@example.com>\r\nSubject: Contract\r\n\r\nPlease review.",
+			"q",
+		)
+		.unwrap();
+		let thread = store.insert("b", INBOX, Some(1), true, true, &parsed).thread;
+		let (tx, rx) = std::sync::mpsc::channel();
+		let mut state = shared(store);
+		state.sink = Box::new(move |e| tx.send(e).unwrap());
+		for key in ["a", "b"] {
+			state
+				.accounts
+				.lock()
+				.unwrap()
+				.insert(key.into(), test_mail_account(key));
+		}
+		let state = Arc::new(state);
+		let create = |account: &str, subject: &str| McpRequest::CreateDraft {
+			draft: Box::new(Draft {
+				account: account.into(),
+				thread: Some(thread.clone()),
+				subject: subject.into(),
+				body: "Ready.".into(),
+				..Default::default()
+			}),
+		};
+		let ids = vec!["a".to_string(), "b".to_string()];
+		assert!(mcp(&state, "work".into(), ids.clone(), create("a", "")).await.is_err());
+		mcp(&state, "work".into(), ids.clone(), create("", "")).await.unwrap();
+		let Event::OpenDraft { ws, draft } = rx.try_recv().unwrap() else {
+			panic!("expected draft")
+		};
+		assert_eq!(ws, "work");
+		assert_eq!(draft.subject, "Re: Contract");
+		assert_eq!(draft.to, "anna@example.com");
+		assert_eq!(draft.account, "b");
+		assert_eq!(draft.thread.as_ref(), Some(&thread));
+		assert_eq!(draft.thread_account.as_deref(), Some("b"));
+		assert_eq!(draft.message, Some(state.store().thread("b", &thread)[0].id));
+		let key = draft.key;
+		let payload = |method: &str| {
+			let Event::ToPage { ws, script } = rx.try_recv().unwrap() else {
+				panic!("expected page response")
+			};
+			assert_eq!(ws, "work");
+			serde_json::from_str::<serde_json::Value>(
+				script
+					.strip_prefix(&format!("window.__mail && window.__mail.{method}("))
+					.unwrap()
+					.strip_suffix(')')
+					.unwrap(),
+			)
+			.unwrap()
+		};
+		page(&state, "work".into(), ids.clone(), PageRequest::Inbox).await;
+		let inbox = payload("inbox");
+		assert_eq!(inbox["drafts"][0]["key"], key);
+		assert_eq!(inbox["drafts"][0]["subject"], "Re: Contract");
+		page(&state, "work".into(), vec!["a".into()], PageRequest::Inbox).await;
+		assert_eq!(payload("inbox")["drafts"], serde_json::json!([]));
+		page(
+			&state,
+			"work".into(),
+			ids.clone(),
+			PageRequest::Thread {
+				account: "b".into(),
+				thread: thread.clone(),
+				peek: true,
+			},
+		)
+		.await;
+		let reopened = payload("thread");
+		assert_eq!(reopened["messages"][0]["subject"], "Contract");
+		assert_eq!(reopened["draft"], inbox["drafts"][0]);
+		state.store().insert("a", INBOX, Some(1), true, true, &parsed);
+		assert!(mcp(&state, "work".into(), ids.clone(), create("", "")).await.is_err());
+		mcp(&state, "work".into(), ids.clone(), create("b", "My subject"))
+			.await
+			.unwrap();
+		mcp(&state, "work".into(), ids.clone(), create("b", "")).await.unwrap();
+		assert_eq!(
+			stored_draft(&state.store().draft(&key).unwrap()).unwrap().subject,
+			"My subject"
+		);
+		assert!(mcp(
+			&state,
+			"work".into(),
+			ids.clone(),
+			McpRequest::CreateDraft { draft: Box::default() }
+		)
+		.await
+		.is_err());
+		mcp(
+			&state,
+			"work".into(),
+			ids,
+			McpRequest::CreateDraft {
+				draft: Box::new(Draft {
+					subject: "Fresh subject".into(),
+					..Default::default()
+				}),
+			},
+		)
+		.await
+		.unwrap();
+		assert!(state
+			.store()
+			.drafts()
+			.iter()
+			.any(|(_, json)| stored_draft(json).is_some_and(|d| d.thread.is_none() && d.subject == "Fresh subject")));
+	}
+
+	#[test]
+	fn page_draft_save_keeps_the_originating_workspace() {
+		let msg: Message = serde_json::from_str(
+			r#"{"type":"save_draft","ws":"work","draft":{"account":"b","key":"new:k","mode":"new","subject":"Latest"}}"#,
+		)
+		.unwrap();
+		let Message::Engine { ws, req } = msg else {
+			panic!("expected page request")
+		};
+		assert_eq!(ws, "work");
+		assert!(matches!(*req, PageRequest::SaveDraft {draft} if draft.subject == "Latest"));
+	}
+
 	#[tokio::test]
 	async fn the_brief_runs_on_the_reader_never_the_assistant() {
 		let store = Store::in_memory();
@@ -3781,28 +4007,11 @@ mod tests {
 		let (tx, rx) = std::sync::mpsc::channel();
 		let mut state = shared(store);
 		state.sink = Box::new(move |event| tx.send(event).unwrap());
-		state.accounts.lock().unwrap().insert(
-			"a".into(),
-			Account {
-				key: "a".into(),
-				provider: MailProvider::Other,
-				address: "me@example.com".into(),
-				name: String::new(),
-				signature: String::new(),
-				gatekeeper: false,
-				imap_host: String::new(),
-				imap_port: 0,
-				imap_tls: false,
-				imap_logins: Vec::new(),
-				smtp_host: String::new(),
-				smtp_port: 0,
-				smtp_security: SmtpSecurity::Plain,
-				smtp_login: String::new(),
-				archive_folder: String::new(),
-				password: String::new(),
-				oauth: None,
-			},
-		);
+		state
+			.accounts
+			.lock()
+			.unwrap()
+			.insert("a".into(), test_mail_account("a"));
 		let state = Arc::new(state);
 		let brief = || PageRequest::Ai {
 			kind: "brief".into(),

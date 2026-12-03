@@ -26,6 +26,13 @@ const DEFAULT_COLOR: &str = "#7C5CFF";
 /// sends no workspace token is routed to.
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum PaneTab {
+	Notes,
+	Mail,
+	Calendar,
+}
+
 pub struct Workspace {
 	pub id: String,
 	pub name: String,
@@ -46,6 +53,8 @@ pub struct Workspace {
 	/// Terminal panel tabs and splits, as the panel last reported them (see
 	/// `__termSpace` in `terminal_html.rs`). `None` until a terminal opens here.
 	pub terminal_layout: Option<serde_json::Value>,
+	/// Visible right-hand tab and its fullscreen setting; None means left closed.
+	pub pane: Option<(PaneTab, bool)>,
 	/// Most-recently-used tab id order for this workspace, walked by
 	/// Ctrl+P/Ctrl+N (`PrevTab`/`NextTab`). Per-workspace, not just
 	/// per-workspace-unique-id-safe: unlike a keyed map, a shared list's
@@ -86,6 +95,7 @@ impl Workspace {
 			acp_sessions: Vec::new(),
 			acp_active_session_id: 0,
 			terminal_layout: None,
+			pane: None,
 			mru: Vec::new(),
 			quick_slots: Default::default(),
 			later: Vec::new(),
@@ -318,6 +328,22 @@ fn new_id() -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn switching_restores_each_workspaces_pane() {
+		let spaces = ["a", "b"].map(|id| Workspace::new(id.into(), id.into(), DEFAULT_COLOR.into(), None, 10));
+		let mut manager = WorkspaceManager::from_workspaces(spaces.into(), "a", 10, String::new());
+		manager.active_mut().pane = Some((PaneTab::Mail, true));
+		assert!(manager.switch("b"));
+		assert_eq!(manager.active().pane, None);
+		assert!(manager.switch("a"));
+		assert_eq!(manager.active().pane, Some((PaneTab::Mail, true)));
+		manager.active_mut().pane = None;
+		assert!(manager.switch("b"));
+		manager.active_mut().pane = Some((PaneTab::Notes, false));
+		assert!(manager.switch("a"));
+		assert_eq!(manager.active().pane, None);
+	}
 
 	#[test]
 	fn links_go_to_the_workspace_that_lists_their_site() {
