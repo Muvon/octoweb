@@ -83,6 +83,28 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
           type('full screen');
           assert(right.getSelection() === 'full screen' && status.textContent === '1 of 1', 'active alternate screen');
           assert(!messages.some(m => m.type === 'input'), 'find keystrokes reached a shell');
+
+          // An idle full-screen program need not repaint when we switch back.
+          // Resizing a display:none workspace shrinks its alternate buffer to
+          // one row; restoring its geometry cannot restore the discarded cells.
+          await write(right, '\x1b[2J\x1b[Hheader row\x1b[5;1Hbody row\x1b[9;1Hfooter row');
+          const geometry = terms.map(t => [t.cols, t.rows]);
+          window.__termSpace('other', null, 3);
+          window.__termShow(false);
+          const mark = messages.length;
+          document.getElementById('panel').style.right = '80px';
+          window.dispatchEvent(new Event('resize'));
+          const resizes = messages.slice(mark).filter(m => m.type === 'resize');
+          assert(resizes.some(m => m.id === 3), 'visible shell did not resize');
+          assert(!resizes.some(m => [1, 2].includes(m.id)), 'resized a hidden shell');
+          window.__termSpace('test', null, 4);
+          window.__termShow(false);
+          for (const [row, text] of [[0, 'header row'], [4, 'body row'], [8, 'footer row']]) {
+            assert(right.buffer.active.getLine(row)?.translateToString(true) === text,
+                   'lost alternate-screen content on hidden resize: ' + text);
+          }
+          assert([left, right].every((t, i) => t.cols > 2 && t.cols < geometry[i][0] && t.rows === geometry[i][1]),
+                 'wrong split geometry after return');
         })().then(() => document.body.textContent = 'PASS',
                   e => document.body.textContent = 'FAIL: ' + e.message);
         """

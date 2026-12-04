@@ -375,7 +375,13 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
       ipc({ type: 'open_url', url: url });
     }));
     term.open(host);
-    const p = { id: id, term: term, fit: fit, el: el, tab: tab, title: 'Terminal', shellTitle: '' };
+    // FitAddon clamps a host without layout to 2×1. That resize discards
+    // alternate-screen cells and tells the shell its terminal has shrunk.
+    // Keep the last real size until showTab can measure this pane again.
+    function fitPane() {
+      if (host.clientWidth && host.clientHeight) fit.fit();
+    }
+    const p = { id: id, term: term, fit: fitPane, el: el, tab: tab, title: 'Terminal', shellTitle: '' };
     panes.set(id, p);
     if (tab === space.active) attachWebgl(p);
     // Default width tables are Unicode 6: emoji count as one cell and overflow.
@@ -394,7 +400,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     term.attachCustomKeyEventHandler(shortcut);
 
     // Fit first, so the shell starts at the real size.
-    fit.fit();
+    fitPane();
     ipc({ type: 'open', id: id, cols: term.cols, rows: term.rows, from: from });
     term.onData(function(data) { ipc({ type: 'input', id: id, data: data }); });
     term.onSelectionChange(function() {
@@ -442,7 +448,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   }
 
   function refit(tab) {
-    panes.forEach(function(p) { if (p.tab === tab) p.fit.fit(); });
+    panes.forEach(function(p) { if (p.tab === tab) p.fit(); });
   }
 
   // A new pane beside ('row') or below ('column') the focused one. A split in
@@ -689,7 +695,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   });
 
   window.addEventListener('resize', function() {
-    panes.forEach(function(p) { p.fit.fit(); });
+    panes.forEach(function(p) { p.fit(); });
   });
 
   // WebKit can drop the GPU texture behind the shared glyph atlas while the
