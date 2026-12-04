@@ -154,6 +154,7 @@ are joined by links, not merged into one list.
 | b | Block sender |
 | t | **To notes** — a `- [ ]` task linking the conversation |
 | r / a / f | Reply / reply all / forward |
+| y / ⇧Y | In the reader, copy the focused (or latest) message / entire conversation |
 | c | Compose |
 | u | Mark unread |
 | / | Search |
@@ -213,6 +214,12 @@ are joined by links, not merged into one list.
   and reveals it, using the existing download flow.
 - **READ-5** Opening a thread shall mark it read on the server. Loading it
   ahead or redrawing it shall not, so one marked unread stays unread.
+- **READ-6** Copy message (`y`, focused message or latest) and Copy conversation
+  (`Y`) copy readable text to the Mac clipboard. Each message, even collapsed,
+  has its own copy button; the conversation toolbar copies every message oldest
+  first. Include addresses, dates, subjects, full bodies and attachment names,
+  not attachment contents, inbox snippets or unsent drafts. Never silently
+  copy a partial thread while a body is unavailable. ⌘C still copies a selection.
 
 ## Writing
 

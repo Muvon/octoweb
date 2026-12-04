@@ -234,6 +234,8 @@ pub fn html(keybindings_json: &str) -> String {
     opacity: 0; transition: opacity var(--t-fast);
   }
   .avatar .logo.ok { opacity: 1; }
+  .msg-head .icon-btn { width: 24px; height: 24px; }
+  .icon-btn[data-copy]:disabled { opacity: .45; cursor: default; }
   .msg-head .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .msg-head .who b { font-weight: 600; }
   .msg-head .addr { color: var(--label-3); font-size: 12px; }
@@ -376,6 +378,9 @@ pub fn html(keybindings_json: &str) -> String {
   #popover .custom { display: flex; gap: 6px; padding: 6px 6px 3px; }
   #popover .custom input { flex: 1; border: none; border-radius: var(--r-capsule); background: var(--fill); color: var(--label); font: inherit; padding: 3px 10px; }
   #popover .title { padding: 4px 9px 6px; font-size: 12px; color: var(--label-2); font-weight: 600; }
+  #copy-status { position: fixed; z-index: 25; bottom: 12px; right: 12px; max-width: calc(100% - 48px); padding: 7px 12px; border-radius: var(--r-card); background: var(--label); color: var(--canvas); pointer-events: none; }
+  #copy-status:empty { padding: 0; }
+  #undo.open ~ #copy-status { bottom: 58px; }
   #undo {
     position: fixed; left: 50%; bottom: 14px; z-index: 40; background: var(--label); color: var(--canvas); border-radius: var(--r-capsule); padding: 6px 6px 6px 16px; font-size: 12.5px; display: flex; align-items: center; gap: 10px; box-shadow: var(--shadow-float); white-space: nowrap;
     opacity: 0; visibility: hidden; pointer-events: none; transform: translate(-50%, 12px) scale(0.96);
@@ -480,6 +485,7 @@ pub fn html(keybindings_json: &str) -> String {
 </div>
 <div id="popover" role="menu"></div>
 <div id="undo"><span id="undo-text"></span><button id="undo-btn" type="button">Undo</button></div>
+<div id="copy-status" role="status"></div>
 <div id="help"></div>
 <div id="preview" role="dialog" aria-modal="true" aria-labelledby="pv-name">
   <div class="pv-card">
@@ -1227,6 +1233,7 @@ pub fn html(keybindings_json: &str) -> String {
     unread: '<svg viewBox="0 0 14 14" fill="none"><rect x="2" y="3.5" width="10" height="7" rx="1.2" stroke="currentColor" stroke-width="1.1"/><path d="M2.5 4l4.5 3.3L11.5 4" stroke="currentColor" stroke-width="1.1"/></svg>',
     reply: '<svg viewBox="0 0 14 14" fill="none"><path d="M5.5 4L2.5 7l3 3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 7h5a3.5 3.5 0 013.5 3.5V11" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
     all: '<svg viewBox="0 0 14 14" fill="none"><path d="M6.5 4L3.5 7l3 3M4 4L1 7l3 3" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 7h4.5A3.5 3.5 0 0112 10.5V11" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+    copy: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 4V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9A1.5 1.5 0 0 0 3.5 10.5H4"/></svg>',
     forward: '<svg viewBox="0 0 14 14" fill="none"><path d="M8.5 4l3 3-3 3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M11 7H6a3.5 3.5 0 00-3.5 3.5V11" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
     spark: '<svg viewBox="0 0 14 14" fill="none"><path d="M7 1.5l1.3 3.2 3.2 1.3-3.2 1.3L7 10.5 5.7 7.3 2.5 6l3.2-1.3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
     tasks: '<svg viewBox="0 0 14 14" fill="none"><path d="M2.5 4l1 1 2-2M2.5 9l1 1 2-2M7.5 4.5h4M7.5 9.5h4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
@@ -1241,13 +1248,17 @@ pub fn html(keybindings_json: &str) -> String {
     read: '<svg viewBox="0 0 14 14" fill="none"><path d="M2 6.2L7 3l5 3.2V11a.8.8 0 01-.8.8H2.8A.8.8 0 012 11z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M2.4 6.5L7 9.3l4.6-2.8" stroke="currentColor" stroke-width="1.1"/></svg>',
     close: '<svg viewBox="0 0 14 14" fill="none"><path d="M4 4l6 6M10 4l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
   };
-  function iconBtn(attr, id, label, keyHint, svg) {
-    return '<button class="icon-btn" type="button" ' + attr + '="' + id + '" title="' + esc(label + (keyHint ? ' (' + keyHint + ')' : '')) + '" aria-label="' + esc(label) + '">' + svg + '</button>';
+  function iconBtn(attr, id, label, keyHint, svg, disabled) {
+    return '<button class="icon-btn" type="button" ' + attr + '="' + id + '" title="' + esc(label + (keyHint ? ' (' + keyHint + ')' : '')) + '" aria-label="' + esc(label) + '"' + (disabled ? ' disabled' : '') + '>' + svg + '</button>';
   }
 
   // An invitation card already adds itself to the calendar (INV-1).
   function hasInvite(t) {
     return !!(t && (t.messages || []).some(function(m) { return (m.attachments || []).some(isInvite); }));
+  }
+  function copyBtn(scope, ready) {
+    const all = scope === 'thread', label = all ? 'Copy conversation' : 'Copy message';
+    return iconBtn('data-copy', scope, label, ready ? (all ? 'Y' : 'y') : 'message not downloaded', I.copy, !ready);
   }
   function threadHead(subject, row, t) {
     const btn = function(id, label, keyHint, svg) { return iconBtn('data-act', id, label, keyHint, svg); };
@@ -1258,7 +1269,8 @@ pub fn html(keybindings_json: &str) -> String {
       group(btn('done', 'Done', 'e', I.done) + btn('snooze', 'Snooze', 'h', I.snooze) +
         btn(row.pinned ? 'unpin' : 'pin', row.pinned ? 'Unpin' : 'Pin', 'p', I.pin) + btn('to_notes', 'To notes', 't', I.notes)) +
       group(btn('mute', 'Mute', 'm', I.mute) + btn('block', 'Block sender', 'b', I.block) + btn('spam', 'Report spam', '!', I.spam) + btn('mark_unread', 'Mark unread', 'u', I.unread)) +
-      group(btn('reply', 'Reply', 'r', I.reply) + btn('all', 'Reply all', 'a', I.all) + btn('forward', 'Forward', 'f', I.forward)) +
+      group(btn('reply', 'Reply', 'r', I.reply) + btn('all', 'Reply all', 'a', I.all) + btn('forward', 'Forward', 'f', I.forward) +
+        copyBtn('thread', t && t.messages.length && t.messages.every(m => m.body_loaded))) +
       (S.ai ? group(btn('summarise', 'Summarise with AI', 's', I.spark) + btn('extract', 'Extract tasks with AI', '', I.tasks) +
         (hasInvite(t) ? '' : btn('event', 'Add to calendar with AI', '', I.event))) : '') +
       (row.class === 'other' ? '<button class="pill" type="button" data-act="important">Move sender to Important</button>' : '') +
@@ -1348,11 +1360,11 @@ pub fn html(keybindings_json: &str) -> String {
     if (!open) {
       const snip = (m.text || '').replace(/\s+/g, ' ').slice(0, 120);
       return '<div class="msg collapsed" data-i="' + i + '"><div class="msg-head">' + avatar(m.from, m.brand) + '<span class="who"><b>' + esc(m.from.name || m.from.addr) + '</b>' +
-        ' <span class="snip">— ' + esc(snip) + '</span></span><span class="time">' + esc(fmtTime(m.date)) + '</span></div></div>';
+        ' <span class="snip">— ' + esc(snip) + '</span></span><span class="time">' + esc(fmtTime(m.date)) + '</span>' + copyBtn(i, m.body_loaded) + '</div></div>';
     }
     const who = m.from.name ? '<b>' + esc(m.from.name) + '</b> <span class="addr">' + esc(m.from.addr) + '</span>' : '<b>' + esc(m.from.addr) + '</b>';
     const recipients = m.to.concat(m.cc).map(function(a) { return a.addr === t.me ? 'me' : (a.name || a.addr); }).join(', ');
-    let html = '<div class="msg" data-i="' + i + '"><div class="msg-head">' + avatar(m.from, m.brand) + '<span class="who">' + who + '</span><span class="time">' + esc(fmtTime(m.date, true)) + '</span></div>' +
+    let html = '<div class="msg" data-i="' + i + '"><div class="msg-head">' + avatar(m.from, m.brand) + '<span class="who">' + who + '</span><span class="time">' + esc(fmtTime(m.date, true)) + '</span>' + copyBtn(i, m.body_loaded) + '</div>' +
       (recipients ? '<div class="msg-to">to ' + esc(recipients) + '</div>' : '');
     if (m.html && REMOTE.test(m.html) && !imagesOn(t, m, i)) {
       html += '<div class="images-bar"><span>Remote images are hidden.</span><button class="pill" type="button" data-images="once" data-i="' + i + '">Show</button>' +
@@ -1652,7 +1664,60 @@ pub fn html(keybindings_json: &str) -> String {
     }, SWIPE_OUT_MS);
   }
 
+  // A transcript comes from the messages, not their rendered frames: copying
+  // must not expand cards, load remote images, or include the draft below them.
+  function copyBody(m) {
+    const text = (m.text || '').replace(/\r\n?/g, '\n');
+    const hasText = !!text.trim();
+    if (!m.html || (hasText && !/<a\b[^>]*\bhref\s*=/i.test(m.html))) return text;
+    // Template contents stay inert. Keep link destinations that a MIME
+    // plain-text alternative (including an automatically generated one) loses.
+    const template = document.createElement('template');
+    template.innerHTML = m.html;
+    const body = template.content;
+    body.querySelectorAll('head,title,script,style,template,noscript,iframe,object,svg,[hidden]').forEach(el => el.remove());
+    const links = new Set();
+    body.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href').trim(), label = a.textContent.trim();
+      if (!/^(https?:\/\/|mailto:)/i.test(href)) return;
+      if (hasText) {
+        if (!text.includes(href)) links.add(label && label !== href ? label + ': ' + href : href);
+      } else if (label !== href) a.append(label ? ' (' + href + ')' : href);
+    });
+    if (hasText) return links.size ? text + '\n\nLinks:\n' + [...links].join('\n') : text;
+    body.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+    body.querySelectorAll('p,div,blockquote,tr,li,h1,h2,h3,h4,h5,h6').forEach(el => el.append('\n'));
+    body.querySelectorAll('td,th').forEach(el => el.append('\t'));
+    return body.textContent.replace(/\n[ \t]*\n(?:[ \t]*\n)+/g, '\n\n').trim() || text;
+  }
+  function copyBlock(m) {
+    const addr = a => a.name && a.addr ? a.name + ' <' + a.addr + '>' : a.addr || a.name;
+    const lines = ['From: ' + addr(m.from)];
+    if (m.to.length) lines.push('To: ' + m.to.map(addr).join(', '));
+    if (m.cc.length) lines.push('Cc: ' + m.cc.map(addr).join(', '));
+    if (m.date) lines.push('Date: ' + new Date(m.date * 1000).toLocaleString());
+    lines.push('Subject: ' + (m.subject || '(no subject)'), '', copyBody(m));
+    if (m.attachments && m.attachments.length) lines.push('', 'Attachments: ' + m.attachments.map(a => a.name + ' (' + fmtSize(a.size) + ')').join(', '));
+    return lines.join('\n');
+  }
+  function copyMail(scope) {
+    const messages = S.thread && S.thread.messages;
+    if (!messages || !messages.length) return;
+    const all = scope === 'thread', selected = all ? messages : [messages[Number(scope)]];
+    if (selected.some(m => !m || !m.body_loaded)) { copyStatus('Message not downloaded. Reopen the conversation to retry.'); return; }
+    ipc({ type: 'copy_mail', thread: all, text: selected.map(copyBlock).join('\n\n---\n\n') });
+  }
+  let copyTimer;
+  function copyStatus(text) {
+    const el = $('copy-status');
+    el.textContent = text;
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => { el.textContent = ''; }, 2500);
+  }
+
   detail.addEventListener('click', function(e) {
+    const copy = e.target.closest('[data-copy]');
+    if (copy) { copyMail(copy.dataset.copy); return; }
     const a = e.target.closest('a[href]');
     // The link navigates, and mail_patch.rs opens it in a tab.
     if (a) return;
@@ -2391,7 +2456,9 @@ pub fn html(keybindings_json: &str) -> String {
         if (inThread && !S.fullscreen) nextThread(1); else moveFocus(1); break;
       case 'k': case 'ArrowUp':
         if (inThread && !S.fullscreen) nextThread(-1); else moveFocus(-1); break;
-      case 'Enter': case 'o': if (!inThread || S.fullscreen) openFocused(); else handled = false; break;
+      case 'Enter': if (e.target.closest && e.target.closest('[data-copy]')) return;
+        // Otherwise Enter, like o, opens the focused row.
+      case 'o': if (!inThread || S.fullscreen) openFocused(); else handled = false; break;
       case 'Escape':
         if (S.composer) closeComposer();
         else if (inThread) closeThread();
@@ -2399,6 +2466,12 @@ pub fn html(keybindings_json: &str) -> String {
         else if (S.mode !== 'inbox') backToInbox();
         else handled = false;
         break;
+      case 'y': case 'Y': {
+        if (!inThread || !S.thread.messages?.length) { handled = false; break; }
+        const card = e.target.closest && e.target.closest('.msg[data-i]');
+        copyMail(k === 'Y' ? 'thread' : card ? card.dataset.i : S.thread.messages.length - 1);
+        break;
+      }
       case 'e': act('done', targets()); break;
       case 'E': doneAll(); break;
       case 'h': snooze(null); break;
@@ -2450,7 +2523,7 @@ pub fn html(keybindings_json: &str) -> String {
     const keys = [
       ['j / k', 'Next / previous'], ['↩', 'Open'], ['Esc', 'Back'], ['e', 'Done'], ['h', 'Snooze'], ['p', 'Pin'],
       ['m', 'Mute'], ['b', 'Block sender'], ['!', 'Report spam'], ['t', 'To notes'], ['u', 'Mark unread'], ['r', 'Reply'], ['a', 'Reply all'],
-      ['f', 'Forward'], ['c', 'Compose'], ['/', 'Search'], ['x', 'Select'], ['⌘Z', 'Undo'], ['⌘↩', 'Send'],
+      ['f', 'Forward'], ['y', 'Copy message (focused or latest)'], ['Y', 'Copy conversation'], ['c', 'Compose'], ['/', 'Search'], ['x', 'Select'], ['⌘Z', 'Undo'], ['⌘↩', 'Send'],
       ['⌘R ⇧⌘R', 'Reply / all'], ['⇧⌘F', 'Forward'], ['⌘N', 'Compose'], ['⌃⌘A', 'Done'], ['⇧⌘U', 'Mark unread'], ['⇧⌘D', 'Send'],
     ];
     FORMATS.forEach(function(f) { keys.push([f.keys, f.label]); });
@@ -2619,6 +2692,7 @@ pub fn html(keybindings_json: &str) -> String {
       } else if (images) renderThread();
       if (S.accounts.length) ipc({ type: 'inbox' });
     },
+    copied: function(ok, thread) { copyStatus(ok ? (thread ? 'Conversation copied' : 'Message copied') : 'Could not copy to the clipboard. Try again.'); },
     status: function(acc, state, message) {
       const a = account(acc);
       if (!a) return;
@@ -2825,11 +2899,31 @@ mod tests {
 	#[test]
 	#[ignore = "requires a macOS GUI session and Swift"]
 	fn hidden_mail_reply_is_visible_when_fitted() {
+		check_reader("tests/mail_reply_visibility.swift");
+	}
+
+	#[test]
+	#[ignore = "requires a macOS GUI session and Swift"]
+	fn mail_copy_reader() {
+		use crate::mail::{Message, Pane};
+		let frames: [Message; 2] = serde_json::from_slice(&check_reader("tests/mail_copy.swift")).unwrap();
+		for (frame, all) in frames.into_iter().zip([false, true]) {
+			let Message::Pane(Pane::CopyMail { ws, text, thread }) = frame else {
+				panic!("expected native reader copy");
+			};
+			assert_eq!(ws, "work");
+			assert_eq!(thread, all);
+			assert!(text.starts_with("From: "));
+		}
+	}
+
+	fn check_reader(fixture: &str) -> Vec<u8> {
 		use std::io::Write;
 		use std::process::{Command, Stdio};
 
 		let mut child = Command::new("xcrun")
-			.args(["swift", "tests/mail_reply_visibility.swift"])
+			.args(["swift", fixture])
+			.stdout(Stdio::piped())
 			.stdin(Stdio::piped())
 			.spawn()
 			.unwrap();
@@ -2839,7 +2933,9 @@ mod tests {
 			.unwrap()
 			.write_all(super::html("null").as_bytes())
 			.unwrap();
-		assert!(child.wait().unwrap().success());
+		let output = child.wait_with_output().unwrap();
+		assert!(output.status.success());
+		output.stdout
 	}
 
 	#[test]

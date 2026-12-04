@@ -11956,6 +11956,12 @@ fn main() {
             Event::UserEvent(AppEvent::MailPage(message)) => match message {
                 mail::Message::Pane(pane) => match pane {
                     mail::Pane::Ready => mount_mail!(),
+                    mail::Pane::CopyMail { ws, text, thread } => {
+                        if mail_visible && ws == workspace_manager.active().id && !text.is_empty() {
+                            let ok = webview_utils::copy_text_to_pasteboard(&text);
+                            let _ = mail_wv.evaluate_script(&format!("window.__mail.copied({ok},{thread})"));
+                        }
+                    }
                     mail::Pane::Hide => {
                         if mail_visible {
                             hide_pane!();

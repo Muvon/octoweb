@@ -515,6 +515,12 @@ pub enum PageRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Pane {
 	Ready,
+	/// Copy the reader's message or conversation transcript, not a link or an AI summary.
+	CopyMail {
+		ws: String,
+		text: String,
+		thread: bool,
+	},
 	Hide,
 	Fullscreen,
 	/// Switch the pane to `notes` or `mail` (PANE-3).
