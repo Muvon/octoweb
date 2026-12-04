@@ -61,7 +61,7 @@ pub enum Request {
 	},
 	Input {
 		id: u32,
-		data: Keys,
+		data: TerminalText,
 	},
 	Resize {
 		id: u32,
@@ -70,6 +70,9 @@ pub enum Request {
 	},
 	Close {
 		id: u32,
+	},
+	CopySelection {
+		text: TerminalText,
 	},
 	OpenUrl {
 		url: String,
@@ -93,15 +96,14 @@ pub enum Request {
 	Blur,
 }
 
-/// Terminal input. Its Debug output is redacted: it carries whatever is
-/// typed, passwords included.
+/// Input and selected output may contain secrets; keep both out of debug logs.
 #[derive(Deserialize)]
 #[serde(transparent)]
-pub struct Keys(pub String);
+pub struct TerminalText(pub String);
 
-impl std::fmt::Debug for Keys {
+impl std::fmt::Debug for TerminalText {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		f.write_str("Keys(..)")
+		f.write_str("TerminalText(..)")
 	}
 }
 

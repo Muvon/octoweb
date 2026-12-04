@@ -3031,6 +3031,7 @@ fn main() {
 			&keymap.read().unwrap().ui_json().to_string(),
 			&terminal::shell_theme().map_or_else(|| "null".to_string(), |theme| theme.to_string()),
 			cfg.terminal_option_as_meta,
+			cfg.terminal_copy_on_selection,
 		))
 		.with_transparent(true)
 		// chrome_win is rarely key while you work in a page; without this the
@@ -4032,6 +4033,7 @@ fn main() {
 				&keymap.read().unwrap().ui_json().to_string(),
 				&terminal::shell_theme().map_or_else(|| "null".to_string(), |theme| theme.to_string()),
 				cfg.terminal_option_as_meta,
+				cfg.terminal_copy_on_selection,
 			));
 		}};
 	}
@@ -8895,6 +8897,13 @@ fn main() {
                             cfg.terminal_appearance = appearance;
                         }
                     }
+                    "terminal_copy_on_selection" => {
+                        cfg.terminal_copy_on_selection = val == "true";
+                        let _ = terminal_wv.evaluate_script(&format!(
+                            "window.__termCopyOnSelection({})",
+                            cfg.terminal_copy_on_selection
+                        ));
+                    }
                     "terminal_option_as_meta" => {
                         cfg.terminal_option_as_meta = val == "true";
                         let _ = terminal_wv.evaluate_script(&format!(
@@ -11120,6 +11129,11 @@ fn main() {
                 terminal::Request::Input { id, data } => terminals.write(id, data.0.into_bytes()),
                 terminal::Request::Resize { id, cols, rows } => terminals.resize(id, cols, rows),
                 terminal::Request::Close { id } => terminals.close(id),
+                terminal::Request::CopySelection { text } => {
+                    if cfg.terminal_copy_on_selection && !text.0.is_empty() {
+                        webview_utils::copy_text_to_pasteboard(&text.0);
+                    }
+                }
                 terminal::Request::OpenUrl { url } => {
                     let _ = proxy.send_event(AppEvent::OpenInNewTab(url, None));
                 }
@@ -15888,7 +15902,7 @@ mod chrome_js_syntax_tests {
 			("settings", crate::settings_html::html()),
 			("shortcuts", crate::shortcuts_html::html()),
 			("sidebar", crate::sidebar_html::html(50, false)),
-			("terminal", crate::terminal_html::html("null", "null", true)),
+			("terminal", crate::terminal_html::html("null", "null", true, false)),
 			("workspace_switcher", crate::workspace_switcher_html::html()),
 		]
 	}

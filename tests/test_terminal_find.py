@@ -14,7 +14,7 @@ def test_terminal_find():
         source = directory / "render.rs"
         source.write_text(f'''#[path = "{root}/src/theme.rs"] mod theme;
 #[path = "{root}/src/terminal_html.rs"] mod terminal_html;
-fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false)); }}''')
+fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); }}''')
         subprocess.run(["rustc", source, "-o", directory / "render"], check=True)
         html = subprocess.check_output([directory / "render"], text=True)
         # Only the native IPC endpoint is absent. Use the shipped renderer, pane
@@ -36,6 +36,18 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false)); }}''')
           const write = (term, data) => new Promise(done => term.write(data, done));
           await write(left, 'needle old\r\n' + 'padding\r\n'.repeat(left.rows + 5) + 'needle new');
           await write(right, 'other pane');
+          const copies = () => messages.filter(m => m.type === 'copy_selection').map(m => m.text);
+          left.select(0, 0, 6);
+          assert(!copies().length, 'copied with preference off');
+          window.__termCopyOnSelection(true);
+          right.select(0, 0, 5);
+          left.select(0, 0, 10);
+          left.clearSelection();
+          window.__termCopyOnSelection(false);
+          right.select(0, 0, 10);
+          right.clearSelection();
+          assert(JSON.stringify(copies()) === JSON.stringify(['other', 'needle old']),
+                 'copy must follow nonempty selections across splits only while enabled');
           const query = document.getElementById('find-query');
           const status = document.getElementById('find-status');
           function type(value) { query.value = value; query.dispatchEvent(new Event('input')); }

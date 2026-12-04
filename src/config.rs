@@ -611,6 +611,9 @@ pub struct Config {
 	/// keys, rather than typing ⌥ characters such as ƒ
 	#[serde(default = "default_terminal_option_as_meta")]
 	pub terminal_option_as_meta: bool,
+	/// Copy nonempty terminal selections to the system clipboard.
+	#[serde(default)]
+	pub terminal_copy_on_selection: bool,
 	/// The sidebar's account card shows usage details, not just its row
 	#[serde(default)]
 	pub account_expanded: bool,
@@ -979,6 +982,7 @@ impl Default for Config {
 			appearance: Appearance::Auto,
 			terminal_appearance: TerminalAppearance::General,
 			terminal_option_as_meta: default_terminal_option_as_meta(),
+			terminal_copy_on_selection: false,
 			account_expanded: false,
 			link_hints_sticky: false,
 			ai_edit_auto_hide: false,

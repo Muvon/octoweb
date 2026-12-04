@@ -557,6 +557,13 @@ pub fn html() -> String {
         </div>
         <button class="toggle" id="terminal_option_as_meta" data-key="terminal_option_as_meta" role="switch" aria-checked="false" aria-labelledby="terminal_option_as_meta_label"></button>
       </div>
+      <div class="row with-hint">
+        <div class="row-label-stack">
+          <label class="row-label" id="terminal_copy_on_selection_label" for="terminal_copy_on_selection">Copy on selection</label>
+          <span class="row-hint">Selecting terminal text copies it to the clipboard without ⌘C.</span>
+        </div>
+        <button class="toggle" id="terminal_copy_on_selection" data-key="terminal_copy_on_selection" role="switch" aria-checked="false" aria-labelledby="terminal_copy_on_selection_label"></button>
+      </div>
     </div>
 
     <div class="section">

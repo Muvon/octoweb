@@ -29,7 +29,7 @@ const UNICODE11_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-unicode
 /// `keybindings_json` is `Keymap::ui_json`, for the controls' shortcut titles.
 /// `shell_theme_json` is `terminal::shell_theme`, or `null` to use only the
 /// built-in palettes. `option_as_meta` is `Config::terminal_option_as_meta`.
-pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool) -> String {
+pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool, copy_on_selection: bool) -> String {
 	r#"<!DOCTYPE html>
 <html>
 <head>
@@ -240,6 +240,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   // appearance. null keeps THEMES.
   const SHELL = /*@@SHELL_THEME_JSON@@*/;
   let optionAsMeta = /*@@OPTION_AS_META@@*/;
+  let copyOnSelection = /*@@COPY_ON_SELECTION@@*/;
   const THEMES = {
     light: {
       background: '#f8f8fa', foreground: '#1d1d1f', cursor: '#1d1d1f', cursorAccent: '#f8f8fa',
@@ -396,6 +397,11 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     fit.fit();
     ipc({ type: 'open', id: id, cols: term.cols, rows: term.rows, from: from });
     term.onData(function(data) { ipc({ type: 'input', id: id, data: data }); });
+    term.onSelectionChange(function() {
+      if (!copyOnSelection) return;
+      const text = term.getSelection();
+      if (text) ipc({ type: 'copy_selection', text: text });
+    });
     term.onResize(function(size) {
       ipc({ type: 'resize', id: id, cols: size.cols, rows: size.rows });
     });
@@ -874,6 +880,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     setFullscreen(panel.classList.contains('fullscreen'));
   };
 
+  window.__termCopyOnSelection = function(on) { copyOnSelection = on; };
   window.__termOptionAsMeta = function(on) {
     optionAsMeta = on;
     panes.forEach(function(p) { p.term.options.macOptionIsMeta = on; });
@@ -887,6 +894,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
 </html>"#
         .replace("/*@@THEME@@*/", crate::theme::CSS)
         .replace("/*@@SHELL_THEME_JSON@@*/", shell_theme_json)
+        .replace("/*@@COPY_ON_SELECTION@@*/", &copy_on_selection.to_string())
         .replace("/*@@OPTION_AS_META@@*/", &option_as_meta.to_string())
         .replace("/*@@KEYBINDINGS_JSON@@*/", keybindings_json)
         .replace("/*@@XTERM_CSS@@*/", XTERM_CSS)
