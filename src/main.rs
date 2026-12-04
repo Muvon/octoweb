@@ -292,7 +292,7 @@ enum AppEvent {
 	OpenMailThread(mail::Item, bool), // open a conversation in the mail tab; true when from notes
 	MailVerify(String),               // Settings → Mail "Check connection" for this account key
 	MailSignIn(String),               // Settings → Mail "Sign in with Google/Microsoft" for this account key
-	ToggleCalendar,                   // ⌘⇧D — show/hide the pane on Calendar
+	ToggleCalendar,                   // ⌘⇧G — show/hide the pane on Calendar
 	ShowCalendar,                     // the pane on Calendar, if not already
 	Calendar(calendar::Request),      // message from the calendar page
 	CalendarEngine(calendar::Event),  // from the calendar engine
@@ -11372,7 +11372,7 @@ fn main() {
                 }
             },
 
-            // ── Calendar (⌘⇧D): the pane's third tab ───────────────────────────
+            // ── Calendar (⌘⇧G): the pane's third tab ───────────────────────────
             Event::UserEvent(AppEvent::ToggleCalendar) => {
                 if calendar_visible {
                     hide_pane!();

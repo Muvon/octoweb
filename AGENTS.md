@@ -21,7 +21,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── calendar_dav.rs       ← CalDAV + iCalendar + RRULE expansion, .ics split/import, ICS feeds
    ├── calendar_quick.rs     ← Quick add: plain English → event draft
    ├── calendar_time.rs      ← Civil dates, local time, IANA zones via NSTimeZone
-   ├── calendar_html.rs      ← Calendar pane tab (⌘⇧D): next meeting, list/day/week, details, form
+   ├── calendar_html.rs      ← Calendar pane tab (⌘⇧G): next meeting, list/day/week, details, form
    ├── http.rs               ← HTTPS via /usr/bin/curl with the request on stdin (no secrets in argv)
    │
    ├── url.rs                ← URL resolution (user input → navigable URL)

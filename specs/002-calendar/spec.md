@@ -79,7 +79,7 @@ editing repeating CalDAV events, answering CalDAV invitations (done in mail).
 ## Pane
 
 - **PANE-1** Calendar shall be the third tab of the right-hand pane, after
-  Notes and Mail, sharing its width, resize and fullscreen. ⌘⇧D (remappable
+  Notes and Mail, sharing its width, resize and fullscreen. ⌘⇧G (remappable
   as **Toggle calendar**) opens, switches to or hides it; Tab and ⇧Tab move
   between the pane's tabs.
 - **PANE-2** Docked, the pane shows the list view by default; fullscreen, the

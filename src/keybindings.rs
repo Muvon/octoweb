@@ -311,7 +311,7 @@ const ACTION_TABLE: &[(Action, &str, &str, &str, &str)] = &[
 		"calendar",
 		"Toggle calendar",
 		"AI & Panels",
-		"cmd+shift+d",
+		"cmd+shift+g",
 	),
 	(
 		Action::JoinMeeting,
