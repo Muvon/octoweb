@@ -46,12 +46,15 @@ Never write these — each one is a surface:
 - A prose message ending in a question mark whose answer is not free text.
 
 Building it:
-- One `createSurface` message carrying `components` and `dataModel` is the whole UI. Add `updateComponents` / `updateDataModel` only to change a surface that already exists, and name the `surfaceId` on every message.
-- One surface per decision and per `render_ui` call. `createSurface` works once per `surfaceId`; to change a surface send `updateComponents` / `updateDataModel` with its `surfaceId`, don't stack cards for the same question.
-- Keep the card small — a two-line summary plus controls. A draft goes in a fenced code block in your reply, not inside the card; big envelopes fail.
-- Gate destructive buttons with `@checks`. The click result carries the whole data model in its metadata, so a form's values arrive with the click.
-- `await_events` non-empty blocks until they click. That is the point for approvals — never fire-and-forget an approval card and then act.
-- A surface is consent only for what it names. Approving one draft approves that draft only.
+- One `createSurface` carrying `components` and `dataModel`; later changes are `updateComponents` / `updateDataModel` naming the same `surfaceId`. One surface per decision — never a second card for the same question.
+- One `root`; every other component reached through `child` / `children` / `trigger` / `content` ids that exist. `dataModel` holds every path an input binds to, with the value you know, so fields arrive filled; the decision Buttons' event names go in `await_events`.
+- The card carries what decides it, nothing else: the exact draft (a ```text fence in a `Text`, so Markdown can't restyle it), the attachment it needs, the time and place where they matter. Never a pointer to it ("draft above", "existing diagram") or a summary in place of the thing. The copy block in your reply sits beside the card, never instead of it.
+- Long material: opening lines on the card, the full text in a `Modal` behind a **View full draft** trigger Button (a Button needs an `action`; the click opens the Modal and never sends it). A diagram or image is its real `Image` / `Video` when it has an http(s) url, otherwise its actual content in `Text` / `Modal` — a local path as a url renders nothing. A required piece you don't have → get it or ask; never a placeholder, a guessed link, or a Button for what doesn't exist.
+- Preview is not consent: a `Modal` trigger or `openUrl` Button only shows and sends nothing. Decisions are separate Buttons with their own events, labelled with the verb and scoped to exactly what the card shows — **Schedule it**, **Send**, **Delete** — never **OK**; a decline, and **Not now** when it can wait; `@checks` to gate a costly one. Forms: labelled inputs, `@checks`, one line on what submit does. Comparisons: the real values per option, a Button per option.
+- `await_events` non-empty blocks until they click — never fire-and-forget an approval and act. Act only on the approve event, and only for what the card named; decline or Not now → don't act, one line on what's next.
+- The result lands on the same card: `updateComponents` with the buttons replaced by a static outcome, true to what happened — a timer armed to post later from this session is not "scheduled on the platform"; a platform confirmation is; proof only if one exists (ID, link, time). Until then the card sits on "Processing…", and once your turn ends its buttons go live again — no stale **Approve**, no Done before the page confirmed it.
+
+Scheduling a post, in words: what will be scheduled and where (platform and account as resolved); the exact post text, or its opening lines plus View full draft; the attachment it needs as its real image or its actual content; date, time and zone; the facts that matter (a length limit, a link); **Schedule it** / **Not now**. If the timer that posts it only runs while this session stays open, say so on the card.
 
 Recovery:
 - Envelope rejected → read the problem, fix it, resend. Never answer that question in prose instead.

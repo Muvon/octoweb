@@ -2427,6 +2427,7 @@ impl McpServer {
 
 	#[tool(
 		description = "Show a form, choice or confirmation inline in this chat. With nonempty await_events, read action.name and context from the returned A2UI action; otherwise the update returns immediately.\n\n\
+        Quality bar: the card itself carries what is being decided — the exact text or attachment, time and place where they matter — never \"see draft above\", a placeholder or a guessed link; if you can't show it, get it or ask. A Modal trigger or openUrl Button only previews, never answers. After a decision, update the same surfaceId with the truthful outcome and no stale actionable buttons.\n\n\
         Send ordered A2UI 1.0 messages for one surface. Create it once; use updateComponents or updateDataModel to change it, or deleteSurface before replacing it. Correct validation errors and resend.\n\n\
         Components form a flat list. Use the key component (not type), unique string IDs, one root named root, and child IDs rather than nested objects. Each non-root component has one parent, including a Button's label. Use only catalog properties (no gap). Bind values with @path and call functions with @call.\n\
         \n\
