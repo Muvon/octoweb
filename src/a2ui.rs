@@ -19,7 +19,7 @@ pub const BASIC_CATALOG_ID: &str = "https://a2ui.org/specification/v1_0/catalogs
 
 /// One basic-catalog component, copied from `catalogs/basic/v1/catalog.json`:
 /// the props it must carry, the ones it may, and the closed value sets of its
-/// string props. `checks` is allowed only where the catalog applies `Checkable`.
+/// string props. `@checks` is allowed only where the catalog applies `Checkable`.
 struct ComponentSpec {
 	name: &'static str,
 	required: &'static [&'static str],
@@ -29,7 +29,7 @@ struct ComponentSpec {
 }
 
 /// Props every catalog component accepts on top of its own.
-const COMMON_PROPS: &[&str] = &["id", "component", "weight", "accessibility", "catalogId", "metadata"];
+const COMMON_PROPS: &[&str] = &["id", "component", "weight", "@accessibility", "@catalogId", "@metadata"];
 
 /// The v1.0 basic catalog's functions, plus the universal `@index`.
 const CATALOG_FUNCTIONS: &[&str] = &[
@@ -338,7 +338,7 @@ fn check_component_props(
 			.iter()
 			.chain(spec.required)
 			.chain(spec.optional)
-			.chain(spec.checkable.then_some(&"checks"))
+			.chain(spec.checkable.then_some(&"@checks"))
 	};
 	for key in obj.keys().filter(|key| !allowed().any(|prop| *prop == key.as_str())) {
 		problems.push(format!(
@@ -535,7 +535,7 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 		match kind {
 			"createSurface" => {
 				has_create_surface = true;
-				check_catalog_id(body, &format!("{at}.createSurface"), &mut problems);
+				check_catalog_id(body, "catalogId", &format!("{at}.createSurface"), &mut problems);
 				if let Some(components) = body.get("components") {
 					check_components(
 						components,
@@ -603,7 +603,12 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 					));
 				}
 				if let Some(call) = call {
-					check_catalog_id(call, &format!("{at}.callRendererFunction.callFunction"), &mut problems);
+					check_catalog_id(
+						call,
+						"catalogId",
+						&format!("{at}.callRendererFunction.callFunction"),
+						&mut problems,
+					);
 				}
 			}
 			"agentFunctionResponse" => {
@@ -700,13 +705,10 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 
 /// The basic catalog is the only one octoweb has, so any other `catalogId` names
 /// components or functions it cannot draw or run.
-fn check_catalog_id(owner: &serde_json::Map<String, Value>, at: &str, problems: &mut Vec<String>) {
-	if let Some(id) = owner
-		.get("catalogId")
-		.filter(|id| id.as_str() != Some(BASIC_CATALOG_ID))
-	{
+fn check_catalog_id(owner: &serde_json::Map<String, Value>, key: &str, at: &str, problems: &mut Vec<String>) {
+	if let Some(id) = owner.get(key).filter(|id| id.as_str() != Some(BASIC_CATALOG_ID)) {
 		problems.push(format!(
-			"{at}.catalogId is {id}, but the only catalog this renderer has is \"{BASIC_CATALOG_ID}\"."
+			"{at}.{key} is {id}, but the only catalog this renderer has is \"{BASIC_CATALOG_ID}\"."
 		));
 	}
 }
@@ -928,7 +930,7 @@ fn check_components(
 				continue;
 			}
 		};
-		check_catalog_id(obj, &at, problems);
+		check_catalog_id(obj, "@catalogId", &at, problems);
 		if name == "Surface" {
 			problems.push(format!(
 				"{at} uses the reserved \"Surface\" component — the surface wraps your \"root\" \
@@ -1009,7 +1011,7 @@ fn check_dynamic_values(value: &Value, at: &str, problems: &mut Vec<String>) {
 	match value {
 		Value::Object(map) => {
 			if map.contains_key("@call") {
-				check_catalog_id(map, at, problems);
+				check_catalog_id(map, "catalogId", at, problems);
 				if let Some(name) = map
 					.get("@call")
 					.and_then(Value::as_str)
@@ -1314,10 +1316,10 @@ mod tests {
 		);
 
 		let component = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
-			{"id": "a", "component": "Text", "text": "hi", "catalogId": "acme.com:custom"}
+			{"id": "a", "component": "Text", "text": "hi", "@catalogId": "acme.com:custom"}
 		]}})]);
 		assert!(
-			component.iter().any(|p| p.contains("components[0].catalogId")),
+			component.iter().any(|p| p.contains("components[0].@catalogId")),
 			"{component:?}"
 		);
 
@@ -1473,13 +1475,20 @@ mod tests {
 	fn checks_are_allowed_only_on_checkable_components() {
 		let checks = json!([{"condition": true, "message": "m"}]);
 		let ok = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
-			{"id": "root", "component": "CheckBox", "label": "l", "value": false, "checks": checks}
+			{"id": "root", "component": "CheckBox", "label": "l", "value": false, "@checks": checks}
 		]}})]);
 		assert_eq!(ok, Vec::<String>::new());
 		let bad = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
-			{"id": "root", "component": "Text", "text": "t", "checks": checks}
+			{"id": "root", "component": "Text", "text": "t", "@checks": checks}
 		]}})]);
-		assert!(bad.iter().any(|p| p.contains(".checks is not a Text prop")), "{bad:?}");
+		assert!(bad.iter().any(|p| p.contains(".@checks is not a Text prop")), "{bad:?}");
+		let bare = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "root", "component": "CheckBox", "label": "l", "value": false, "checks": checks}
+		]}})]);
+		assert!(
+			bare.iter().any(|p| p.contains(".checks is not a CheckBox prop")),
+			"{bare:?}"
+		);
 	}
 
 	#[test]
@@ -1959,7 +1968,7 @@ mod tests {
 			{"id": "okLabel", "component": "Text", "text": "Post it"},
 			{"id": "ok", "component": "Button", "child": "okLabel",
 			 "action": {"event": {"name": "approve"}},
-			 "checks": [{"condition": {"@path": "/form/ack"}, "message": "Tick it"}]},
+			 "@checks": [{"condition": {"@path": "/form/ack"}, "message": "Tick it"}]},
 			{"id": "ack", "component": "CheckBox", "label": "I read it",
 			 "value": {"@path": "/form/ack"}}
 		]}})];

@@ -49,7 +49,7 @@ Building it:
 - One `createSurface` message carrying `components` and `dataModel` is the whole UI. Add `updateComponents` / `updateDataModel` only to change a surface that already exists, and name the `surfaceId` on every message.
 - One surface per decision and per `render_ui` call. `createSurface` works once per `surfaceId`; to change a surface send `updateComponents` / `updateDataModel` with its `surfaceId`, don't stack cards for the same question.
 - Keep the card small — a two-line summary plus controls. A draft goes in a fenced code block in your reply, not inside the card; big envelopes fail.
-- Gate destructive buttons with `checks`. The click result carries the whole data model in its metadata, so a form's values arrive with the click.
+- Gate destructive buttons with `@checks`. The click result carries the whole data model in its metadata, so a form's values arrive with the click.
 - `await_events` non-empty blocks until they click. That is the point for approvals — never fire-and-forget an approval card and then act.
 - A surface is consent only for what it names. Approving one draft approves that draft only.
 

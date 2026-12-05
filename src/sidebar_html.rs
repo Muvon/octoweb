@@ -7250,7 +7250,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // Tags every rendered element with the component id that produced it, so
   // `a2uiRerender` can put focus and the caret back after a rebuild. List rows
   // reuse one template id, so the row's model path disambiguates them.
-  // `accessibility` is a catalog-wide prop, applied here rather than in each
+  // `@accessibility` is a catalog-wide prop, applied here rather than in each
   // component branch. `weight` is applied by the parent Row or Column.
   function a2uiRenderNode(block, def, scope) {
     const el = a2uiRenderNodeInner(block, def, scope);
@@ -7262,12 +7262,12 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     return el;
   }
 
-  // v1.0 `accessibility` as ARIA. A form control's name and description
+  // v1.0 `@accessibility` as ARIA. A form control's name and description
   // belong on the control itself, not on the <label> that wraps it. The
   // description is a hidden node the control points at with aria-describedby.
   let a2uiDescriptionSeq = 0;
   function a2uiApplyAccessibility(el, def, scope) {
-    const a = def && def.accessibility;
+    const a = def && def['@accessibility'];
     if (!a || typeof a !== 'object') return;
     const target = el.matches('label.a2ui-field, label.a2ui-check')
       ? el.querySelector('input, textarea') || el
@@ -7354,7 +7354,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     // The first failing check as {message, severity}, or null. `blockingOnly`
     // skips warnings and infos: they are shown but never stop an action.
     function failedCheck(blockingOnly) {
-      const checks = Array.isArray(def.checks) ? def.checks : [];
+      const checks = Array.isArray(def['@checks']) ? def['@checks'] : [];
       for (const c of checks) {
         const failure = a2uiCheckFailure(c, scope);
         if (failure && (!blockingOnly || failure.severity === 'error')) return failure;
@@ -7492,7 +7492,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     }
     if (type === 'Button') {
       // v1.0: { child: ComponentId, variant: default|primary|borderless,
-      //         action, checks }
+      //         action, @checks }
       const action = def.action || {};
       const hasFunction = action.functionCall && typeof action.functionCall['@call'] === 'string';
       const hasEvent = action.event && typeof action.event.name === 'string' && action.event.name;
@@ -7565,7 +7565,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return btn;
     }
     if (type === 'TextField') {
-      // v1.0: { label, value, placeholder, variant: shortText|longText|number|obscured, checks }.
+      // v1.0: { label, value, placeholder, variant: shortText|longText|number|obscured, @checks }.
       // The catalog types `value` as a string, so a number field writes the
       // text the user typed.
       const variant = a2uiPick(def.variant, ['shortText', 'longText', 'number', 'obscured'], 'shortText');

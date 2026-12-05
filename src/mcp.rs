@@ -2436,14 +2436,14 @@ impl McpServer {
         Text{text,variant?:body|caption} — text is simple Markdown,\n\
         Image{url,description?,fit?:contain|cover|fill|none|scaleDown,variant?:icon|avatar|smallFeature|mediumFeature|largeFeature|header},\n\
         Icon{name}, Video{url,posterUrl?}, AudioPlayer{url,description?},\n\
-        Button{child,action,variant?:default|primary|borderless,checks?},\n\
-        TextField{label,value:{@path},placeholder?,variant?:shortText|longText|number|obscured,checks?},\n\
-        CheckBox{label,value:{@path},checks?}, Slider{label?,value:{@path},min?,max,steps?,checks?},\n\
-        ChoicePicker{label?,options:[{label,value}],value:{@path} bound to a string ARRAY,variant?:mutuallyExclusive|multipleSelection,displayStyle?:checkbox|chips,filterable?,checks?},\n\
-        DateTimeInput{value:{@path},label?,enableDate?,enableTime?,min?,max?,checks?},\n\
+        Button{child,action,variant?:default|primary|borderless,@checks?},\n\
+        TextField{label,value:{@path},placeholder?,variant?:shortText|longText|number|obscured,@checks?},\n\
+        CheckBox{label,value:{@path},@checks?}, Slider{label?,value:{@path},min?,max,steps?,@checks?},\n\
+        ChoicePicker{label?,options:[{label,value}],value:{@path} bound to a string ARRAY,variant?:mutuallyExclusive|multipleSelection,displayStyle?:checkbox|chips,filterable?,@checks?},\n\
+        DateTimeInput{value:{@path},label?,enableDate?,enableTime?,min?,max?,@checks?},\n\
         Tabs{tabs:[{title,child}]}, Modal{trigger,content} — trigger is a Button with an action; clicking it only opens the Modal.\n\
         align: start|center|end|stretch. justify: start|center|end|spaceBetween|spaceAround|spaceEvenly|stretch.\n\
-        Every component also takes weight (flex-grow, inside a Row/Column only) and accessibility{label?,description?,live?:off|polite|assertive,hidden?}.\n\
+        Every component also takes weight (flex-grow, inside a Row/Column only) and @accessibility{label?,description?,live?:off|polite|assertive,hidden?}.\n\
         Icon names: accountCircle add arrowBack arrowForward attachFile calendarToday call camera check close delete download edit event error fastForward favorite favoriteOff folder help home info locationOn lock lockOpen mail menu moreVert moreHoriz notificationsOff notifications pause payment person phone photo play print refresh rewind search send settings share shoppingCart skipNext skipPrevious star starHalf starOff stop upload visibility visibilityOff volumeDown volumeMute volumeOff volumeUp warning.\n\
         \n\
         ACTION: {\"event\":{\"name\",\"userMessage\"?,\"context\"?}} tells you about the click; {\"functionCall\":{\"@call\":\"openUrl\",\"args\":{\"url\":\"https://…\"}}} opens a tab.\n\
@@ -2454,7 +2454,7 @@ impl McpServer {
         \n\
         formatString fills ${...} holes: {\"@call\":\"formatString\",\"args\":{\"value\":\"${/user/name} has ${formatNumber(value: /cart/n)} items, due ${formatDate(value: ${/due}, format: 'MMM d')}\"}}. A literal marker is escaped as \\${.\n\
         \n\
-        VALIDATION: gate a Button or an input with checks:[{\"condition\":<{@path} or {@call}>,\"message\":\"...\"}]. A failing check disables the Button and shows the message as its tooltip; an input shows the message beneath itself. Do NOT build separate Text components to display errors.\n\
+        VALIDATION: gate a Button or an input with @checks:[{\"condition\":<{@path} or {@call}>,\"message\":\"...\"}]. A failing check disables the Button and shows the message as its tooltip; an input shows the message beneath itself. Do NOT build separate Text components to display errors.\n\
         \n\
         BINDING: inputs two-way bind to their {@path}; a path that does not exist yet is created as the user types. A number TextField writes a string. The whole dataModel comes back in the result's metadata unless createSurface sets \"sendDataModel\":false, so a form submit needs no extra plumbing; event \"context\" names individual values. updateDataModel pre-fills fields; a null value deletes the key at \"path\".\n\
         \n\
