@@ -5,17 +5,23 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    # `closed` starts a run whose jobs are all skipped. The run shares the pull
+    # request's concurrency group, so it cancels the one still in progress when the
+    # pull request is merged or closed.
+    types: [opened, synchronize, reopened, closed]
 
 # A new push supersedes whatever is still running for the same branch or PR —
 # there is no point burning runners on a commit nobody is looking at any more.
-# Grouping by workflow + ref keeps master, each branch and each PR independent.
+# The pull request number, not github.ref, names a pull request's group, so the
+# `closed` run lands in it. Each branch, pull request and kind of event stays independent.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   rust:
     name: Rust CI
+    if: github.event.action != 'closed'
     uses: muvon/ci-workflow/.github/workflows/rust-ci.yml@master
     with:
       # macOS-only app: jobs that compile the crate must run on macOS
@@ -31,6 +37,7 @@ jobs:
 
   build:
     name: Build (debug)
+    if: github.event.action != 'closed'
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -49,6 +56,7 @@ jobs:
 
   e2e:
     name: MCP end-to-end
+    if: github.event.action != 'closed'
     runs-on: macos-15
     # Not required to merge: it drives a real WebView and a real network stack,
     # so a flake must not block the queue. It is still the only thing in the
