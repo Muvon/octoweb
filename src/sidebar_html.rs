@@ -1126,6 +1126,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     box-shadow: inset 0 0 0 1px var(--user-border), inset 0 1px 0 rgba(255,255,255,0.25);
     transition: box-shadow 0.15s, background 0.15s;
   }
+  .msg.user .msg-bubble blockquote {
+    margin: 6px 0;
+    border-inline-start: 3px solid var(--accent);
+    padding: 3px 0 3px 10px;
+    color: var(--text-secondary);
+  }
+  .msg.user .msg-bubble blockquote:first-child { margin-top: 0; }
   .msg.user .msg-bubble:hover {
     box-shadow: inset 0 0 0 1px var(--user-border), inset 0 1px 0 rgba(255,255,255,0.25),
                 0 2px 8px rgba(0,122,255,0.13);
@@ -4581,6 +4588,37 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     return h12 + ':' + String(m).padStart(2, '0') + ' ' + ampm;
   }
 
+  // Render the Reply composer's explicit quote lines, not Markdown in the
+  // whole prompt: the unprefixed line after a quote is the user's answer.
+  function renderUserText(bubble, text) {
+    if (!/^>(?:[ \t]|$)/m.test(text)) { bubble.textContent = text; return; }
+    let lines = [], quoted = false, fence = '';
+    function flush() {
+      if (!lines.length) return;
+      const body = lines.join('\n');
+      if (quoted) {
+        const quote = document.createElement('blockquote');
+        quote.textContent = body;
+        bubble.appendChild(quote);
+      } else {
+        bubble.append(body);
+      }
+      lines = [];
+    }
+    for (const line of text.split(/\r\n|\n/)) {
+      const marker = !fence && line.match(/^>(?:[ \t]|$)/);
+      if (!!marker !== quoted) { flush(); quoted = !!marker; }
+      lines.push(marker ? line.slice(marker[0].length) : line);
+      // A literal example in a fenced code block isn't a reply.
+      const delim = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+      if (delim) {
+        if (!fence) fence = delim[1];
+        else if (delim[1].startsWith(fence) && !delim[2].trim()) fence = '';
+      }
+    }
+    flush();
+  }
+
   function appendMessage(s, role, text) {
     if (!s) return;
     const wrap   = document.createElement('div');
@@ -4597,7 +4635,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     label.appendChild(time);
     const bubble = document.createElement('div');
     bubble.className = 'msg-bubble';
-    bubble.textContent = text;
+    if (role === 'user') renderUserText(bubble, text);
+    else bubble.textContent = text;
     wrap.appendChild(label);
     wrap.appendChild(bubble);
     if (role === 'user') {
