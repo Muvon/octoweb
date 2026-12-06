@@ -9,7 +9,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    │
    ├── browser.rs            ← TabManager (tabs, history, active state, visit counts)
    ├── config.rs             ← Config, session persistence, favicon cache, prompt history
-   ├── notes.rs              ← Per-workspace notes file and its tasks (specs/003-tasks): task lines, 📅 dates, meeting sections
+   ├── notes.rs              ← Per-workspace notes file and its tasks (specs/003-tasks): task lines and the notes indented under them, 📅 dates, meeting sections
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
    ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC

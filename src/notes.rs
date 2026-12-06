@@ -221,6 +221,8 @@ pub struct Task {
 	pub day: Option<String>,
 	/// The mail conversation it links (`octoweb-mail://…`), if any.
 	pub mail: Option<String>,
+	/// Its notes (TSK-5): the lines indented under it, without that indent.
+	pub body: String,
 }
 
 /// Where the box's mark is in a task line, and whether it is ticked:
@@ -262,12 +264,46 @@ fn day_heading(line: &str) -> Option<Option<String>> {
 	)
 }
 
+/// How many whitespace characters `line` starts with.
+fn indent(line: &str) -> usize {
+	line.chars().take_while(|c| c.is_whitespace()).count()
+}
+
+/// The notes of the task on `lines[at]` (TSK-5): the lines under it indented
+/// deeper than it, up to the first that is not, without the indent they share.
+/// Blank lines between them stay. The panel's `bodyText` reads the same.
+fn task_body(lines: &[&str], at: usize) -> String {
+	let own = indent(lines[at]);
+	let mut end = at + 1;
+	for (i, line) in lines.iter().enumerate().skip(at + 1) {
+		if line.trim().is_empty() {
+			continue;
+		}
+		if indent(line) <= own {
+			break;
+		}
+		end = i + 1;
+	}
+	let body = &lines[at + 1..end];
+	let shared = body
+		.iter()
+		.filter(|l| !l.trim().is_empty())
+		.map(|l| indent(l))
+		.min()
+		.unwrap_or(0);
+	let body: Vec<String> = body
+		.iter()
+		.map(|l| l.chars().skip(shared).collect::<String>().trim_end().to_string())
+		.collect();
+	body.join("\n").trim_start_matches('\n').to_string()
+}
+
 /// Every task line of `text`, in file order.
 pub fn tasks(text: &str) -> Vec<Task> {
+	let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
 	let mut out = Vec::new();
 	let mut day: Option<String> = None;
-	for (line, raw) in text.split('\n').enumerate() {
-		let raw = raw.strip_suffix('\r').unwrap_or(raw);
+	for (line, raw) in lines.iter().copied().enumerate() {
 		if let Some(heading) = day_heading(raw) {
 			day = heading;
 			continue;
@@ -293,6 +329,7 @@ pub fn tasks(text: &str) -> Vec<Task> {
 			due: due.map(|(d, _)| d.iso()),
 			day: day.clone(),
 			mail,
+			body: task_body(&lines, line),
 		});
 	}
 	out
@@ -534,6 +571,21 @@ mod tests {
 
 	// Thursday 22 October 2026, as quick add's tests.
 	const THU: Date = Date { y: 2026, m: 10, d: 22 };
+
+	#[test]
+	fn a_task_has_the_lines_indented_under_it_as_its_notes() {
+		let text = "- [ ] Pay rent\r\n  IBAN is on the invoice.\r\n\r\n    Ask Anna first.\n  - [ ] sub\n\n\n\
+		            - [ ] Plain\n## 2026-10-21\n  not notes\n\t* [ ] Tabbed\n\t\t  deep\n";
+		let t = tasks(text);
+		assert_eq!(t.len(), 4);
+		// Blank lines inside stay, the shared indent goes, deeper indent stays.
+		assert_eq!(t[0].body, "IBAN is on the invoice.\n\n  Ask Anna first.\n- [ ] sub");
+		// A task among the notes is a task of its own too.
+		assert_eq!((t[1].text.as_str(), t[1].body.as_str()), ("sub", ""));
+		// Trailing blank lines, a heading or a line no deeper end the notes.
+		assert_eq!(t[2].body, "");
+		assert_eq!(t[3].body, "deep");
+	}
 
 	#[test]
 	fn tasks_carry_their_due_date_day_and_mail_link() {

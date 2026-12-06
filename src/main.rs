@@ -7469,7 +7469,7 @@ fn main() {
                                         .map(|t| {
                                             serde_json::json!({
                                                 "text": t.text, "done": t.done, "due": t.due, "day": t.day,
-                                                "from_mail": t.mail.is_some(),
+                                                "from_mail": t.mail.is_some(), "body": t.body,
                                             })
                                         })
                                         .collect();

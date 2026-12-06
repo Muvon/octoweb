@@ -36,7 +36,7 @@ Vivaldi and Outlook's My Day for dated tasks beside the calendar.
 ## Scope
 
 **In:** open tasks above the notes text in the Notes tab · due dates typed in
-plain English · quick add of a task · count on the Notes tab · due tasks in the
+plain English · quick add of a task · notes under a task · count on the Notes tab · due tasks in the
 calendar · MCP tools to list and add tasks.
 
 **Out:** a separate task store · sync with Google Tasks, Microsoft To Do,
@@ -59,6 +59,11 @@ subtasks as a tree · one list across workspaces (v2) · done dates.
   with a date stay as typed.
 - **TSK-4** A task's day is the `## YYYY-MM-DD` heading above it: the day it
   was captured.
+- **TSK-5** A task's notes shall be the lines under it that are indented
+  deeper than it, up to the first line that is not; blank lines between them
+  stay. Markdown continues a list item this way, so the notes show under
+  their task in Obsidian and in any markdown view. A task line among them is
+  a task of its own too.
 
 ## Tasks in Notes
 
@@ -95,6 +100,15 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
   as captures do: "Pay rent >fri", ">fri pay rent" and "Pay >fri rent" all
   add `- [ ] Pay rent 📅 2026-10-30`. A date with no task text adds nothing
   and marks the field.
+- **VIEW-8** A row shall have a triangle in its left margin, shown on rows
+  whose task has notes (TSK-5) and on the row under the pointer or the
+  keyboard. Clicking it, or → on the focused row, opens the notes under the
+  row; clicking it again, or ←, closes them. Notes left empty close by
+  themselves.
+- **VIEW-9** Open notes shall be edited where they show: every key is written
+  to the text below, indented under the task, and saved as typing in the text
+  is. Opening empty notes, or → on a row whose notes are open, puts the
+  keyboard in them; Esc returns it to the row; ⌘-click opens a link.
 
 ## Count
 
@@ -115,7 +129,7 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
 ## Agents
 
 - **AGT-1** MCP shall expose `tasks_list` (the workspace's tasks with text,
-  due date, day and done; open ones unless asked) and `tasks_add` (text and an
+  due date, day, notes and done; open ones unless asked) and `tasks_add` (text and an
   optional due date, added under today's heading). `mail_add_tasks` stays for
   tasks that link a conversation.
 - **AGT-2** Task text from agents shall have its brackets removed, as
@@ -126,7 +140,7 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
 ## Design notes
 
 - **One grammar, two readers.** `notes::tasks(text)` reads task lines (done,
-  text, due, day, line) for the count, the calendar and MCP, from the file as
+  text, due, day, line, notes) for the count, the calendar and MCP, from the file as
   saved. The block reads the panel's own buffer in JS with the pattern Notes
   already highlights with (`TASK` in `notes_html.rs`), so typing shows at
   once. Both are tested on the same lines.

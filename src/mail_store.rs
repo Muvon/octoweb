@@ -125,7 +125,6 @@ pub struct Outgoing {
 	pub raw: Vec<u8>,
 	pub send_at: i64,
 	pub remind_after: Option<i64>,
-	pub thread: Option<String>,
 	pub message_id: String,
 	pub recipients: Vec<String>,
 }
@@ -254,7 +253,8 @@ impl Store {
                 thread TEXT,
                 message_id TEXT NOT NULL,
                 recipients TEXT NOT NULL,
-                error TEXT
+                error TEXT,
+                draft TEXT
             );
             CREATE TABLE IF NOT EXISTS drafts(
                 key TEXT PRIMARY KEY,
@@ -275,6 +275,10 @@ impl Store {
 		// Added later: older stores gain the column, empty until mail resyncs.
 		if self.conn.prepare("SELECT brand FROM messages LIMIT 0").is_err() {
 			self.conn.execute_batch("ALTER TABLE messages ADD COLUMN brand TEXT")?;
+		}
+		// Added later too: a message queued before it has no draft to come back as.
+		if self.conn.prepare("SELECT draft FROM outbox LIMIT 0").is_err() {
+			self.conn.execute_batch("ALTER TABLE outbox ADD COLUMN draft TEXT")?;
 		}
 		Ok(())
 	}
@@ -1174,11 +1178,12 @@ impl Store {
 		thread: Option<&str>,
 		message_id: &str,
 		recipients: &[String],
+		draft: Option<&str>,
 	) -> i64 {
 		self.conn
 			.execute(
-				"INSERT INTO outbox(account, raw, send_at, remind_after, thread, message_id, recipients)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+				"INSERT INTO outbox(account, raw, send_at, remind_after, thread, message_id, recipients, draft)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
 				params![
 					account,
 					raw,
@@ -1186,7 +1191,8 @@ impl Store {
 					remind_after,
 					thread,
 					message_id,
-					json(&recipients)
+					json(&recipients),
+					draft
 				],
 			)
 			.expect("queue send");
@@ -1201,11 +1207,21 @@ impl Store {
 			> 0
 	}
 
+	/// The draft a queued message was built from: what it comes back as when
+	/// it is taken back. None for one queued before drafts were kept.
+	pub fn send_draft(&self, id: i64) -> Option<String> {
+		self.conn
+			.query_row("SELECT draft FROM outbox WHERE id = ?1", params![id], |r| r.get(0))
+			.optional()
+			.expect("send draft")
+			.flatten()
+	}
+
 	pub fn due_sends(&self, now: i64) -> Vec<Outgoing> {
 		let mut stmt = self
 			.conn
 			.prepare(
-				"SELECT id, account, raw, send_at, remind_after, thread, message_id, recipients
+				"SELECT id, account, raw, send_at, remind_after, message_id, recipients
                  FROM outbox WHERE send_at <= ?1 ORDER BY send_at",
 			)
 			.expect("due sends");
@@ -1216,9 +1232,8 @@ impl Store {
 				raw: r.get(2)?,
 				send_at: r.get(3)?,
 				remind_after: r.get(4)?,
-				thread: r.get(5)?,
-				message_id: r.get(6)?,
-				recipients: from_json(&r.get::<_, String>(7)?),
+				message_id: r.get(5)?,
+				recipients: from_json(&r.get::<_, String>(6)?),
 			})
 		})
 		.expect("due sends")
@@ -1241,9 +1256,14 @@ impl Store {
 		self.cancel_send(id);
 	}
 
-	pub fn send_failed(&self, id: i64, error: &str) {
+	/// A send that failed stays the same queued message, tried again at
+	/// `retry_at`: Cancel still finds it, and its draft.
+	pub fn send_failed(&self, id: i64, error: &str, retry_at: i64) {
 		self.conn
-			.execute("UPDATE outbox SET error = ?2 WHERE id = ?1", params![id, error])
+			.execute(
+				"UPDATE outbox SET error = ?2, send_at = ?3 WHERE id = ?1",
+				params![id, error, retry_at],
+			)
 			.expect("send failed");
 	}
 
@@ -1730,11 +1750,26 @@ mod tests {
 	#[test]
 	fn outbox_and_actions_round_trip() {
 		let s = Store::in_memory();
-		let id = s.queue_send("a", b"raw", 50, Some(3600), Some("t"), "mid", &["x@y".to_string()]);
+		let id = s.queue_send(
+			"a",
+			b"raw",
+			50,
+			Some(3600),
+			Some("t"),
+			"mid",
+			&["x@y".to_string()],
+			Some("{}"),
+		);
 		assert!(s.due_sends(49).is_empty());
 		assert_eq!(s.due_sends(50)[0].id, id);
+		// A failed send waits as the same message, its draft with it.
+		s.send_failed(id, "SMTP: down", 110);
+		assert!(s.due_sends(109).is_empty());
+		assert_eq!(s.due_sends(110)[0].id, id);
+		assert_eq!(s.send_draft(id).as_deref(), Some("{}"));
 		assert!(s.cancel_send(id));
 		assert!(!s.cancel_send(id));
+		assert!(s.send_draft(id).is_none());
 		let r = ServerRef {
 			uid: Some(1),
 			folder: INBOX.into(),

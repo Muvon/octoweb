@@ -2176,7 +2176,7 @@ impl McpServer {
 	}
 
 	#[tool(
-		description = "List tasks from this workspace's notes with due dates and dates added. Returns open tasks unless include_done is true.",
+		description = "List tasks from this workspace's notes with due dates, dates added and each task's own notes (body: the lines indented under it). Returns open tasks unless include_done is true.",
 		annotations(read_only_hint = true)
 	)]
 	async fn tasks_list(&self, Parameters(req): Parameters<TasksListRequest>) -> Result<CallToolResult, McpError> {

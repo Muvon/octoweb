@@ -2071,8 +2071,21 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 			}
 		}
 		PageRequest::CancelSend { id } => {
-			let ok = shared.store().cancel_send(id);
-			to_page(script("cancelled", &serde_json::json!({ "id": id, "ok": ok })));
+			let store = shared.store();
+			let draft = store.send_draft(id);
+			let ok = store.cancel_send(id);
+			// Taken back, it is a draft again, as it was sent. A page that no
+			// longer holds the copy it sent (a restart since) gets this one.
+			let draft = draft.filter(|_| ok).and_then(|json| {
+				let draft = stored_draft(&json)?;
+				store.save_draft(&draft.key, &json, now());
+				Some(draft)
+			});
+			drop(store);
+			to_page(script(
+				"cancelled",
+				&serde_json::json!({ "id": id, "ok": ok, "draft": draft }),
+			));
 		}
 		PageRequest::Ai {
 			kind,
@@ -2540,6 +2553,8 @@ async fn queue_send(
 		draft.thread.as_deref(),
 		&built.message_id,
 		&built.recipients,
+		// What Cancel brings back, whenever it is pressed.
+		Some(&serde_json::to_string(draft).expect("draft")),
 	);
 	shared.clock.notify_one();
 	Ok((id, at))
@@ -2953,20 +2968,9 @@ async fn send_due(shared: &Shared) {
 			}
 			Err(e) => {
 				tracing::warn!(account = %account.key, error = %e, "send failed");
-				shared.store().send_failed(out.id, &e);
-				// Try again on the next tick rather than spinning.
-				let retry = now() + 60;
-				let raw = out.raw.clone();
-				shared.store().cancel_send(out.id);
-				shared.store().queue_send(
-					&account.key,
-					&raw,
-					retry,
-					out.remind_after,
-					out.thread.as_deref(),
-					&out.message_id,
-					&out.recipients,
-				);
+				// Try again on the next tick rather than spinning. It stays the same
+				// queued message, so Cancel still finds it, and its draft.
+				shared.store().send_failed(out.id, &e, now() + 60);
 				shared.emit(Event::Toast {
 					title: "Not sent yet".into(),
 					text: format!("{e} — retrying in a minute."),
@@ -4140,6 +4144,37 @@ mod tests {
 		.await;
 		assert!(state.store().drafts().is_empty());
 		assert!(rx.try_recv().is_err());
+	}
+
+	#[tokio::test]
+	async fn a_message_taken_back_is_a_draft_again() {
+		let mut state = shared(Store::in_memory());
+		let (tx, rx) = std::sync::mpsc::channel();
+		state.sink = Box::new(move |event| tx.send(event).unwrap());
+		let state = Arc::new(state);
+		let draft = Draft {
+			key: "new:k".into(),
+			account: "a".into(),
+			mode: "new".into(),
+			subject: "Sent later".into(),
+			..Default::default()
+		};
+		// As Send leaves it: in the outbox with its draft, out of the drafts.
+		let json = serde_json::to_string(&draft).unwrap();
+		let id = state
+			.store()
+			.queue_send("a", b"raw", now() + 3600, None, None, "mid", &[], Some(&json));
+		assert!(state.store().draft("new:k").is_none());
+		page(&state, "work".into(), vec!["a".into()], PageRequest::CancelSend { id }).await;
+		// Cancelled by a page that may not hold it any more: the store has it
+		// again, and the page is handed it.
+		let kept = stored_draft(&state.store().draft("new:k").unwrap()).unwrap();
+		assert_eq!(kept.subject, "Sent later");
+		let Event::ToPage { script, .. } = rx.try_recv().unwrap() else {
+			panic!("expected the page's answer")
+		};
+		assert!(script.contains("cancelled") && script.contains("Sent later"));
+		assert!(state.store().scheduled().is_empty());
 	}
 
 	#[tokio::test]

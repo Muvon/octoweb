@@ -74,6 +74,7 @@ class Element {
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,
     matchMedia: () => ({ matches: true }),
+    innerWidth: 1280, innerHeight: 800,
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: id => timers.delete(id),
   };
@@ -392,4 +393,31 @@ function checkSearch(html) {
   escape();
   fourth.mail.key({ key: 'r' });
   assert.match(slot(), /Agent wrote this/);
+
+  // ── Taken back ───────────────────────────────────────────────────────────
+  // A reminder turned off stays off when the send is undone.
+  const fifth = boot(html);
+  fifth.mail.setup({ ws: 'work', ai: true, accounts });
+  fifth.mail.inbox({ view, drafts: [] });
+  fifth.mail.openDraft({ key: 'new:rem', account: 'acc', mode: 'new', to: 'to@x', cc: '', bcc: '', subject: 'Reminded', body: 'Words', attachments: [], remind_after: 259200 });
+  const paneOf = page => String(page.nodes.get('detail-pane').innerHTML);
+  assert.match(paneOf(fifth), /Remind: 3 days/);
+  fifth.nodes.get('c-remind').fire('click');
+  fifth.list.focus();
+  fifth.mail.key({ key: '4' }); // Don't remind
+  assert.doesNotMatch(paneOf(fifth), /Remind: /);
+  fifth.nodes.get('c-send').fire('click');
+  fifth.mail.queued({ id: 7, at: 0, key: 'new:rem', later: false });
+  fifth.mail.cancelled({ id: 7, ok: true });
+  assert.match(paneOf(fifth), /value="Reminded"/);
+  assert.doesNotMatch(paneOf(fifth), /Remind: /);
+  assert.equal(fifth.messages.filter(m => m.type === 'save_draft').pop().draft.remind_after, null);
+  // A scheduled message cancelled by a page that no longer holds its draft
+  // (a restart since): Rust hands the draft back, and it opens whole.
+  const sixth = boot(html);
+  sixth.mail.setup({ ws: 'work', ai: true, accounts });
+  sixth.mail.inbox({ view, drafts: [] });
+  sixth.mail.cancelled({ id: 3, ok: true, draft: { key: 'new:later', account: 'acc', mode: 'new', to: 'to@x', cc: '', bcc: '', subject: 'Sent later', body: 'Words', attachments: [shot] } });
+  assert.match(paneOf(sixth), /value="Sent later"/);
+  assert.match(paneOf(sixth), /shot\.png/);
 }

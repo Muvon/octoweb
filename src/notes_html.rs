@@ -21,6 +21,66 @@
 //!   window.__paneDue(n)                        — tasks due or overdue, on the Notes tab
 //!   window.__setShortcuts(data)                — update control titles
 
+/// The task grammar the page reads its buffer with, the one `notes::tasks`
+/// reads the file with (TSK-1, TSK-2, TSK-5). Kept apart from the page so a
+/// test can run both on the same text.
+const TASK_GRAMMAR_JS: &str = r#"
+  // A task line: indent and bullet, then the box.
+  const TASK = /^(\s*[-*] )\[([ xX])\]/;
+  // The due date: the first 📅 date in the line.
+  const DUE = /📅\s*(\d{4}-\d{2}-\d{2})/;
+  function indentOf(l) { return /^\s*/.exec(l)[0].length; }
+  // A task's notes are the lines under it indented deeper than it, up to the
+  // first that is not; blank lines between them stay. This is the index after
+  // the last of them.
+  function bodyEnd(lines, i) {
+    const own = indentOf(lines[i]);
+    let end = i + 1;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (!lines[j].trim()) continue;
+      if (indentOf(lines[j]) <= own) break;
+      end = j + 1;
+    }
+    return end;
+  }
+  // Those lines, without the indent they share.
+  function bodyText(lines, i) {
+    const body = lines.slice(i + 1, bodyEnd(lines, i));
+    const shared = Math.min.apply(null, body.filter(function(l) { return l.trim(); }).map(indentOf));
+    return body.map(function(l) { return l.trim() ? l.slice(shared).trimEnd() : ''; }).join('\n').replace(/^\n+/, '');
+  }
+  function parseTasks(v) {
+    const lines = v.split('\n');
+    const out = [];
+    lines.forEach(function(l, i) {
+      const t = TASK.exec(l);
+      if (!t) return;
+      const rest = l.slice(t[0].length);
+      const d = DUE.exec(rest);
+      out.push({
+        idx: i,
+        line: l,
+        done: t[2] !== ' ',
+        due: d ? d[1] : null,
+        text: rest.replace(DUE, ' ').replace(/\s+/g, ' ').trim(),
+        body: bodyText(lines, i)
+      });
+    });
+    return out;
+  }
+  // `v` with `body` as the notes of the task on line `idx`, indented under
+  // it; `delta` is how many lines that added.
+  function withBody(v, idx, body) {
+    const lines = v.split('\n');
+    const pad = /^\s*/.exec(lines[idx])[0] + '  ';
+    const kept = body.replace(/^\n+|\s+$/g, '');
+    const put = kept ? kept.split('\n').map(function(l) { return l.trim() ? pad + l.trimEnd() : ''; }) : [];
+    const had = bodyEnd(lines, idx) - idx - 1;
+    lines.splice.apply(lines, [idx + 1, had].concat(put));
+    return { text: lines.join('\n'), delta: put.length - had };
+  }
+"#;
+
 pub fn html(keybindings_json: &str) -> String {
 	r#"<!DOCTYPE html>
 <html>
@@ -178,6 +238,15 @@ pub fn html(keybindings_json: &str) -> String {
   .due.over { color: var(--err); }
   .more { display: block; margin: 4px 16px 2px; padding: 0; border: 0; background: transparent; color: var(--label-2); font: inherit; font-size: var(--fs-caption); cursor: pointer; }
   .more:hover { color: var(--label); }
+  /* A task's notes (TSK-5): the triangle in the row's left margin opens them
+     under the row. It shows on the rows that have notes, and on the row under
+     the pointer or the keyboard. */
+  .rfold { flex: none; width: 12px; height: 26px; margin: 0 -6px 0 -14px; padding: 0; border: 0; background: transparent; color: var(--label-3); font-size: 9px; line-height: 26px; text-align: center; cursor: pointer; opacity: 0; transition: transform var(--t-fast), opacity var(--t-fast); }
+  .row:hover .rfold, #list:focus .row.focus .rfold, .row.open .rfold { opacity: 1; }
+  .row.noted .rfold { opacity: 1; color: var(--label-2); }
+  .row.open .rfold { transform: rotate(90deg); }
+  .rbody { display: block; box-sizing: border-box; width: calc(100% - 54px); margin: 2px 16px 6px 38px; padding: 5px 8px; border: 0; border-radius: var(--r-ctl); background: var(--fill); color: var(--label); font: inherit; line-height: 1.4; resize: none; overflow: hidden; outline: none; }
+  .rbody::placeholder { color: var(--label-3); }
 </style>
 </head>
 <body>
@@ -238,8 +307,7 @@ pub fn html(keybindings_json: &str) -> String {
   const fullscreenBtn = document.getElementById('fullscreen-btn');
   const panel = document.getElementById('panel');
   const SAVE_DELAY_MS = 400;
-  // A task line: indent and bullet, then the box.
-  const TASK = /^(\s*[-*] )\[([ xX])\]/;
+/*@@TASK_GRAMMAR@@*/
   // A list or quote line Enter continues: indent, then the marker.
   const LIST = /^(\s*)([-*] (?:\[[ xX]\] )?|> )/;
   // Markdown link, <autolink> or bare URL; only http(s) and links to mail
@@ -304,9 +372,10 @@ pub fn html(keybindings_json: &str) -> String {
   }
 
   // The line holding the caret: its start offset and text.
-  function caretLine() {
-    const v = text.value;
-    const pos = text.selectionStart;
+  function caretLine() { return lineAt(text); }
+  function lineAt(el) {
+    const v = el.value;
+    const pos = el.selectionStart;
     const start = v.lastIndexOf('\n', pos - 1) + 1;
     let end = v.indexOf('\n', pos);
     if (end < 0) end = v.length;
@@ -484,7 +553,7 @@ pub fn html(keybindings_json: &str) -> String {
 
   window.__notesLoad = function(wsId, name, value, reveal) {
     const same = wsId === ws;
-    if (!same) save();
+    if (!same) { save(); unfolded = new Set(); }
     ws = wsId;
     spaceEl.textContent = name;
     text.readOnly = false;
@@ -563,8 +632,7 @@ pub fn html(keybindings_json: &str) -> String {
   const sumEl = document.getElementById('tasks-sum');
   const addEl = document.getElementById('add');
   const listEl = document.getElementById('list');
-  // The due field, and the `>words` the page asks Rust to turn into a date.
-  const DUE = /📅\s*(\d{4}-\d{2}-\d{2})/;
+  // The `>words` ending a task line, which the page asks Rust to turn into a date.
   const TRAIL_DUE = /(^|\s)>([^>\n]+)$/;
   const FOLD_KEY = 'octoweb.tasks.collapsed';
   let area = 'notes';     // where the keyboard is: the text, or the tasks
@@ -572,6 +640,7 @@ pub fn html(keybindings_json: &str) -> String {
   try { collapsed = localStorage.getItem(FOLD_KEY) === '1'; } catch (e) { /* no storage here */ }
   let showUndated = false;
   let keep = new Set();   // line indexes ticked here, kept listed until the pane hides
+  let unfolded = new Set();   // task lines whose notes are open under their row
   let shown = [];         // tasks in the order the list shows them
   let focusLine = -1;
   let captureChord = '';
@@ -606,25 +675,6 @@ pub fn html(keybindings_json: &str) -> String {
     return d.toLocaleDateString('en-US', opts);
   }
 
-  // Same grammar as `notes::tasks`: the due date is the first 📅 date in the line.
-  function parseTasks(v) {
-    const out = [];
-    v.split('\n').forEach(function(l, i) {
-      const t = TASK.exec(l);
-      if (!t) return;
-      const rest = l.slice(t[0].length);
-      const d = DUE.exec(rest);
-      out.push({
-        idx: i,
-        line: l,
-        done: t[2] !== ' ',
-        due: d ? d[1] : null,
-        text: rest.replace(DUE, ' ').replace(/\s+/g, ' ').trim()
-      });
-    });
-    return out;
-  }
-
   function attr(s) { return esc(s).replace(/"/g, '&quot;'); }
 
   // Links show their label only; a bare URL shows as is.
@@ -646,9 +696,12 @@ pub fn html(keybindings_json: &str) -> String {
 
   function rowHtml(t, today, over) {
     const lab = t.due ? dueLabel(t.due, today) : '';
-    return '<div class="row' + (t.done ? ' isdone' : '') + (t.idx === focusLine ? ' focus' : '') + '" data-i="' + t.idx + '">' +
+    const open = unfolded.has(t.line);
+    return '<div class="row' + (t.done ? ' isdone' : '') + (t.idx === focusLine ? ' focus' : '') + (t.body ? ' noted' : '') + (open ? ' open' : '') + '" data-i="' + t.idx + '">' +
+      '<button class="rfold" type="button" tabindex="-1" title="Notes" aria-label="Notes" aria-expanded="' + open + '">▸</button>' +
       '<span class="rbox"><i></i></span><span class="rtext">' + rowInline(t.text) + '</span>' +
-      (lab ? '<span class="due' + (over ? ' over' : '') + '">' + esc(lab) + '</span>' : '') + '</div>';
+      (lab ? '<span class="due' + (over ? ' over' : '') + '">' + esc(lab) + '</span>' : '') + '</div>' +
+      (open ? '<textarea class="rbody" data-i="' + t.idx + '" rows="1" spellcheck="false" placeholder="Notes" aria-label="Notes">' + esc(t.body) + '</textarea>' : '');
   }
 
   function renderTasks() {
@@ -658,6 +711,11 @@ pub fn html(keybindings_json: &str) -> String {
       listEl.innerHTML = '';
       return;
     }
+    // Notes being typed stay under the keyboard when the list is redrawn from
+    // elsewhere (an append, a date read, the day changing).
+    const ed = document.activeElement;
+    const typed = ed && ed.classList.contains('rbody') && taskOn(+ed.getAttribute('data-i'));
+    const caret = typed ? [ed.value, ed.selectionStart, ed.selectionEnd] : null;
     const today = isoToday();
     const open = parseTasks(text.value).filter(function(t) { return !t.done || keep.has(t.idx); });
     const byDue = function(a, b) { return a.due < b.due ? -1 : a.due > b.due ? 1 : a.idx - b.idx; };
@@ -687,6 +745,10 @@ pub fn html(keybindings_json: &str) -> String {
         undated.length + (undated.length === 1 ? ' task' : ' tasks') + ' without a date') + '</button>';
     }
     listEl.innerHTML = h;
+    fitBodies();
+    const back = typed && shown.find(function(t) { return t.line === typed.line; });
+    const el = back && bodyEl(back.idx);
+    if (el) { el.value = caret[0]; fit(el); el.focus(); el.setSelectionRange(caret[1], caret[2]); }
   }
 
   // Typing re-reads the tasks once per frame, not once per key.
@@ -703,6 +765,8 @@ pub fn html(keybindings_json: &str) -> String {
   function setCollapsed(on) {
     collapsed = on;
     tasksEl.classList.toggle('collapsed', on);
+    // Folded, the notes had no height to measure.
+    if (!on) fitBodies();
     headEl.setAttribute('aria-expanded', on ? 'false' : 'true');
     try { localStorage.setItem(FOLD_KEY, on ? '1' : '0'); } catch (e) { /* kept for the session */ }
   }
@@ -717,7 +781,8 @@ pub fn html(keybindings_json: &str) -> String {
     ipc({ type: 'view', view: a });
   }
   addEl.addEventListener('focus', function() { setArea('tasks'); });
-  listEl.addEventListener('focus', function() { setArea('tasks'); });
+  // focusin: a task's notes, inside the list, count as the tasks too.
+  listEl.addEventListener('focusin', function() { setArea('tasks'); });
   text.addEventListener('focus', function() { setArea('notes'); });
 
   function revealFocus() {
@@ -932,10 +997,22 @@ pub fn html(keybindings_json: &str) -> String {
   listEl.addEventListener('keydown', function(e) {
     if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key;
+    // In a task's notes every key is text; Esc goes back to its row.
+    if (e.target !== listEl) {
+      if (k !== 'Escape') return;
+      e.preventDefault();
+      const idx = +e.target.getAttribute('data-i');
+      listEl.focus();
+      focusLine = idx;
+      renderTasks();
+      return;
+    }
     if (k === 'ArrowDown' || k === 'j') move(1);
     else if (k === 'ArrowUp' || k === 'k') move(-1);
     else if (k === 'x' || k === ' ') { if (focusLine >= 0) tickLine(focusLine); }
     else if (k === 'Enter') { if (focusLine >= 0) openLine(focusLine); }
+    else if (k === 'ArrowRight' || k === 'l') { if (focusLine >= 0) openBody(focusLine); }
+    else if (k === 'ArrowLeft' || k === 'h') { if (focusLine >= 0) closeBody(focusLine); }
     else if (k === 'n') addEl.focus();
     else if (k === 'Escape') ipc({ type: 'hide' });
     else return;
@@ -949,10 +1026,21 @@ pub fn html(keybindings_json: &str) -> String {
       renderTasks();
       return;
     }
+    // ⌘-click opens a link in a task's notes, as in the text.
+    if (t.classList.contains('rbody')) {
+      const url = e.metaKey && urlAt(lineAt(t));
+      if (url) ipc({ type: 'open_url', url: url });
+      return;
+    }
     const row = t.closest('.row');
     if (!row) return;
     const idx = +row.getAttribute('data-i');
     focusLine = idx;
+    if (t.closest('.rfold')) {
+      if (row.classList.contains('open')) closeBody(idx);
+      else openBody(idx);
+      return;
+    }
     if (t.closest('.rbox')) {
       tickLine(idx);
       return;
@@ -963,6 +1051,78 @@ pub fn html(keybindings_json: &str) -> String {
       return;
     }
     openLine(idx);
+  });
+
+  // ---- A task's notes (TSK-5): the lines indented under it, shown under its
+  // row and edited there. The buffer follows every key.
+  function fit(el) { el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'; }
+  function fitBodies() { listEl.querySelectorAll('.rbody').forEach(fit); }
+  function bodyEl(idx) { return listEl.querySelector('.rbody[data-i="' + idx + '"]'); }
+  function taskOn(idx) { return shown.find(function(t) { return t.idx === idx; }); }
+  window.addEventListener('resize', fitBodies);
+
+  // Open a task's notes. Empty, or open already, they take the keyboard.
+  function openBody(idx) {
+    const t = taskOn(idx);
+    if (!t) return;
+    const opened = !unfolded.has(t.line);
+    unfolded.add(t.line);
+    if (opened) renderTasks();
+    if (!opened || !t.body) bodyEl(idx).focus();
+  }
+
+  function closeBody(idx) {
+    const t = taskOn(idx);
+    if (t && unfolded.delete(t.line)) renderTasks();
+  }
+
+  // Notes grew or shrank by `delta` lines under line `after`: what the list
+  // holds by line number follows, with no redraw under the keyboard.
+  function shiftLines(after, delta) {
+    const moved = function(i) { return i > after ? i + delta : i; };
+    shown.forEach(function(t) { t.idx = moved(t.idx); });
+    keep = new Set(Array.from(keep, moved));
+    focusLine = moved(focusLine);
+    listEl.querySelectorAll('[data-i]').forEach(function(el) { el.setAttribute('data-i', moved(+el.getAttribute('data-i'))); });
+  }
+
+  function hasTask(s) { return s.split('\n').some(function(l) { return TASK.test(l); }); }
+
+  listEl.addEventListener('input', function(e) {
+    const el = e.target;
+    if (!el.classList.contains('rbody')) return;
+    fit(el);
+    const idx = +el.getAttribute('data-i');
+    const was = text.value;
+    const next = withBody(was, idx, el.value);
+    if (next.text === was) return;
+    // The text's own caret keeps its place around the lines that changed.
+    const from = was.split('\n').slice(0, idx + 1).join('\n').length;
+    const grew = next.text.length - was.length;
+    const map = function(p) { return p > from ? Math.max(from, p + grew) : p; };
+    const a = map(text.selectionStart);
+    const b = map(text.selectionEnd);
+    text.value = next.text;
+    text.setSelectionRange(a, b);
+    render();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(save, SAVE_DELAY_MS);
+    // Task lines in notes are rows of their own: the list is read again.
+    if (hasTask(el.value) || hasTask(bodyText(was.split('\n'), idx))) {
+      renderTasks();
+      return;
+    }
+    shiftLines(idx, next.delta);
+    listEl.querySelector('.row[data-i="' + idx + '"]').classList.toggle('noted', !!el.value.trim());
+  });
+
+  listEl.addEventListener('focusout', function(e) {
+    const el = e.target;
+    if (!el.classList.contains('rbody') || !el.isConnected) return;
+    save();
+    // Left empty, the notes close again.
+    const t = taskOn(+el.getAttribute('data-i'));
+    if (t && !el.value.trim() && unfolded.delete(t.line)) renderTasks();
   });
 
   // ---- `>words` at the end of a task line become a 📅 date once the caret leaves it.
@@ -1054,7 +1214,8 @@ pub fn html(keybindings_json: &str) -> String {
     addEl.title = 'Add a task' + (tasksChord ? ' (' + tasksChord + ')' : '');
     placeholder = 'Notes and - [ ] tasks for this workspace, kept until you delete them.\n' +
       'Click [ ] or ⌘↩ to tick a task, ⌘-click to open a link.\n' +
-      'End a task with >fri and it becomes a 📅 date.' +
+      'End a task with >fri and it becomes a 📅 date.\n' +
+      'Lines indented under a task are its notes: ▸ on its row opens them.' +
       (capture ? '\n' + capture + ' on a page adds it as a task, or quotes the selection.' : '');
     if (!text.classList.contains('error')) text.placeholder = placeholder;
   };
@@ -1065,4 +1226,54 @@ pub fn html(keybindings_json: &str) -> String {
 </html>"#
         .replace("/*@@THEME@@*/", crate::theme::CSS)
         .replace("/*@@KEYBINDINGS_JSON@@*/", keybindings_json)
+        .replace("/*@@TASK_GRAMMAR@@*/", TASK_GRAMMAR_JS)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::TASK_GRAMMAR_JS;
+
+	/// One grammar, two readers (003-tasks, design notes): the page reads the
+	/// tasks and their notes of a text as `notes::tasks` does, and the notes it
+	/// writes are read back the same.
+	#[test]
+	fn the_page_reads_and_writes_tasks_as_notes_rs_does() {
+		let text =
+			"- [ ] Pay rent \u{1F4C5} 2026-10-23\n  IBAN is on the invoice.\n\n  Ask Anna first.\n    - [x] nested\n\n\
+		            - [ ] Plain\nnot notes\n\t- [ ] Tabbed\n\t\tdeep line\n\n## 2026-10-21\n";
+		let source = format!(
+			"{TASK_GRAMMAR_JS}
+			const text = {};
+			const tasks = parseTasks(text).map(t => ({{ line: t.idx, done: t.done, due: t.due, text: t.text, body: t.body }}));
+			const added = withBody(text, 6, 'Call the bank\\n\\n  twice\\n');
+			const removed = withBody(text, 0, '');
+			console.log(JSON.stringify({{ tasks, added, removed }}));",
+			serde_json::to_string(text).unwrap(),
+		);
+		let Some(out) = crate::a2ui_js::run_node("notes_tasks", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+		let read = |text: &str| -> Vec<serde_json::Value> {
+			crate::notes::tasks(text)
+				.into_iter()
+				.map(
+					|t| serde_json::json!({ "line": t.line, "done": t.done, "due": t.due, "text": t.text, "body": t.body }),
+				)
+				.collect()
+		};
+		let ours = read(text);
+		assert_eq!(ours.len(), 4);
+		assert_eq!(page["tasks"], serde_json::Value::Array(ours));
+		// Notes written by the page are the task's notes to Rust, as typed.
+		assert_eq!(page["added"]["delta"], 3);
+		let added = read(page["added"]["text"].as_str().unwrap());
+		assert_eq!(added[2]["body"], "Call the bank\n\n  twice");
+		// Emptied, they leave the file, with the task that was among them.
+		assert_eq!(page["removed"]["delta"], -4);
+		let removed = read(page["removed"]["text"].as_str().unwrap());
+		assert_eq!(removed.len(), 3);
+		assert_eq!(removed[0]["body"], "");
+	}
 }
