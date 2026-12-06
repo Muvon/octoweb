@@ -385,6 +385,24 @@ pub struct AcpHistory {
 	pub workspaces: std::collections::HashMap<String, WorkspaceAcpHistory>,
 }
 
+impl AcpHistory {
+	/// Gives every closed chat an id no other chat of its workspace has.
+	/// Until closed ids counted when minting, a new chat could take a closed
+	/// one's id. Assistant drafts are stored by id, so reopening that closed
+	/// chat would take the open chat's draft with it. A shared id stays with
+	/// the open chat, or else the newest closed one.
+	pub fn separate_closed_ids(&mut self, mut mint: impl FnMut() -> u64) {
+		for workspace in self.workspaces.values_mut() {
+			let mut taken: std::collections::HashSet<u64> = workspace.sessions.iter().map(|s| s.id).collect();
+			for closed in workspace.closed.iter_mut().rev() {
+				if !taken.insert(closed.id) {
+					closed.id = mint();
+				}
+			}
+		}
+	}
+}
+
 /// Pre-workspaces flat shape — only used to detect and migrate old
 /// `acp_history.json` files (no `workspaces` key) into a single "default"
 /// workspace slot, mirroring `config::load_session`'s migration.
@@ -1069,6 +1087,34 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn closed_chats_get_ids_of_their_own() {
+		let chat = |id: u64| -> AcpSessionSnapshot {
+			serde_json::from_value(serde_json::json!({ "id": id, "title": "", "tag": "" })).unwrap()
+		};
+		let mut history = AcpHistory::default();
+		history.workspaces.insert(
+			"work".into(),
+			WorkspaceAcpHistory {
+				sessions: vec![chat(3)],
+				active_id: 3,
+				// Oldest first: 3 was closed and its id minted again for the open
+				// chat; 5 was closed twice the same way.
+				closed: vec![chat(3), chat(5), chat(4), chat(5)],
+			},
+		);
+		let mut next = 10;
+		history.separate_closed_ids(|| {
+			next += 1;
+			next
+		});
+		let work = &history.workspaces["work"];
+		assert_eq!(work.sessions[0].id, 3);
+		// The newest closed 5 keeps its id; the older one and the 3 get new ones.
+		let closed: Vec<u64> = work.closed.iter().map(|s| s.id).collect();
+		assert_eq!(closed, vec![12, 11, 4, 5]);
+	}
 
 	#[test]
 	fn terminals_round_trip_and_drop_closed_panes() {

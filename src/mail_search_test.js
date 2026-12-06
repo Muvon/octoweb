@@ -349,4 +349,47 @@ function checkSearch(html) {
   for (const [id, fn] of third.timers) { third.timers.delete(id); fn(); }
   assert.deepEqual(third.messages.slice(afterDiscard).filter(m => m.type === 'save_draft'), []);
   assert.deepEqual(storedDrafts(third.messages, 'work'), []);
+
+  // ── The conversation's reply stays its own ───────────────────────────────
+  const fourth = boot(html);
+  fourth.mail.setup({ ws: 'work', ai: true, accounts });
+  fourth.mail.inbox({ view, drafts: [] });
+  fourth.mail.open('acc', 't9', false);
+  fourth.mail.thread({ account: 'acc', thread: 't9', messages: [note] });
+  const write = words => { const el = fourth.nodes.get('c-body'); el.innerHTML = words; el.fire('input'); };
+  const escape = () => { fourth.nodes.get('c-body').focus(); fourth.mail.key({ key: 'Escape' }); };
+  const slot = () => String(fourth.nodes.get('reply-slot').innerHTML);
+  const lastReply = () => fourth.messages.filter(m => m.type === 'save_draft' && m.draft.key === 'reply:acc:t9').pop();
+  fourth.mail.key({ key: 'r' });
+  write('Reply first');
+  // A file still reading when the reply is closed and opened again: it joins
+  // the copy now open, and the words typed there are the ones kept.
+  fourth.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
+  escape();
+  fourth.mail.key({ key: 'r' });
+  write('Reply first, then more');
+  for (const [id, fn] of fourth.timers) { fourth.timers.delete(id); fn(); }
+  assert.match(lastReply().draft.body, /then more/);
+  assert.deepEqual(lastReply().draft.attachments.map(a => a.name), ['late.pdf']);
+  assert.match(slot(), /late\.pdf/);
+  // A forward written from the conversation, then discarded, is not its
+  // reply: `r` still reopens the reply typed before it.
+  escape();
+  fourth.mail.key({ key: 'f' });
+  write('Forwarded words');
+  fourth.nodes.get('c-discard').fire('click');
+  fourth.mail.key({ key: 'r' });
+  assert.match(slot(), /Reply first, then more/);
+  // A full copy of the conversation read before Discard, arriving after it:
+  // the discarded reply does not open again.
+  const stale = Object.assign({}, lastReply().draft, { body: 'Reply first, then more', attachments: [] });
+  fourth.nodes.get('c-discard').fire('click');
+  fourth.mail.thread({ account: 'acc', thread: 't9', messages: [note], draft: stale });
+  assert.doesNotMatch(slot(), /Reply first/);
+  // An agent's draft of the reply is the conversation's from then on: closed
+  // unedited, `r` reopens it instead of starting an empty one over it.
+  fourth.mail.openDraft(Object.assign({}, stale, { body: 'Agent wrote this' }));
+  escape();
+  fourth.mail.key({ key: 'r' });
+  assert.match(slot(), /Agent wrote this/);
 }

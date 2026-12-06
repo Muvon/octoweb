@@ -2825,6 +2825,9 @@ fn main() {
 		})
 		.unwrap_or(0);
 	NEXT_ACP_SESSION_ID.fetch_max(global_max_persisted_acp_id + 1, Ordering::Relaxed);
+	if let Some(history) = persisted_acp.as_mut() {
+		history.separate_closed_ids(next_acp_session_id);
+	}
 
 	// ── MCP server — exposes browser control tools on localhost ────────────
 	// Must come before the ACP session loop below: every agent is spawned with

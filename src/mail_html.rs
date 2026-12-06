@@ -530,6 +530,9 @@ pub fn html(keybindings_json: &str) -> String {
   function ipc(msg) { window.ipc.postMessage(JSON.stringify(Object.assign({ ws: S.ws }, msg))); }
   function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
   function key(item) { return item.account + '\u0000' + item.thread; }
+  // The key a conversation's reply is kept under: Rust reads the reply back
+  // with its conversation by this key.
+  function replyKey(t) { return 'reply:' + t.account + ':' + t.thread; }
   // A list row's identity across redraws, for focus and motion.
   function rowKey(r) {
     return !r ? '' : r.thread ? 't' + key(r.thread) : r.group ? 'g' + r.group.addr : r.draft ? 'd' + r.draft.key : r.scheduled ? 's' + r.scheduled.id : '';
@@ -1909,7 +1912,7 @@ pub fn html(keybindings_json: &str) -> String {
     const me = t.me;
     const theirs = t.messages.slice().reverse().find(function(m) { return m.from.addr !== me; }) || t.messages[t.messages.length - 1];
     const subject = theirs.subject || '';
-    const d = { key: 'reply:' + t.account + ':' + t.thread, account: t.account, mode: mode, thread: t.thread, thread_account: t.account, message: theirs.id, to: '', cc: '', bcc: '', body: '', attachments: [] };
+    const d = { key: replyKey(t), account: t.account, mode: mode, thread: t.thread, thread_account: t.account, message: theirs.id, to: '', cc: '', bcc: '', body: '', attachments: [] };
     if (mode === 'forward') {
       d.key = newKey();
       d.subject = /^fwd?:/i.test(subject) ? subject : 'Fwd: ' + subject;
@@ -1998,7 +2001,8 @@ pub fn html(keybindings_json: &str) -> String {
     });
     $('c-remind').addEventListener('click', function(e) {
       openPopover(e.currentTarget, 'Remind me if no reply', remindOptions(), function(o) {
-        d._remind = o.after; d._remindLabel = remindLabel(o.after); saveDraft(); renderComposer();
+        // `remind_after` follows: reopened, this copy keeps the new choice.
+        d._remind = d.remind_after = o.after; d._remindLabel = remindLabel(o.after); saveDraft(); renderComposer();
       });
     });
     $('c-attach').addEventListener('click', function() { ipc({ type: 'pick_files', key: d.key }); });
@@ -2019,8 +2023,11 @@ pub fn html(keybindings_json: &str) -> String {
         const reader = new FileReader();
         reader.onload = function() {
           const data = String(reader.result).split(',')[1] || '';
-          d.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data: data });
-          fileAdded(d, ws);
+          // Closed and opened again meanwhile, the composer is a newer copy
+          // of this draft: the file is that one's, and its words are kept.
+          const live = !d._gone && S.ws === ws && S.composer && S.composer.key === d.key ? S.composer : d;
+          live.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data: data });
+          fileAdded(live, ws);
         };
         reader.readAsDataURL(file);
       });
@@ -2235,10 +2242,12 @@ pub fn html(keybindings_json: &str) -> String {
     const t = document.querySelector('#composer .title');
     if (t && !t.querySelector('.draft')) t.insertAdjacentHTML('beforeend', '<span class="draft">Draft saved</span>');
   }
-  // The open conversation's reply: only while the composer is its reply.
+  // The open conversation, when `d` is its reply. A forward written from it
+  // is kept under a key of its own: it neither replaces the reply the
+  // conversation reopens with, nor takes it away when sent or discarded.
   function ownThreadDraft(d) {
-    const t = S.thread, owner = d.thread_account || d.account;
-    return t && d.thread && t.account === owner && t.thread === d.thread ? t : null;
+    const t = S.thread;
+    return t && d.key === replyKey(t) ? t : null;
   }
   // A reply just kept is what `r` and its conversation reopen with, not the
   // copy from when it loaded.
@@ -2786,7 +2795,9 @@ pub fn html(keybindings_json: &str) -> String {
       showThread(data);
       if (data.peek) return;
       if (S._pendingReply) { const m = S._pendingReply; S._pendingReply = null; reply(m); }
-      else if (data.draft && !S.composer) openComposer(Object.assign({}, data.draft));
+      // The reply as the page knows it now (`showThread`), not this
+      // response's copy: read before a Send or Discard, that one is gone.
+      else if (S.thread.draft && !S.composer) openComposer(Object.assign({}, S.thread.draft));
     },
     acted: function() { refresh(); },
     images: function() {},
@@ -2840,6 +2851,10 @@ pub fn html(keybindings_json: &str) -> String {
     draftSaved: function({ ws, draft }) {
       const space = ws === S.ws ? S : spaces.get(ws);
       if (!space) return; // first mount will read the store
+      // The revision is its conversation's reply from now on, in the open
+      // copy and in the one kept for reopening.
+      const kept = space === S && draft.thread ? threads.get(key({ account: draft.thread_account, thread: draft.thread })) : null;
+      [space.thread, kept].forEach(function(t) { if (t && draft.key === replyKey(t)) t.draft = draft; });
       if (space.composer ? space.composer.key === draft.key :
           space.thread && space.thread.thread === draft.thread && space.thread.account === draft.thread_account) {
         space.composer = draft;
@@ -2847,7 +2862,7 @@ pub fn html(keybindings_json: &str) -> String {
       }
       if (space === S) ipc({ type: 'inbox' });
     },
-    openDraft: function(draft) { draft.attachments = draft.attachments || []; openComposer(draft); showUndo('Draft ready — review and send', null, 4000); },
+    openDraft: function(draft) { draft.attachments = draft.attachments || []; openComposer(draft); keepThreadDraft(draft); showUndo('Draft ready — review and send', null, 4000); },
     // The writer's reply so far for the composer with draft key `key`.
     draftStream: function(data) {
       const w = S.writers.get(data.key);
