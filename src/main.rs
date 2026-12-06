@@ -64,6 +64,7 @@ mod readiness_js;
 mod sanitize;
 mod settings_html;
 mod shortcuts_html;
+mod sidebar_drafts;
 mod sidebar_html;
 mod sidebar_video;
 mod site_permissions;
@@ -140,6 +141,7 @@ enum AppEvent {
 	/// overrides what the chat shows for it; A2UI clicks send the agent a full
 	/// instruction block but show the user a one-liner.
 	AcpPrompt(u64, String, Vec<(String, String)>, Option<String>),
+	AcpDraft(u64, sidebar_drafts::Edit),
 	AcpCancel(u64),                   // (session_id) — user clicked stop button
 	AcpSetAgent(u64, String),         // (session_id, tag) — change agent tag and restart that session
 	AcpSessionCreate(String, String), // (title, tag) — create new session (capped at MAX_SESSIONS)
@@ -2159,8 +2161,15 @@ fn main() {
 		.with_ipc_handler({
 			let p = proxy.clone();
 			move |msg| {
-				if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg.body()) {
+				if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(msg.body()) {
 					match v["type"].as_str() {
+						Some("acp_draft") => {
+							if let (Some(sid), Ok(edit)) =
+								(v["session_id"].as_u64(), serde_json::from_value(v["edit"].take()))
+							{
+								let _ = p.send_event(AppEvent::AcpDraft(sid, edit));
+							}
+						}
 						Some("acp_prompt") => {
 							let sid = v["session_id"].as_u64().unwrap_or(0);
 							let text = v["text"].as_str().unwrap_or("").to_string();
@@ -2788,6 +2797,9 @@ fn main() {
 	// call id the sidebar echoes back. The server cancels one when its tool call
 	// ends, so entries are dropped with the turn.
 	let mut pending_elicitations: HashMap<String, PendingElicitation> = HashMap::new();
+	let drafts = sidebar_drafts::Store::open(&config::base_dir().join("octoweb/sidebar-drafts.sqlite"))
+		.map_err(|e| tracing::warn!(error = %e, "assistant drafts unavailable"))
+		.ok();
 	// Restore persisted assistant history (sessions + per-session message log)
 	// per workspace. A captured `acp_session_id` is bound again on connect, so
 	// the agent restores its conversation context, matching what the user sees
@@ -2807,7 +2819,7 @@ fn main() {
 		.map(|h| {
 			h.workspaces
 				.values()
-				.flat_map(|w| w.sessions.iter().map(|s| s.id))
+				.flat_map(|w| w.sessions.iter().chain(&w.closed).map(|s| s.id))
 				.max()
 				.unwrap_or(0)
 		})
@@ -5083,6 +5095,20 @@ fn main() {
         }};
     }
 
+	// One sidebar WebView holds drafts while chats are parked; only load their
+	// attachment bytes from disk on first mount (or after a WebView reload).
+	let mut loaded_drafts = std::collections::HashSet::new();
+	macro_rules! mount_chat_draft {
+		($sid:expr) => {{
+			let sid = $sid;
+			if loaded_drafts.insert(sid) {
+				let saved = drafts.as_ref().and_then(|db| db.load(&workspace_manager.active().id, sid)
+					.map_err(|e| tracing::warn!(error = %e, "could not read assistant draft")).ok()).unwrap_or_default();
+				let _ = sidebar_wv.evaluate_script(&format!("window.__mountDraft({sid},{saved})"));
+			}
+		}};
+	}
+
 	/// Mount the active workspace's ACP sessions into the sidebar's tab strip
 	/// and per-session message logs, then switch to its active one. The
 	/// sidebar WKWebView is a single long-lived instance that does NOT reset
@@ -5110,6 +5136,7 @@ fn main() {
 				let _ = sidebar_wv.evaluate_script(&format!(
 					"window.__addSession && window.__addSession({sid},`{etitle}`,`{etag}`,'{status}')"
 				));
+				mount_chat_draft!(sid);
 				if let Some(ref json) = s.available_commands_json {
 					let escaped = webview_utils::escape_js_template(json);
 					let _ = sidebar_wv.evaluate_script(&format!(
@@ -8589,6 +8616,15 @@ fn main() {
                 if workspace_manager.list().len() <= 1 {
                     return; // refuse to remove the last workspace
                 }
+                if let Some(i) = workspace_manager.index_of(&id) {
+                    for s in &workspace_manager.at(i).acp_sessions {
+                        loaded_drafts.remove(&s.id);
+                        let _ = sidebar_wv.evaluate_script(&format!("window.__forgetDraft({})", s.id));
+                    }
+                }
+                if let Some(db) = &drafts {
+                    if let Err(error) = db.forget(&id) { tracing::warn!(%error, "could not remove workspace drafts"); }
+                }
                 // ACC-4c: the workspace drops out of every mail account's scope.
                 let mut scopes_changed = false;
                 for account in &mut cfg.mail_accounts {
@@ -9927,6 +9963,13 @@ fn main() {
             }
 
             // ── ACP events ─────────────────────────────────────────────────────
+            Event::UserEvent(AppEvent::AcpDraft(sid, edit)) => {
+                if let (Some(db), Some(i)) = (&drafts, workspace_manager.index_of_session(sid)) {
+                    if let Err(error) = db.edit(&workspace_manager.at(i).id, sid, edit) {
+                        tracing::warn!(%error, "could not store assistant draft");
+                    }
+                }
+            }
             Event::UserEvent(AppEvent::AcpPrompt(sid, text, images, display)) => {
                 // What the chat shows. Differs from `text` only for synthesized
                 // prompts (an A2UI click), where the agent needs instructions
@@ -10186,6 +10229,7 @@ fn main() {
                     let _ = sidebar_wv.evaluate_script(&format!(
                         "window.__addSession && window.__addSession({sid},`{etitle}`,`{etag}`,'connecting')"
                     ));
+                    mount_chat_draft!(sid);
                     let _ = sidebar_wv.evaluate_script(&format!(
                         "window.__switchSession && window.__switchSession({sid})"
                     ));
@@ -10217,9 +10261,18 @@ fn main() {
                     tracing::debug!(session_id = sid, "session close ignored — last session");
                 } else if let Some(pos) = workspace_manager.active().acp_sessions.iter().position(|s| s.id == sid) {
                     let removed = workspace_manager.active_mut().acp_sessions.remove(pos);
+                    loaded_drafts.remove(&sid);
                     // Kept for ⌘⇧T. A chat that never reached octomind and has
                     // no messages has nothing to bring back.
-                    if removed.acp_session_id.is_some() || !removed.messages.is_empty() {
+                    let ws = &workspace_manager.active().id;
+                    if removed.acp_session_id.is_some() || !removed.messages.is_empty() || drafts.as_ref().is_some_and(|db| db.has(ws, sid).unwrap_or(false)) {
+                        if workspace_manager.active().closed_acp_sessions.len() >= CLOSED_SESSION_HISTORY {
+                            if let Some(db) = &drafts {
+                                if let Err(error) = db.edit(ws, workspace_manager.active().closed_acp_sessions[0].id, sidebar_drafts::Edit::Clear) {
+                                    tracing::warn!(%error, "could not remove expired chat draft");
+                                }
+                            }
+                        }
                         let mut snap = removed.snapshot(cfg.max_acp_session_messages);
                         snap.closed_at = epoch_ms();
                         push_closed(&mut workspace_manager.active_mut().closed_acp_sessions, snap, CLOSED_SESSION_HISTORY);
@@ -10270,6 +10323,11 @@ fn main() {
                     let snap = workspace_manager.active_mut().closed_acp_sessions.remove(index);
                     let sid = next_acp_session_id();
                     tracing::debug!(session_id = sid, acp_session_id = ?snap.acp_session_id, "reopening closed session");
+                    if let Some(db) = &drafts {
+                        if let Err(error) = db.reopen(&workspace_manager.active().id, snap.id, sid) {
+                            tracing::warn!(%error, "could not restore reopened chat draft");
+                        }
+                    }
                     let etitle = webview_utils::escape_js_template(&snap.title);
                     let etag = webview_utils::escape_js_template(&snap.tag);
                     let msgs_json = if snap.messages.is_empty() {
@@ -10282,6 +10340,7 @@ fn main() {
                     let _ = sidebar_wv.evaluate_script(&format!(
                         "window.__addSession && window.__addSession({sid},`{etitle}`,`{etag}`,'ready')"
                     ));
+                    mount_chat_draft!(sid);
                     if let Some(msgs_json) = msgs_json {
                         let _ = sidebar_wv.evaluate_script(&format!(
                             "window.__replayMessages && window.__replayMessages({sid},{msgs_json})"
@@ -10362,6 +10421,7 @@ fn main() {
             // add any extra persisted sessions, replay messages, restore the
             // last-active session, and re-broadcast cached available_commands.
             Event::UserEvent(AppEvent::SidebarReady) => {
+                loaded_drafts.clear();
                 // Tag autocomplete for the new-session panel — scanned from the
                 // registered taps, so it lists whatever octomind can resolve.
                 let agents_json = serde_json::to_string(&macos::octomind_agents())

@@ -3393,6 +3393,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   welcomeEl.querySelectorAll('.suggestion-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       input.value = btn.dataset.prompt;
+      input.dispatchEvent(new Event('input'));
       input.focus();
       input.style.height = 'auto';
       input.style.height = Math.min(input.scrollHeight, 120) + 'px';
@@ -3516,11 +3517,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       drainingQueue: false,
       submitting: false,
       // input draft (per-session, isolated)
-      inputDraft: '',
+      draft: { sid, text: '', images: [], docs: [], revision: 0, reading: 0, mounted: false },
       inputSelectionStart: 0,
       inputSelectionEnd: 0,
-      pendingImages: [],
-      pendingDocs: [],
       scrollTop: 0,
       atBottom: true,
       // ── Message log ──────────────────────────────────────────────────
@@ -3680,7 +3679,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     }
     // Save current session's input state before switching
     if (active) {
-      active.inputDraft = input.value;
+      saveInput();
       active.inputSelectionStart = input.selectionStart;
       active.inputSelectionEnd = input.selectionEnd;
       active.scrollTop = messagesHost.scrollTop;
@@ -3696,7 +3695,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     messagesHost.appendChild(s.container);
     refreshTabActiveStates();
     // Restore new session's input state (history is global — no swap needed)
-    input.value = s.inputDraft || '';
+    input.value = s.draft.text;
     input.selectionStart = s.inputSelectionStart ?? 0;
     input.selectionEnd = s.inputSelectionEnd ?? 0;
     _ph.resetState();
@@ -3737,9 +3736,42 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // queue lives only here, so it is parked on unmount and handed back when
   // the workspace's sessions are pushed again.
   const parkedQueues = new Map();
+  const parkedDrafts = new Map();
+  function editDraft(d, part, value) {
+    d.revision++;
+    window.ipc.postMessage(JSON.stringify({ type: 'acp_draft', session_id: d.sid, edit: { part, value } }));
+  }
+  function saveInput() {
+    if (!active || _ph.isInSearchMode() || active.draft.text === input.value) return;
+    active.draft.text = input.value;
+    editDraft(active.draft, 'text', input.value);
+  }
+  // The placeholder chat is not a storage identity. Only Rust mounts a
+  // recovered draft, after it has identified the chat in this workspace.
+  window.__mountDraft = function(sid, saved) {
+    const s = sessions.get(sid);
+    if (!s || s.draft.mounted) return;
+    const d = s.draft;
+    d.mounted = true;
+    if (!saved || d.revision) return;
+    Object.assign(d, {text: saved.text, images: saved.images, docs: saved.docs});
+    s.inputSelectionStart = s.inputSelectionEnd = d.text.length;
+    if (s === active) {
+      input.value = d.text;
+      input.setSelectionRange(d.text.length, d.text.length);
+      input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+      renderImagePreview(); updateSendBtn();
+    }
+  };
+  window.__forgetDraft = function(sid) { parkedDrafts.delete(sid); parkedQueues.delete(sid); };
   window.__addSession = function(sid, title, tag, status) {
     if (sessions.has(sid)) return;
     const s = makeSession(sid, title, tag, status);
+    if (parkedDrafts.has(sid)) {
+      s.draft = parkedDrafts.get(sid);
+      parkedDrafts.delete(sid);
+      s.inputSelectionStart = s.inputSelectionEnd = s.draft.text.length;
+    }
     sessions.set(sid, s);
     refreshAddBtn();
     const parked = parkedQueues.get(sid);
@@ -3757,6 +3789,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   window.__removeSession = function(sid, keepQueue) {
     const s = sessions.get(sid);
     if (!s) return;
+    if (active === s) {
+      saveInput();
+      active = null; activeSid = null;
+      input.value = ''; renderImagePreview(); updateSendBtn();
+    }
+    if (keepQueue) parkedDrafts.set(sid, s.draft);
+    else window.__forgetDraft(sid);
     if (keepQueue && s.msgQueue.length) parkedQueues.set(sid, s.msgQueue);
     if (s.activityTimer) clearInterval(s.activityTimer);
     if (s.container.parentNode === messagesHost) messagesHost.removeChild(s.container);
@@ -4174,6 +4213,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   /* PROMPT_HISTORY_JS */
   const ghostEl = document.getElementById('prompt-ghost');
   const _ph = createPromptHistory(input, ghostEl, 'Ask Octopus', function() {
+    saveInput();
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight, 120) + 'px';
     updateSendBtn();
@@ -4194,7 +4234,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // `sidebar_ready` to override this default.
   (function initDefault() {
     window.__addSession(1, 'Assistant', 'octoweb', 'connecting');
-    switchTo(1);
+    // Do not accept edits under a placeholder id from a different workspace.
+    input.disabled = true; // switchTo unlocks it after Rust mounts the real chat.
   })();
 
   // Tell Rust the JS layer is initialized. Rust uses this signal to push
@@ -4223,15 +4264,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     s.renderedFrom = 0;
     s.moreRow = null; // was just removed with the rest of the container
     if (csOpen) runChatSearch();
-    s.inputDraft = '';
-    s.inputSelectionStart = 0;
-    s.inputSelectionEnd = 0;
-    if (s === active) {
-      hideCmdDropdown();
-      input.value = '';
-      input.style.height = 'auto';
-      _ph.resetState();
-    }
+    if (s === active) hideCmdDropdown();
   };
 
   // ── Slash commands (per-session) ────────────────────────────────────────
@@ -4346,6 +4379,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (!cmd) return;
     if (cmd.quote) { selectQuoteLine(cmd.name); return; }
     input.value = '/' + cmd.name + ' ';
+    saveInput();
     if (cmd.hint) { input.placeholder = cmd.hint; }
     hideCmdDropdown();
     input.focus();
@@ -6733,18 +6767,25 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   let imagePickerSid = null;
   let docPickerSid = null;
 
-  function addImageFromFile(file, session) {
-    const origin = session;
-    if (!origin || !file || !file.type.startsWith('image/')) return;
+  function draftFor(sid) { return sessions.get(sid)?.draft || parkedDrafts.get(sid); }
+
+  function saveFiles(d) {
+    editDraft(d, 'files', {images: d.images, docs: d.docs});
+    if (active?.draft === d) { renderImagePreview(); updateSendBtn(); }
+  }
+  // FileReader is asynchronous: keep the draft identity, not the current
+  // session DOM (which a workspace switch destroys and builds again).
+  function addFile(file, d, image) {
+    if (!d || !file || (image && !file.type.startsWith('image/'))) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      if (sessions.get(origin.sid) !== origin) return;
-      const b64 = reader.result.split(',')[1];
-      origin.pendingImages.push({ data: b64, mimeType: file.type });
-      if (active === origin) {
-        renderImagePreview();
-        updateSendBtn();
-      }
+    d.reading++;
+    reader.onloadend = () => {
+      d.reading--;
+      if (!reader.result || draftFor(d.sid) !== d) return;
+      const entry = { data: reader.result.split(',')[1], mimeType: file.type };
+      if (image) d.images.push(entry);
+      else d.docs.push({...entry, name: file.name});
+      saveFiles(d);
     };
     reader.readAsDataURL(file);
   }
@@ -6756,8 +6797,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return;
     }
     const s = active;
-    const pendingImages = s.pendingImages;
-    const pendingDocs = s.pendingDocs;
+    const pendingImages = s.draft.images;
+    const pendingDocs = s.draft.docs;
     if (!pendingImages.length && !pendingDocs.length) {
       imagePreview.classList.remove('visible');
       return;
@@ -6775,8 +6816,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       rm.setAttribute('aria-label', 'Remove image attachment');
       rm.textContent = '×';
       rm.onclick = () => {
-        s.pendingImages.splice(i, 1);
-        if (active === s) { renderImagePreview(); updateSendBtn(); }
+        s.draft.images.splice(i, 1);
+        saveFiles(s.draft);
       };
       thumb.appendChild(rm);
       imagePreview.appendChild(thumb);
@@ -6795,8 +6836,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       rm.setAttribute('aria-label', 'Remove document attachment');
       rm.textContent = '×';
       rm.onclick = () => {
-        s.pendingDocs.splice(i, 1);
-        if (active === s) { renderImagePreview(); updateSendBtn(); }
+        s.draft.docs.splice(i, 1);
+        saveFiles(s.draft);
       };
       chip.appendChild(rm);
       imagePreview.appendChild(chip);
@@ -6805,7 +6846,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   function updateSendBtn() {
     const hasDraft = active && (input.value.trim().length > 0
-      || active.pendingImages.length > 0 || active.pendingDocs.length > 0);
+      || active.draft.images.length > 0 || active.draft.docs.length > 0);
     sendBtn.classList.toggle('active', !!hasDraft);
   }
 
@@ -6831,8 +6872,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     // Never redirect a native-picker result to whichever session happens to
     // be active now. If its originating session closed while the picker was
     // open, discard the selection instead.
-    const origin = imagePickerSid == null ? null : sessions.get(imagePickerSid);
-    for (const f of fileInputImage.files) addImageFromFile(f, origin);
+    const origin = imagePickerSid == null ? null : draftFor(imagePickerSid);
+    for (const f of fileInputImage.files) addFile(f, origin, true);
     fileInputImage.value = '';
     imagePickerSid = null;
   });
@@ -6877,21 +6918,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   }
 
   fileInputDoc.addEventListener('change', () => {
-    const origin = docPickerSid == null ? null : sessions.get(docPickerSid);
-    if (!origin) {
-      fileInputDoc.value = '';
-      docPickerSid = null;
-      return;
-    }
-    for (const f of fileInputDoc.files) {
-      origin.pendingDocs.push({ file: f, name: f.name });
-    }
+    const origin = draftFor(docPickerSid);
+    for (const f of fileInputDoc.files) addFile(f, origin, false);
     fileInputDoc.value = '';
     docPickerSid = null;
-    if (active === origin) {
-      renderImagePreview();
-      updateSendBtn();
-    }
   });
 
   input.addEventListener('paste', e => {
@@ -6900,39 +6930,31 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     for (const item of items) {
       if (item.type.startsWith('image/')) {
         e.preventDefault();
-        addImageFromFile(item.getAsFile(), active);
+        addFile(item.getAsFile(), active?.draft, true);
         return;
       }
     }
   });
 
   // ── Send ────────────────────────────────────────────────────────────────
-  async function send() {
+  async function send(injected) {
     if (!active) return;
-    const s = active;
-    if (s.submitting) return;
-    const text = input.value.trim();
-    const images = s.pendingImages.slice();
-    const docs = s.pendingDocs.slice();
+    const s = active, d = s.draft;
+    const composing = injected === undefined;
+    if (s.submitting || (composing && d.reading)) return;
+    const revision = d.revision;
+    const text = (composing ? input.value : injected).trim();
+    const images = composing ? d.images.slice() : [];
+    const docs = composing ? d.docs.slice() : [];
     if (!text && !images.length && !docs.length) return;
     s.submitting = true;
-    s.inputDraft = '';
-    s.inputSelectionStart = 0;
-    s.inputSelectionEnd = 0;
-    input.value = '';
-    input.placeholder = 'Ask Octopus';
-    input.style.height = 'auto';
-    s.pendingImages = [];
-    s.pendingDocs = [];
-    renderImagePreview();
-    sendBtn.classList.remove('active');
-
     let docPrefix = '';
     try {
       if (docs.length) {
         for (const doc of docs) {
           try {
-            const extracted = await extractDocText(doc.file);
+            const bytes = Uint8Array.from(atob(doc.data), c => c.charCodeAt(0));
+            const extracted = await extractDocText(new File([bytes], doc.name, { type: doc.mimeType }));
             if (extracted) {
               docPrefix += '<doc filename="' + doc.name + '"\u003e\n' + extracted + '\n</doc>\n\n';
             } else {
@@ -6945,7 +6967,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           }
         }
       }
-      if (sessions.get(s.sid) !== s) return;
+      if (sessions.get(s.sid) !== s || (composing && revision !== d.revision)) return;
       const fullText = docPrefix + text;
 
       // `s` is the session that owned the draft before any extraction await.
@@ -6960,20 +6982,15 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           updateInputLock();
         }
       } else {
-        // The queue can fill while document extraction is awaiting. Put the
-        // entire unsent draft back on its originating session instead of
-        // dropping text or attachments.
-        const newerText = active === s ? input.value : s.inputDraft;
-        s.inputDraft = text + (newerText ? '\n' + newerText : '');
-        s.pendingImages = images.concat(s.pendingImages);
-        s.pendingDocs = docs.concat(s.pendingDocs);
+        return; // Not accepted: leave the entire draft where it was.
+      }
+      if (composing) {
+        d.text = ''; d.images = []; d.docs = [];
+        editDraft(d, 'clear');
+        s.inputSelectionStart = s.inputSelectionEnd = 0;
         if (active === s) {
-          input.value = s.inputDraft;
-          input.style.height = 'auto';
-          input.style.height = Math.min(input.scrollHeight, 120) + 'px';
-          renderImagePreview();
-          updateSendBtn();
-          updateInputLock();
+          input.value = ''; input.placeholder = 'Ask Octopus'; input.style.height = 'auto';
+          renderImagePreview(); updateSendBtn();
         }
       }
 
@@ -8286,10 +8303,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   // ── Inject prompt (from Rust "Ask AI") ───────────────────────────────
   window.__injectPrompt = function(text) {
-    input.value = text;
-    input.style.height = 'auto';
-    sendBtn.classList.toggle('active', true);
-    send();
+    send(text); // Explicit Ask AI actions do not consume the user's draft.
   };
 
 </script>

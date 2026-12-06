@@ -1,12 +1,28 @@
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
-function checkSearch(html) {
+// One mail page in a fresh context. Nothing of it survives a restart but
+// what its save_draft messages put in the store.
+function boot(html) {
   const nodes = new Map(), messages = [], timers = new Map();
   let timerId = 0;
-  class Element {
+  // What a browser gives back as an element's own innerHTML: the markup between
+// its opening tag and the matching close.
+const VOID = new Set(['input', 'br', 'img', 'hr', 'meta', 'link', 'source']);
+function innerHtml(markup, open) {
+  let depth = 0;
+  const tags = /<(\/?)([a-zA-Z][\w:-]*)\b[^>]*>/g;
+  tags.lastIndex = open.end;
+  for (let m; (m = tags.exec(markup));) {
+    if (m[2] !== open.name || /\/>$/.test(m[0])) continue;
+    if (m[1]) { if (depth-- === 0) return markup.slice(open.end, m.index); }
+    else depth++;
+  }
+  return markup.slice(open.end);
+}
+class Element {
     constructor() {
-      this.value = ''; this.style = {}; this.dataset = {}; this.textContent = ''; this.listeners = new Map(); this.children = [];
+      this.value = ''; this.style = {}; this.dataset = {}; this.listeners = new Map(); this.children = [];
       const classes = new Set();
       this.classList = {
         add: (...names) => names.forEach(name => classes.add(name)),
@@ -15,11 +31,21 @@ function checkSearch(html) {
         toggle: (name, on) => { if (on) classes.add(name); else classes.delete(name); },
       };
     }
+    // Text as a browser derives it from markup, until it is set outright.
+    get textContent() { return this.text != null ? this.text : String(this.markup || '').replace(/<[^>]+>/g, ''); }
+    set textContent(value) { this.text = value; }
     set innerHTML(value) {
       this.markup = value;
       this.children.forEach(id => nodes.delete(id));
-      this.children = Array.from(value.matchAll(/\bid="([^"]+)"/g), match => match[1]);
-      this.children.forEach(id => nodes.set(id, new Element()));
+      this.children = [];
+      for (const m of value.matchAll(/<([a-zA-Z][\w:-]*)([^>]*)>/g)) {
+        const id = /\bid="([^"]+)"/.exec(m[2]);
+        if (!id) continue;
+        const child = new Element();
+        if (!VOID.has(m[1]) && !/\/>$/.test(m[0])) child.markup = innerHtml(value, { name: m[1], end: m.index + m[0].length });
+        nodes.set(id[1], child);
+        this.children.push(id[1]);
+      }
     }
     get innerHTML() { return this.markup; }
     addEventListener(type, listener) {
@@ -38,8 +64,13 @@ function checkSearch(html) {
   }
   const start = html.indexOf('<script>') + '<script>'.length;
   for (const match of html.slice(0, start).matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1], new Element());
+  // A file reads as a timer: it finishes when the test runs the timers.
+  class FileReader {
+    readAsDataURL(file) { timers.set(++timerId, () => { this.result = 'data:' + file.type + ';base64,QUJD'; this.onload(); }); }
+  }
   const context = {
-    document: { body: new Element(), getElementById: id => nodes.get(id), addEventListener() {} },
+    document: { body: new Element(), activeElement: new Element(), getElementById: id => nodes.get(id), querySelector: () => null, addEventListener() {} },
+    FileReader,
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,
     matchMedia: () => ({ matches: true }),
@@ -47,9 +78,30 @@ function checkSearch(html) {
     clearTimeout: id => timers.delete(id),
   };
   vm.runInNewContext(html.slice(start, html.indexOf('</script>', start)), context);
-  const mail = context.window.__mail;
   const search = nodes.get('search'), list = nodes.get('list');
   search.tagName = 'INPUT';
+  return { nodes, messages, timers, mail: context.window.__mail, search, list };
+}
+
+// What Rust keeps of a page's drafts (mail.rs store_draft): the last write of
+// a key wins, attachments only when they come, newest first.
+function storedDrafts(messages, ws) {
+  const store = new Map();
+  for (const m of messages) {
+    if (m.ws !== ws) continue;
+    if (m.type === 'save_draft') {
+      const old = store.get(m.draft.key) || {};
+      store.delete(m.draft.key);
+      store.set(m.draft.key, Object.assign({}, old, m.draft, m.keep_attachments ? { attachments: old.attachments || [] } : {}));
+    } else if (m.type === 'delete_draft') store.delete(m.key);
+    else if (m.type === 'send') store.delete(m.draft.key);
+  }
+  return Array.from(store.values()).reverse();
+}
+
+function checkSearch(html) {
+  const page = boot(html);
+  const { nodes, messages, timers, mail, search, list } = page;
   const last = () => messages[messages.length - 1];
   function setup(ws) { mail.setup({ ws, ai: true, accounts: [{ key: 'acc', address: 'me@example.com' }] }); }
   function type(query) {
@@ -178,4 +230,123 @@ function checkSearch(html) {
   mail.setup({ws: 'team', accounts: [{key: 'from'}]});
   assert.ok(!nodes.get('panel').classList.contains('detail'), 'revoked account cannot be restored');
   assert.ok(messages.every(message => message.type !== 'ai'));
+
+  // ── Draft durability ───────────────────────────────────────────────────────
+  // Every edit reaches the store as it is typed, so leaving, closing at once,
+  // a send that cannot go or a restart keeps it all, until Discard or Send.
+  setup('work');
+  nodes.get('back-inbox').fire('click'); // the workspace was left in its search
+  mail.openDraft({ key: 'new:kept', account: 'acc', mode: 'new', to: '', cc: '', bcc: '', subject: '', body: '', attachments: [] });
+  const saves = () => messages.filter(m => m.ws === 'work' && m.type === 'save_draft' && m.draft.key === 'new:kept');
+  const saved = () => saves()[saves().length - 1];
+  const kept = () => saved().draft;
+  const edit = (at, id, value) => { const el = at.nodes.get(id); el.value = value; el.fire('input'); };
+  edit(page, 'c-to', 'to@x'); edit(page, 'c-subject', 'Typed, then gone at once');
+  const typed = nodes.get('c-body'); typed.innerHTML = 'Rich <b>text</b>'; typed.fire('input');
+  assert.equal(kept().to, 'to@x');
+  assert.equal(kept().subject, 'Typed, then gone at once');
+  assert.match(kept().body, /Rich <b>text<\/b>/);
+  // Attachments travel once, not with every word typed after them.
+  const shot = { name: 'shot.png', mime: 'image/png', data: 'QUJD' };
+  mail.files('new:kept', [shot]);
+  assert.deepEqual(kept().attachments, [shot]);
+  edit(page, 'c-subject', 'Typed more');
+  assert.equal(kept().subject, 'Typed more');
+  assert.equal(saved().keep_attachments, true);
+  assert.equal(kept().attachments, undefined);
+  // Escape at once: the words are already kept, and the list has the draft.
+  nodes.get('c-subject').focus(); mail.key({ key: 'Escape' });
+  assert.ok(!nodes.get('panel').classList.contains('detail'));
+  const whole = Object.assign({}, kept(), { attachments: [shot] });
+  mail.inbox({ view: { new_senders: [], important: [], other: [] }, drafts: [whole] });
+  assert.match(list.innerHTML, /Typed more/);
+  list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  assert.match(nodes.get('detail-pane').innerHTML, /value="Typed more"/);
+  assert.match(nodes.get('detail-pane').innerHTML, /shot\.png/);
+  // A send that cannot go leaves the draft open and kept, as typed.
+  edit(page, 'c-to', '');
+  nodes.get('c-send').fire('click');
+  assert.match(nodes.get('detail-pane').innerHTML, /Add a recipient\./);
+  assert.ok(!messages.some(m => m.type === 'send'));
+  assert.equal(kept().to, '');
+  edit(page, 'c-to', 'to@x');
+
+  // Restart: a new page has only the store, and the workspace's newest draft
+  // comes back as it was left.
+  const accounts = [{ key: 'acc', address: 'me@example.com' }];
+  const view = { new_senders: [], important: [], other: [] };
+  const again = boot(html);
+  again.mail.setup({ ws: 'work', ai: true, accounts });
+  again.mail.inbox({ view, drafts: storedDrafts(messages, 'work') });
+  again.list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  const pane = again.nodes.get('detail-pane').innerHTML;
+  assert.ok(again.nodes.get('panel').classList.contains('detail'));
+  assert.match(pane, /value="Typed more"/);
+  assert.match(pane, /value="to@x"/);
+  assert.match(pane, /Rich <b>text<\/b>/);
+  assert.match(pane, /shot\.png/);
+  // Words typed into it do not send the store its own attachments again.
+  edit(again, 'c-subject', 'Resumed');
+  const resumed = again.messages.filter(m => m.type === 'save_draft').pop();
+  assert.equal(resumed.draft.subject, 'Resumed');
+  assert.equal(resumed.keep_attachments, true);
+
+  // A reply under its conversation is kept the same way. Closed at once and
+  // reopened, it shows the last words typed, not the copy from when the
+  // conversation loaded.
+  const note = { id: 9, date: 1, subject: 'Plan', from: { addr: 'a@x' }, to: [], cc: [], text: 'Context', seen: true, body_loaded: true };
+  again.mail.open('acc', 't9', false);
+  again.mail.thread({ account: 'acc', thread: 't9', messages: [note] });
+  again.mail.key({ key: 'r' });
+  const replyBody = again.nodes.get('c-body');
+  replyBody.innerHTML = 'Typed <i>reply</i>'; replyBody.fire('input');
+  const replySaves = () => again.messages.filter(m => m.type === 'save_draft' && m.draft.key === 'reply:acc:t9');
+  assert.match(replySaves().pop().draft.body, /Typed <i>reply<\/i>/);
+  again.nodes.get('c-body').focus(); again.mail.key({ key: 'Escape' });
+  again.mail.key({ key: 'r' });
+  assert.match(again.nodes.get('reply-slot').innerHTML, /Typed <i>reply<\/i>/);
+
+  // Restart again: the reply, now the newest, is back under its conversation.
+  const third = boot(html);
+  third.mail.setup({ ws: 'work', ai: true, accounts });
+  // The store carries over from the page before.
+  const left = storedDrafts(messages.concat(again.messages), 'work');
+  third.mail.inbox({ view, drafts: left });
+  // Rust sends a conversation back with its stored reply.
+  third.mail.open('acc', 't9', false);
+  third.mail.thread({ account: 'acc', thread: 't9', messages: [note], draft: left.find(d => d.key === 'reply:acc:t9') });
+  assert.match(third.nodes.get('reply-slot').innerHTML, /Typed <i>reply<\/i>/);
+  // Discard is final: its delete follows the last save, and no save follows it.
+  const before = third.messages.length;
+  third.nodes.get('c-discard').fire('click');
+  assert.deepEqual(third.messages.slice(before).filter(m => m.type !== 'inbox'),
+    [{ ws: 'work', type: 'delete_draft', key: 'reply:acc:t9' }]);
+  assert.equal(third.nodes.get('reply-slot').innerHTML, '');
+  // A copy read before Discard, arriving after: it does not bring the reply back.
+  third.mail.thread({ account: 'acc', thread: 't9', messages: [note], draft: left.find(d => d.key === 'reply:acc:t9'), peek: true });
+  third.mail.key({ key: 'r' });
+  assert.doesNotMatch(third.nodes.get('reply-slot').innerHTML, /Typed <i>reply<\/i>/);
+  third.mail.key({ key: 'Escape' });
+  // Send carries the whole draft, attachments included, and a cancelled send
+  // brings the draft back whole.
+  third.list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  assert.match(third.nodes.get('detail-pane').innerHTML, /Resumed/);
+  third.nodes.get('c-send').fire('click');
+  const sent = third.messages.filter(m => m.type === 'send').pop();
+  assert.equal(sent.draft.subject, 'Resumed');
+  assert.deepEqual(sent.draft.attachments, [shot]);
+  assert.ok(!third.nodes.get('panel').classList.contains('detail'));
+  third.mail.queued({ id: 5, at: 0, key: 'new:kept', later: false });
+  third.mail.cancelled({ id: 5, ok: true });
+  const back = third.messages.filter(m => m.type === 'save_draft').pop();
+  assert.equal(back.draft.subject, 'Resumed');
+  assert.deepEqual(back.draft.attachments, [shot]);
+  assert.ok(third.nodes.get('panel').classList.contains('detail'));
+  // A file still reading when Discard is pressed: it does not bring the draft back.
+  third.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
+  third.nodes.get('c-discard').fire('click');
+  const afterDiscard = third.messages.length;
+  for (const [id, fn] of third.timers) { third.timers.delete(id); fn(); }
+  assert.deepEqual(third.messages.slice(afterDiscard).filter(m => m.type === 'save_draft'), []);
+  assert.deepEqual(storedDrafts(third.messages, 'work'), []);
 }

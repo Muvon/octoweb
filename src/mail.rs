@@ -417,6 +417,9 @@ pub struct Draft {
 	pub body: String,
 	#[serde(default)]
 	pub attachments: Vec<DraftFile>,
+	/// Seconds to wait for a reply before reminding: the composer's Remind me.
+	#[serde(default)]
+	pub remind_after: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -475,6 +478,10 @@ pub enum PageRequest {
 	},
 	SaveDraft {
 		draft: Draft,
+		/// Words typed after a file was attached come without it: the ones
+		/// the store already has for this key stay.
+		#[serde(default)]
+		keep_attachments: bool,
 	},
 	DeleteDraft {
 		key: String,
@@ -1016,7 +1023,12 @@ async fn run(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Command>) {
 			}
 			Command::Page { ws, accounts, req } => {
 				let shared = shared.clone();
-				if matches!(req, PageRequest::Search { server: true, .. }) {
+				// Drafts are kept where their commands arrive, in order. Run on
+				// its own like the rest, a slow early save could land after a
+				// later one, or after Discard.
+				if matches!(req, PageRequest::SaveDraft { .. } | PageRequest::DeleteDraft { .. }) {
+					page(&shared, ws, accounts, req).await;
+				} else if matches!(req, PageRequest::Search { server: true, .. }) {
 					if let Some(previous) = searches.remove(&ws) {
 						previous.abort();
 					}
@@ -2026,14 +2038,14 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				text,
 			});
 		}
-		PageRequest::SaveDraft { mut draft } => {
+		PageRequest::SaveDraft {
+			draft,
+			keep_attachments,
+		} => {
 			if !accounts.contains(&draft.account) {
 				return;
 			}
-			// Stored drafts go back into the page's editor as HTML.
-			draft.body = clean_body(&draft.body);
-			let json = serde_json::to_string(&draft).expect("draft");
-			shared.store().save_draft(&draft.key, &json, now());
+			store_draft(&shared.store(), &draft, keep_attachments);
 		}
 		PageRequest::DeleteDraft { key } => shared.store().delete_draft(&key),
 		PageRequest::Send {
@@ -2205,6 +2217,22 @@ async fn send_thread(shared: &Shared, ws: &str, account_key: &str, thread: &str,
 			}),
 		),
 	});
+}
+
+/// A page's own save of its draft. The body goes back into the editor as HTML.
+/// A save that carries no attachments (`keep_attachments`) keeps the stored
+/// ones, so a file is not sent again with every keystroke.
+fn store_draft(store: &Store, draft: &Draft, keep_attachments: bool) {
+	let mut draft = draft.clone();
+	draft.body = clean_body(&draft.body);
+	if keep_attachments {
+		draft.attachments = store
+			.draft(&draft.key)
+			.and_then(|json| serde_json::from_str::<Draft>(&json).ok())
+			.map_or_else(Vec::new, |stored| stored.attachments);
+	}
+	let json = serde_json::to_string(&draft).expect("draft");
+	store.save_draft(&draft.key, &json, now());
 }
 
 /// A stored draft for the page's editor, which shows its body as HTML. Drafts
@@ -4001,7 +4029,159 @@ mod tests {
 			panic!("expected page request")
 		};
 		assert_eq!(ws, "work");
-		assert!(matches!(*req, PageRequest::SaveDraft {draft} if draft.subject == "Latest"));
+		assert!(matches!(*req, PageRequest::SaveDraft { draft, .. } if draft.subject == "Latest"));
+	}
+
+	#[tokio::test]
+	async fn a_page_save_keeps_the_stored_attachments_and_discard_is_final() {
+		let mut state = shared(Store::in_memory());
+		let (tx, rx) = std::sync::mpsc::channel();
+		state.sink = Box::new(move |event| tx.send(event).unwrap());
+		let state = Arc::new(state);
+		let ids = vec!["a".to_string()];
+		let save = |key: &str, account: &str, subject: &str, attachments: Vec<DraftFile>| PageRequest::SaveDraft {
+			draft: Draft {
+				key: key.into(),
+				account: account.into(),
+				mode: "new".into(),
+				subject: subject.into(),
+				attachments,
+				..Default::default()
+			},
+			keep_attachments: false,
+		};
+		// As the page sends it once a file is on the draft: the words without the
+		// file, the remind chosen with them.
+		let Message::Engine { req, .. } = serde_json::from_str::<Message>(
+			r#"{"type":"save_draft","ws":"work","keep_attachments":true,"draft":{"account":"a","key":"new:k","mode":"new","remind_after":259200}}"#,
+		)
+		.unwrap() else {
+			panic!("expected page request")
+		};
+		let PageRequest::SaveDraft {
+			draft,
+			keep_attachments: true,
+		} = *req
+		else {
+			panic!("expected a save that keeps attachments")
+		};
+		assert_eq!(draft.remind_after, Some(3 * 86400));
+		// Nothing stored yet: there is nothing to keep, and no failure.
+		page(
+			&state,
+			"work".into(),
+			ids.clone(),
+			PageRequest::SaveDraft {
+				draft,
+				keep_attachments: true,
+			},
+		)
+		.await;
+		assert!(stored_draft(&state.store().draft("new:k").unwrap())
+			.unwrap()
+			.attachments
+			.is_empty());
+		let shot = DraftFile {
+			name: "shot.png".into(),
+			mime: "image/png".into(),
+			data: "QUJD".into(),
+		};
+		page(
+			&state,
+			"work".into(),
+			ids.clone(),
+			save("new:k", "a", "With the file", vec![shot.clone()]),
+		)
+		.await;
+		// Words typed after the file: it is not sent again, and stays.
+		let words = Draft {
+			key: "new:k".into(),
+			account: "a".into(),
+			mode: "new".into(),
+			subject: "Latest".into(),
+			..Default::default()
+		};
+		page(
+			&state,
+			"work".into(),
+			ids.clone(),
+			PageRequest::SaveDraft {
+				draft: words,
+				keep_attachments: true,
+			},
+		)
+		.await;
+		let kept = stored_draft(&state.store().draft("new:k").unwrap()).unwrap();
+		assert_eq!(kept.subject, "Latest");
+		assert_eq!(kept.attachments.len(), 1);
+		assert_eq!(kept.attachments[0].data, "QUJD");
+		// Removing it is a save that carries the list.
+		page(&state, "work".into(), ids.clone(), save("new:k", "a", "Latest", vec![])).await;
+		assert!(stored_draft(&state.store().draft("new:k").unwrap())
+			.unwrap()
+			.attachments
+			.is_empty());
+		// Another workspace's account writes nothing here.
+		page(
+			&state,
+			"work".into(),
+			ids.clone(),
+			save("new:other", "b", "Not here", vec![]),
+		)
+		.await;
+		assert!(state.store().draft("new:other").is_none());
+		// Discard follows the last words: nothing is left.
+		page(
+			&state,
+			"work".into(),
+			ids,
+			PageRequest::DeleteDraft { key: "new:k".into() },
+		)
+		.await;
+		assert!(state.store().drafts().is_empty());
+		assert!(rx.try_recv().is_err());
+	}
+
+	#[tokio::test]
+	async fn draft_saves_and_discard_land_in_arrival_order() {
+		// Typing fast, then Discard: run on their own like other page requests,
+		// an early save could land after a later one, or after the Discard.
+		let state = Arc::new(shared(Store::in_memory()));
+		let (commands, inbox) = mpsc::unbounded_channel();
+		let engine = tokio::spawn(run(state.clone(), inbox));
+		let save = |key: &str, subject: &str| Command::Page {
+			ws: "work".into(),
+			accounts: vec!["a".into()],
+			req: PageRequest::SaveDraft {
+				draft: Draft {
+					key: key.into(),
+					account: "a".into(),
+					mode: "new".into(),
+					subject: subject.into(),
+					..Default::default()
+				},
+				keep_attachments: false,
+			},
+		};
+		for subject in ["One", "One two", "One two three"] {
+			commands.send(save("new:k", subject)).unwrap();
+			commands.send(save("new:j", subject)).unwrap();
+		}
+		commands
+			.send(Command::Page {
+				ws: "work".into(),
+				accounts: vec!["a".into()],
+				req: PageRequest::DeleteDraft { key: "new:k".into() },
+			})
+			.unwrap();
+		drop(commands);
+		engine.await.unwrap();
+		// The loop is done: every write is in, the last word won, Discard was final.
+		assert!(state.store().draft("new:k").is_none());
+		assert_eq!(
+			stored_draft(&state.store().draft("new:j").unwrap()).unwrap().subject,
+			"One two three"
+		);
 	}
 
 	#[tokio::test]

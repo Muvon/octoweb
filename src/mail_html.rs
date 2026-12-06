@@ -507,7 +507,6 @@ pub fn html(keybindings_json: &str) -> String {
   const panel = $('panel'), list = $('list'), detail = $('detail-pane'), search = $('search');
   const popover = $('popover'), undoBar = $('undo'), help = $('help');
   const DOT_COLORS = ['#0a84ff', '#ff9f0a', '#30d158', '#bf5af2', '#ff375f', '#64d2ff'];
-  const SAVE_DRAFT_MS = 800;
   const UNDO_BAR_MS = 6000;
   // A conversation acted away stays off the list this long, whatever older
   // inbox reply arrives meanwhile.
@@ -584,6 +583,8 @@ pub fn html(keybindings_json: &str) -> String {
       { label: 'Don’t remind', after: null },
     ];
   }
+  // A kept remind (`remind_after`) back on its button.
+  function remindLabel(after) { const o = remindOptions().find(function(o) { return o.after === after; }); return o ? o.label.replace('In ', '') : ''; }
 
   // ── Popover ─────────────────────────────────────────────────────────────────
   let popoverPick = null;
@@ -1476,9 +1477,16 @@ pub fn html(keybindings_json: &str) -> String {
   // A fresh copy of the open thread: only what changed is redrawn.
   function showThread(data) {
     const t = S.thread;
-    S.thread = Object.assign({}, data, { open: t.open, shown: t.shown, headSig: t.headSig, bodySig: t.bodySig });
+    // Once the page knows this conversation's reply (kept, sent or discarded)
+    // that stands: a copy this response read earlier cannot be newer, and
+    // must not bring back a draft that was sent or discarded since.
+    const draft = t.draft !== undefined ? t.draft : data.draft;
+    S.thread = Object.assign({}, data, { open: t.open, shown: t.shown, headSig: t.headSig, bodySig: t.bodySig, draft: draft });
     resumeWriter();
     const fresh = S.thread;
+    // The copy the conversation is opened from next time is this one.
+    const cached = threads.get(key(fresh));
+    if (cached) cached.draft = fresh.draft;
     if (!t.messages || detail._k !== key(fresh) || detail._pending || bodySig(fresh) !== t.bodySig) renderThread();
     else if (headSig(fresh) !== t.headSig) renderHead();
     if (S.composer && S.composer.thread === fresh.thread && !$('composer')) renderComposer();
@@ -1918,18 +1926,18 @@ pub fn html(keybindings_json: &str) -> String {
     openComposer(d);
   }
   function openComposer(d) {
-    if (S.composer && S.composer !== d) {
-      // The incoming revision of the same saved draft is newer than its
-      // pending debounce. Never write the superseded copy over it.
-      if (draftPending === S.composer && S.composer.key === d.key) { clearTimeout(draftTimer); draftPending = null; }
-      leaveComposer();
-    }
+    if (S.composer && S.composer !== d) leaveComposer();
+    // Reopened (a cancelled or failed send, the list): a file still reading
+    // into it is its own again.
+    d._gone = false;
     const owner = d.thread_account || d.account;
     if (d.thread && (!S.thread || S.thread.account !== owner || S.thread.thread !== d.thread)) {
       openThread(owner, d.thread, false);
     }
     S.composer = d;
     S.composerError = '';
+    // A remind chosen last time is back on its button.
+    if (d.remind_after && !d._remind) { d._remind = d.remind_after; d._remindLabel = remindLabel(d.remind_after); }
     if (!d.thread) { S.thread = null; panel.classList.add('detail'); detail.innerHTML = ''; detail._k = null; detail.dataset.enter = ''; markOpen(null); }
     renderComposer();
   }
@@ -1977,11 +1985,11 @@ pub fn html(keybindings_json: &str) -> String {
       '<button class="icon-btn" type="button" id="c-discard" title="Discard draft" aria-label="Discard draft">' + I.trash + '</button></div></div>';
     ['to', 'cc', 'bcc', 'subject'].forEach(function(f) {
       const el = $('c-' + f);
-      if (el) el.addEventListener('input', function() { d[f] = el.value; scheduleDraftSave(); });
+      if (el) el.addEventListener('input', function() { d[f] = el.value; saveDraft(); });
     });
     const body = $('c-body');
     if (body) wireBody(d, body);
-    $('c-from').addEventListener('change', function() { d.account = $('c-from').value; scheduleDraftSave(); });
+    $('c-from').addEventListener('change', function() { d.account = $('c-from').value; saveDraft(); });
     const cc = $('c-show-cc');
     if (cc) cc.addEventListener('click', function() { d._cc = true; renderComposer(); $('c-cc').focus(); });
     $('c-send').addEventListener('click', function() { send(null); });
@@ -1990,27 +1998,29 @@ pub fn html(keybindings_json: &str) -> String {
     });
     $('c-remind').addEventListener('click', function(e) {
       openPopover(e.currentTarget, 'Remind me if no reply', remindOptions(), function(o) {
-        d._remind = o.after; d._remindLabel = o.label.replace('In ', ''); renderComposer();
+        d._remind = o.after; d._remindLabel = remindLabel(o.after); saveDraft(); renderComposer();
       });
     });
     $('c-attach').addEventListener('click', function() { ipc({ type: 'pick_files', key: d.key }); });
     $('c-discard').addEventListener('click', discard);
     $('c-files').addEventListener('click', function(e) {
       const rm = e.target.closest('[data-rm]');
-      if (rm) { d.attachments.splice(Number(rm.dataset.rm), 1); scheduleDraftSave(); renderComposer(); }
+      if (rm) { d.attachments.splice(Number(rm.dataset.rm), 1); d._attDirty = true; saveDraft(); renderComposer(); }
     });
     const box = $('composer');
     box.addEventListener('dragover', function(e) { e.preventDefault(); box.classList.add('dragging'); });
     box.addEventListener('dragleave', function() { box.classList.remove('dragging'); });
     box.addEventListener('drop', function(e) {
       e.preventDefault(); box.classList.remove('dragging');
+      // The read can finish after the composer is left or the workspace
+      // switched: the file is kept under the one it was dropped in.
+      const ws = S.ws;
       Array.from(e.dataTransfer.files || []).forEach(function(file) {
         const reader = new FileReader();
         reader.onload = function() {
           const data = String(reader.result).split(',')[1] || '';
           d.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data: data });
-          scheduleDraftSave();
-          renderComposer();
+          fileAdded(d, ws);
         };
         reader.readAsDataURL(file);
       });
@@ -2052,17 +2062,20 @@ pub fn html(keybindings_json: &str) -> String {
     }).join('<span class="sep"></span>') +
       '<label class="link"><input id="c-link" autocomplete="off" spellcheck="false" placeholder="https://… or name@example.com  —  ↩ adds, empty ↩ removes"></label></div>';
   }
+  // The editor's HTML is the draft's; empty of words and blocks it is '', so
+  // "Write with AI" stays and no stray <br> is kept.
+  function syncBody() {
+    const d = S.composer, body = $('c-body');
+    if (!d || !body) return;
+    const empty = !body.textContent.trim() && !body.querySelector('li, blockquote');
+    body.classList.toggle('empty', empty);
+    d.body = empty ? '' : body.innerHTML;
+  }
   function wireBody(d, body) {
-    // Empty, the draft keeps no stray <br> from the editor, so "Write with AI" stays.
-    const sync = function() {
-      const empty = !body.textContent.trim() && !body.querySelector('li, blockquote');
-      body.classList.toggle('empty', empty);
-      d.body = empty ? '' : body.innerHTML;
-    };
-    sync();
+    syncBody();
     body.addEventListener('input', function() {
-      sync();
-      scheduleDraftSave();
+      syncBody();
+      saveDraft();
       const label = document.querySelector('#c-write .label');
       if (label) label.textContent = writeLabel(d);
     });
@@ -2198,29 +2211,71 @@ pub fn html(keybindings_json: &str) -> String {
     return out;
   }
 
-  let draftTimer = 0, draftPending = null;
   function cleanDraft(d) {
-    return { key: d.key, account: d.account, mode: d.mode, thread: d.thread, thread_account: d.thread_account, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [] };
+    return { key: d.key, account: d.account, mode: d.mode, thread: d.thread, thread_account: d.thread_account, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [], remind_after: d._remind || null };
   }
-  function scheduleDraftSave() {
-    clearTimeout(draftTimer);
-    const d = draftPending = S.composer;
-    draftTimer = setTimeout(function() {
-      draftPending = null;
-      if (!d || S.composer !== d) return;
-      ipc({ type: 'save_draft', draft: cleanDraft(d) });
-      d._saved = true;
-      const t = document.querySelector('#composer .title');
-      if (t && !t.querySelector('.draft')) t.insertAdjacentHTML('beforeend', '<span class="draft">Draft saved</span>');
-    }, SAVE_DRAFT_MS);
+  // What goes to the store. Attachments travel only when they changed: a
+  // multi-MB file with every keystroke would be a drag. Otherwise the store
+  // keeps what it has for this key (`keep_attachments`).
+  function saveRequest(d) {
+    const draft = cleanDraft(d);
+    if (d._attDirty) { d._attDirty = false; return { type: 'save_draft', draft: draft }; }
+    delete draft.attachments;
+    return { type: 'save_draft', draft: draft, keep_attachments: true };
+  }
+  // Every edit is kept as it is typed, with no delay: Escape, leaving or
+  // quitting at once never loses the last words. Discard and Send are the
+  // only ways a draft leaves the store.
+  function saveDraft() {
+    const d = S.composer;
+    if (!d) return;
+    ipc(saveRequest(d));
+    d._saved = true;
+    keepThreadDraft(d);
+    const t = document.querySelector('#composer .title');
+    if (t && !t.querySelector('.draft')) t.insertAdjacentHTML('beforeend', '<span class="draft">Draft saved</span>');
+  }
+  // The open conversation's reply: only while the composer is its reply.
+  function ownThreadDraft(d) {
+    const t = S.thread, owner = d.thread_account || d.account;
+    return t && d.thread && t.account === owner && t.thread === d.thread ? t : null;
+  }
+  // A reply just kept is what `r` and its conversation reopen with, not the
+  // copy from when it loaded.
+  function keepThreadDraft(d) {
+    const t = ownThreadDraft(d);
+    if (!t) return;
+    t.draft = cleanDraft(d);
+    const kept = threads.get(key(t));
+    if (kept) kept.draft = t.draft;
+  }
+  // Sent or discarded: the store no longer has it.
+  function forgetThreadDraft(d) {
+    const t = ownThreadDraft(d);
+    if (!t) return;
+    t.draft = null;
+    const kept = threads.get(key(t));
+    if (kept) kept.draft = null;
+  }
+  // A file whose read finished after its composer was left or closed. Sent
+  // or discarded meanwhile, it is not brought back.
+  function fileAdded(d, ws) {
+    if (d._gone) return;
+    d._attDirty = true;
+    if (S.composer === d) { saveDraft(); renderComposer(); }
+    else window.ipc.postMessage(JSON.stringify(Object.assign({ ws: ws }, saveRequest(d))));
   }
   function send(sendAt) {
     const d = S.composer;
     if (!d) return;
-    clearTimeout(draftTimer);
+    // Kept as typed already: the draft stays open, and saved.
     if (!d.to.trim() && !(d.cc || '').trim() && !(d.bcc || '').trim()) { S.composerError = 'Add a recipient.'; renderComposer(); return; }
+    // A cancelled send puts the whole draft back, attachments included.
+    d._attDirty = true;
+    d._gone = true;
     ipc({ type: 'send', draft: cleanDraft(d), send_at: sendAt || null, remind_after: d._remind || null });
     S.sending.set(d.key, d);
+    forgetThreadDraft(d);
     closeComposer();
   }
   function closeComposer() {
@@ -2238,12 +2293,6 @@ pub fn html(keybindings_json: &str) -> String {
     const d = S.composer;
     S.composer = null;
     if (!d) return;
-    // Words typed just before leaving are kept, not lost to the debounce.
-    if (draftPending === d) {
-      clearTimeout(draftTimer);
-      draftPending = null;
-      ipc({ type: 'save_draft', draft: cleanDraft(d) });
-    }
     const w = S.writers.get(d.key);
     if (w && (w.phase === 'writing' || w.phase === 'review')) w.draft = d;
     else stopWriter(d.key);
@@ -2373,6 +2422,8 @@ pub fn html(keybindings_json: &str) -> String {
     $('c-body').focus();
     document.execCommand('selectAll');
     document.execCommand('insertHTML', false, html);
+    // Input event or not from the edit, the words are the draft's, and kept.
+    syncBody(); saveDraft();
   }
   function stopWriter(k) {
     const w = S.writers.get(k);
@@ -2382,10 +2433,11 @@ pub fn html(keybindings_json: &str) -> String {
   function discard() {
     const d = S.composer;
     if (!d) return;
-    clearTimeout(draftTimer);
+    // Final: it follows the last words, which are kept already.
+    d._gone = true;
     ipc({ type: 'delete_draft', key: d.key });
     S.drafts = S.drafts.filter(function(x) { return x.key !== d.key; });
-    if (S.thread) { S.thread.draft = null; const kept = threads.get(key(S.thread)); if (kept) kept.draft = null; }
+    forgetThreadDraft(d);
     closeComposer();
     render();
   }
@@ -2651,9 +2703,7 @@ pub fn html(keybindings_json: &str) -> String {
         closePreview(); closePopover(); hideUndo();
         clearTimeout(searchTimer); clearTimeout(refreshTimer); clearTimeout(prefetchTimer);
         if (S.ws) {
-          const composer = S.composer;
-          leaveComposer(); // flush debounced edits under the outgoing workspace id
-          S.composer = composer;
+          // Its composer is saved as typed, and waits in its workspace.
           Array.from(S.writers.keys()).forEach(stopWriter);
           S.aiSearch = null;
           S.searchText = search.value;
@@ -2736,7 +2786,7 @@ pub fn html(keybindings_json: &str) -> String {
       showThread(data);
       if (data.peek) return;
       if (S._pendingReply) { const m = S._pendingReply; S._pendingReply = null; reply(m); }
-      else if (data.draft && !S.composer) { S.composer = Object.assign({}, data.draft); renderComposer(); }
+      else if (data.draft && !S.composer) openComposer(Object.assign({}, data.draft));
     },
     acted: function() { refresh(); },
     images: function() {},
@@ -2771,13 +2821,13 @@ pub fn html(keybindings_json: &str) -> String {
       const d = S.sending.get('id:' + data.id);
       S.sending.delete('id:' + data.id);
       if (!data.ok) { showUndo('Already sent', null, 2500); return; }
-      if (d) { ipc({ type: 'save_draft', draft: cleanDraft(d) }); openComposer(d); }
+      if (d) { ipc(saveRequest(d)); openComposer(d); keepThreadDraft(d); }
       refresh();
     },
     sendError: function(data) {
       const d = S.sending.get(data.key);
       S.sending.delete(data.key);
-      if (d) { S.composer = d; S.composerError = data.error; openComposer(d); S.composerError = data.error; renderComposer(); }
+      if (d) { S.composer = d; S.composerError = data.error; openComposer(d); keepThreadDraft(d); S.composerError = data.error; renderComposer(); }
     },
     changed: refresh,
     open: function(acc, thread, fromNotes) { S.mode = 'inbox'; openThread(acc, thread, fromNotes); },
@@ -2851,7 +2901,8 @@ pub fn html(keybindings_json: &str) -> String {
       const d = S.composer;
       if (!d || d.key !== k) return;
       d.attachments = (d.attachments || []).concat(files);
-      scheduleDraftSave();
+      d._attDirty = true;
+      saveDraft();
       renderComposer();
     },
     unread: function(n) { $('unread').textContent = n ? String(n) : ''; },
