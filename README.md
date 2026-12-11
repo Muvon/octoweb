@@ -116,6 +116,8 @@ secret), resolves the `octoweb` agent from the tap, and connects every sidebar s
 
 **4. Open the sidebar in octoweb:** `⌘⇧A`
 
+**Updating octomind:** after you replace the binary (`brew upgrade octomind`, or any new build), open **Settings (`⌘,`) → General → AI → Restart server**. Octoweb stops the running `octomind server` and starts a fresh one, so the new binary takes effect without restarting Octoweb. Chats reconnect on their own with their history intact; a job that is running at that moment is interrupted.
+
 ### Changing the agent
 
 The agent in the sidebar header defaults to `octoweb`. You can type any agent name your octomind instance knows about — `developer`, `assistant`, your own custom agents — the new-session picker autocompletes as you type, and the sidebar reconnects to that agent immediately.

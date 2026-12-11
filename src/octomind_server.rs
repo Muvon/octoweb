@@ -11,6 +11,9 @@
 //! socket close, report an error, and the main loop's reconnect brings them
 //! back, which starts a fresh server and resumes each session from disk.
 //!
+//! Settings can ask for the same replacement on demand (`restart()`): that is
+//! how an updated octomind binary takes effect without restarting octoweb.
+//!
 //! Every handshake must carry a per-run secret (`OCTOMIND_SERVER_TOKEN`), so
 //! no other local process can drive the agent; browsers are refused by the
 //! server's Origin check. The token travels in the environment only.
@@ -18,6 +21,7 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,11 +47,31 @@ struct Running {
 
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
 
+/// Set once octoweb is quitting. No server is started after that, so a
+/// session reconnecting during shutdown can't leave a child behind.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// A manual restart is running. A second request is refused rather than
+/// queued, so one impatient click can't stack restarts.
+static RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// Clears `RESTARTING` on every exit path of `restart()`.
+struct RestartGuard;
+
+impl Drop for RestartGuard {
+	fn drop(&mut self) {
+		RESTARTING.store(false, Ordering::SeqCst);
+	}
+}
+
 /// The running server, starting it first if there is none or it has died.
 /// Blocking — call it off the main thread. Concurrent callers wait for the
 /// one start rather than racing their own.
 pub fn endpoint() -> anyhow::Result<Endpoint> {
 	let mut server = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+	if QUITTING.load(Ordering::SeqCst) {
+		anyhow::bail!("octoweb is quitting — no octomind server is started");
+	}
 	if let Some(running) = server.as_mut() {
 		match running.child.try_wait() {
 			Ok(None) => return Ok(running.endpoint.clone()),
@@ -67,11 +91,60 @@ pub fn endpoint() -> anyhow::Result<Endpoint> {
 /// Stop the server, if one runs. Called on quit: `ControlFlow::Exit` skips
 /// destructors, so nothing else would end the child.
 pub fn shutdown() {
+	// Before the lock: a start already holding it finishes and is stopped
+	// below; one that has not taken it yet sees this and starts nothing.
+	QUITTING.store(true, Ordering::SeqCst);
 	let running = SERVER.lock().unwrap_or_else(|p| p.into_inner()).take();
 	if let Some(mut running) = running {
 		terminate(&mut running.child);
 		let _ = std::fs::remove_file(pid_path());
 	}
+}
+
+/// Replace the running server with a fresh one — the way to pick up an
+/// updated `octomind` binary without restarting octoweb. Blocking: call it
+/// off the main thread.
+///
+/// The old child is stopped and the new one started under the same lock
+/// `endpoint()` takes, so a session reconnecting meanwhile waits for the
+/// replacement instead of racing it. Sessions are not touched: their sockets
+/// close, they report an error, and the main loop's reconnect resumes each one
+/// on the new server with its session id intact. A start that fails leaves no
+/// server behind, so the next reconnect starts one.
+pub fn restart() -> anyhow::Result<Endpoint> {
+	if RESTARTING.swap(true, Ordering::SeqCst) {
+		anyhow::bail!("A restart is already running.");
+	}
+	let _restarting = RestartGuard;
+
+	let mut server = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+	if QUITTING.load(Ordering::SeqCst) {
+		anyhow::bail!("Octoweb is quitting.");
+	}
+	replace(&mut server, || {
+		// The pid file still names the child just stopped; drop it so the new
+		// start's orphan check can't act on a pid that is no longer ours.
+		let _ = std::fs::remove_file(pid_path());
+		start()
+	})
+}
+
+/// Stop the child in `slot`, if any, then install what `start` returns. The
+/// caller holds the `SERVER` lock: that is what orders the old child's end
+/// against the replacement's start.
+fn replace(
+	slot: &mut Option<Running>,
+	start: impl FnOnce() -> anyhow::Result<Running>,
+) -> anyhow::Result<Endpoint> {
+	if let Some(mut running) = slot.take() {
+		tracing::info!(pid = running.child.id(), "stopping the octomind server");
+		terminate(&mut running.child);
+	}
+	let running = start()?;
+	let endpoint = running.endpoint.clone();
+	tracing::info!(url = %endpoint.url, pid = running.child.id(), "octomind server started");
+	*slot = Some(running);
+	Ok(endpoint)
 }
 
 /// SIGTERM, a short grace for octomind to stop its MCP servers, then SIGKILL.
@@ -295,6 +368,11 @@ fn start() -> anyhow::Result<Running> {
 				std::thread::sleep(Duration::from_millis(200));
 			}
 		}
+		if QUITTING.load(Ordering::SeqCst) {
+			terminate(&mut child);
+			let _ = std::fs::remove_file(pid_path());
+			anyhow::bail!("octoweb is quitting — the octomind server was not started");
+		}
 		if let Ok(Some(status)) = child.try_wait() {
 			let _ = std::fs::remove_file(pid_path());
 			let tail = stderr_tail.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -320,6 +398,8 @@ fn last_lines(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+	use super::{Child, Command};
+
 	#[test]
 	fn runtime_variables_are_stripped_from_env_and_the_rest_kept() {
 		let text =
@@ -348,5 +428,75 @@ mod tests {
 		assert_eq!(super::last_lines("\n  \n"), "");
 		let text = (1..=8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
 		assert_eq!(super::last_lines(&text), ": line 4 | line 5 | line 6 | line 7 | line 8");
+	}
+
+	// ── The restart swap, on stand-in children ──
+	// `replace` is the whole of what `restart()` does under the server lock.
+	// These drive it on a slot of their own: no profile, no pid file, no real
+	// octomind.
+
+	/// A child that lives until it is terminated.
+	fn sleeper() -> Child {
+		Command::new("/bin/sleep").arg("30").spawn().expect("sleep starts")
+	}
+
+	fn running(name: &str) -> super::Running {
+		super::Running {
+			child: sleeper(),
+			endpoint: super::Endpoint {
+				url: format!("ws://127.0.0.1:1/{name}"),
+				token: "t".to_string(),
+			},
+		}
+	}
+
+	/// Whether a pid still names a process. A child `terminate` reaped is gone.
+	fn alive(pid: u32) -> bool {
+		unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+	}
+
+	#[test]
+	fn restart_stops_the_old_child_before_the_replacement_starts() {
+		let mut slot = Some(running("old"));
+		let old_pid = slot.as_ref().expect("a server runs").child.id();
+		let mut new_pid = None;
+		let endpoint = super::replace(&mut slot, || {
+			// The replacement must not run beside the server it replaces.
+			assert!(!alive(old_pid), "the old child is still running");
+			let fresh = running("new");
+			new_pid = Some(fresh.child.id());
+			Ok(fresh)
+		})
+		.expect("the replacement starts");
+		// What a reconnecting session gets is the fresh process, not the old one.
+		assert_eq!(endpoint.url, "ws://127.0.0.1:1/new");
+		let installed = slot.as_ref().expect("the replacement is installed");
+		assert_eq!(Some(installed.child.id()), new_pid);
+		assert_ne!(installed.child.id(), old_pid);
+		super::terminate(&mut slot.take().expect("installed").child);
+	}
+
+	#[test]
+	fn a_failed_replacement_leaves_no_server_for_the_next_attempt() {
+		let mut slot = Some(running("old"));
+		let old_pid = slot.as_ref().expect("a server runs").child.id();
+		let err = super::replace(&mut slot, || anyhow::bail!("octomind server exited during startup"))
+			.expect_err("the start fails");
+		assert!(err.to_string().contains("exited during startup"));
+		// Nothing is left behind: a reconnecting session's `endpoint()` starts a
+		// server rather than handing out the one just stopped.
+		assert!(slot.is_none());
+		assert!(!alive(old_pid));
+		let endpoint = super::replace(&mut slot, || Ok(running("new"))).expect("the next attempt starts");
+		assert_eq!(endpoint.url, "ws://127.0.0.1:1/new");
+		super::terminate(&mut slot.take().expect("installed").child);
+	}
+
+	#[test]
+	fn restart_starts_a_server_when_none_runs() {
+		let mut slot = None;
+		let endpoint = super::replace(&mut slot, || Ok(running("new"))).expect("a server starts");
+		assert_eq!(endpoint.url, "ws://127.0.0.1:1/new");
+		super::terminate(&mut slot.take().expect("installed").child);
 	}
 }

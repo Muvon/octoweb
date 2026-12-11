@@ -639,6 +639,13 @@ pub fn html() -> String {
         </div>
         <input type="number" id="learning_interval_min" data-key="learning_interval_min" min="5" step="5">
       </div>
+      <div class="row with-hint">
+        <div class="row-label-stack">
+          <span class="row-label" id="assistant-restart-label">Assistant server</span>
+          <span class="row-hint" id="assistant-restart-hint" aria-live="polite">Starts a fresh octomind server, so an updated octomind binary takes effect without restarting Octoweb. Chats reconnect on their own, but a job that is running now is interrupted.</span>
+        </div>
+        <button type="button" class="kb-reset-all" id="assistant-restart" aria-describedby="assistant-restart-hint">Restart server</button>
+      </div>
     </div>
 
     <div class="section">
@@ -1008,6 +1015,7 @@ pub fn html() -> String {
     syncSearchEngine();
     showAppearance('appearance-seg', cfg.appearance);
     showAppearance('terminal-appearance-seg', cfg.terminal_appearance);
+    resetServerRestart();
     requestAnimationFrame(function() { document.getElementById('close-btn').focus(); });
   };
 
@@ -1102,6 +1110,31 @@ pub fn html() -> String {
   window.__importDone = function(outcome) {
     importRun.disabled = false;
     importHint.textContent = outcome;
+  };
+
+  // ── Assistant server restart ───────────────────────────────────────────
+  // A one-shot action, not a setting: Rust replaces the octomind server
+  // process and answers with { ok, message }.
+  var serverRestart = document.getElementById('assistant-restart');
+  var serverRestartHint = document.getElementById('assistant-restart-hint');
+  var serverRestartHintText = serverRestartHint.textContent;
+  var serverRestarting = false;
+  function resetServerRestart() {
+    if (serverRestarting) return; // a restart is still running: keep its state
+    serverRestart.disabled = false;
+    serverRestartHint.textContent = serverRestartHintText;
+  }
+  serverRestart.addEventListener('click', function() {
+    serverRestarting = true;
+    serverRestart.disabled = true;
+    serverRestartHint.textContent = 'Restarting the assistant server…';
+    ipc({ type: 'restart_assistant_server' });
+  });
+  window.__serverRestart = function(outcome) {
+    serverRestarting = false;
+    serverRestart.disabled = false;
+    // textContent: the failure text can carry octomind's own output.
+    serverRestartHint.textContent = outcome.message;
   };
 
   // ── Links from other apps ────────────────────────────────────────────────
