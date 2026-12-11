@@ -183,6 +183,37 @@ extern "C-unwind" fn window_frame(
 	}
 }
 
+/// Safari's `window.safari`, injected into every frame at document-start.
+///
+/// Safari pages have `window.safari`; WKWebView apps don't, even with Safari's
+/// user agent. Sites feature-test it to take their WebKit code path: µTorrent
+/// Web loads its GUI from http://127.0.0.1 directly instead of fetching it from
+/// its https page, which WebKit blocks as mixed content (Chrome and Firefox let
+/// loopback through). Every frame, not just the top one: bot checks such as
+/// Stripe's hCaptcha run in their own iframe, and a frame whose user agent says
+/// Safari but which lacks `window.safari` reads as a disguised browser there.
+/// Octoweb has no website push, so that API answers "denied". Configurable, so
+/// a page's own `safari` global still declares (see remove_ipc_global for what
+/// a frozen global breaks).
+pub const SAFARI_PARITY_SCRIPT: &str = r#"
+(function () {
+  'use strict';
+  if ('safari' in window) return;
+  var pushDenied = function () { return { permission: 'denied', deviceToken: null }; };
+  var remoteNotification = Object.create({
+    permission: pushDenied,
+    requestPermission: function (url, websitePushID, userInfo, callback) {
+      if (typeof callback === 'function') callback(pushDenied());
+    }
+  }, { [Symbol.toStringTag]: { value: 'SafariRemoteNotification' } });
+  Object.defineProperty(window, 'safari', {
+    value: { pushNotification: remoteNotification },
+    configurable: true,
+    writable: true
+  });
+}());
+"#;
+
 /// Single JS script injected into every tab page at document-start.
 ///
 /// Merges all five former scripts into one IIFE so JavaScriptCore compiles
@@ -196,7 +227,6 @@ extern "C-unwind" fn window_frame(
 ///  - SPA URL tracking (pushState / replaceState / popstate)
 ///  - Audio/video playback state (WeakRef, no MutationObserver)
 ///  - Find-in-page (CSS Custom Highlight API, zero DOM mutation)
-///  - Safari's `window.safari`, which WKWebView pages lack
 pub const COMBINED_SCRIPT: &str = r#"
 (function () {
   'use strict';
@@ -236,29 +266,6 @@ pub const COMBINED_SCRIPT: &str = r#"
       _native.set(wrapper, orig);
     } catch (e) {}
     return wrapper;
-  }
-
-  // ── Safari parity: window.safari ──────────────────────────────────────────
-  // Safari pages have `window.safari`; WKWebView apps don't, even with Safari's
-  // user agent. Sites feature-test it to take their WebKit code path: µTorrent
-  // Web loads its GUI from http://127.0.0.1 directly instead of fetching it from
-  // its https page, which WebKit blocks as mixed content (Chrome and Firefox let
-  // loopback through). Octoweb has no website push, so that API answers
-  // "denied". Configurable, so a page's own `safari` global still declares
-  // (see remove_ipc_global for what a frozen global breaks).
-  if (!('safari' in window)) {
-    var _pushDenied = function () { return { permission: 'denied', deviceToken: null }; };
-    var _remoteNotification = Object.create({
-      permission: _pushDenied,
-      requestPermission: function (url, websitePushID, userInfo, callback) {
-        if (typeof callback === 'function') callback(_pushDenied());
-      }
-    }, { [Symbol.toStringTag]: { value: 'SafariRemoteNotification' } });
-    Object.defineProperty(window, 'safari', {
-      value: { pushNotification: _remoteNotification },
-      configurable: true,
-      writable: true
-    });
   }
 
   // ── Page stats + Favicon ── single load listener combining both tasks ──────

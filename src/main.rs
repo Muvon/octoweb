@@ -1176,6 +1176,7 @@ fn main() {
 				// Embedded players (YouTube in Google results) play inside
 				// iframes that the main-frame-only script never sees.
 				.with_initialization_script_for_main_only(webview_utils::SUBFRAME_MEDIA_SCRIPT, false)
+				.with_initialization_script_for_main_only(webview_utils::SAFARI_PARITY_SCRIPT, false)
 				// Intercept navigation to external URL schemes (tg://, figma://, mailto:, etc.)
 				// and hand them off to macOS instead of loading them in the WebView.
 				.with_navigation_handler(move |nav_url: String| {
@@ -16018,6 +16019,7 @@ mod chrome_js_syntax_tests {
 		// These run inside the user's pages. A syntax error takes out console
 		// capture, network capture, snapshots or navigate's readiness probe —
 		// and the failure surfaces as a confusing MCP error, not a build break.
+		assert_parses("safari_parity_script", crate::webview_utils::SAFARI_PARITY_SCRIPT);
 		assert_parses("combined_script", crate::webview_utils::COMBINED_SCRIPT);
 		assert_parses("subframe_media_script", crate::webview_utils::SUBFRAME_MEDIA_SCRIPT);
 		{
