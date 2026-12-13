@@ -223,35 +223,35 @@ enum AppEvent {
 	RestartAssistantServer, // settings "Restart server" — replace the octomind server process
 	AssistantServerRestarted(Result<String, String>), // its outcome (endpoint url, or the failure), from off the event loop
 	OpenExternalLink(String), // a link another app opened — may belong to a workspace (link routes)
-	ToggleAgentPause,      // address bar's agent chip — pause or resume every MCP agent
+	ToggleAgentPause,         // address bar's agent chip — pause or resume every MCP agent
 	ProxyStatus([u8; 16], ssh_tunnel::Status), // SSH tunnel proxy changed state
-	ToggleWorkspaces,      // ⌘⇧O — toggle workspace switcher popover
-	HideWorkspaces,        // JS Esc / backdrop click in workspace switcher
-	SwitchWorkspace(String), // (workspace_id) — switch active workspace
+	ToggleWorkspaces,         // ⌘⇧O — toggle workspace switcher popover
+	HideWorkspaces,           // JS Esc / backdrop click in workspace switcher
+	SwitchWorkspace(String),  // (workspace_id) — switch active workspace
 	SwitchWorkspaceByIndex(usize), // ⌘1–⌘0 while the popover is open
-	JumpToTab(usize),      // switcher "live" row — activate a tab in whichever workspace owns it
-	CreateWorkspace,       // "+ New Workspace" row
+	JumpToTab(usize),         // switcher "live" row — activate a tab in whichever workspace owns it
+	CreateWorkspace,          // "+ New Workspace" row
 	RenameWorkspace(String, String), // (workspace_id, name)
 	ReorderWorkspace(String, String, bool), // source id, target id, insert after
-	DeleteWorkspace(String), // (workspace_id)
-	MoveTabPicker,         // ⌘⇧M — open the switcher in "move current tab" mode
+	DeleteWorkspace(String),  // (workspace_id)
+	MoveTabPicker,            // ⌘⇧M — open the switcher in "move current tab" mode
 	MoveTabToWorkspace(String), // (workspace_id) — move the active tab there and reload it
-	ToggleShortcuts,       // ⌘/ — toggle keyboard shortcuts overlay
-	HideShortcuts,         // JS Esc / backdrop click in shortcuts overlay
-	ToggleFindBar,         // ⌘F — toggle find-in-page bar
-	HideFindBar,           // Esc / close button in find bar
-	SidebarFind,           // ⌘F while the sidebar has key — search the chats
-	FindInPage(String),    // search query from find bar input
-	FindNext,              // next match (Enter in find bar)
-	FindPrev,              // previous match (⇧Enter in find bar)
-	FindCount(usize, usize), // (current, total) — match count from tab WebView
+	ToggleShortcuts,          // ⌘/ — toggle keyboard shortcuts overlay
+	HideShortcuts,            // JS Esc / backdrop click in shortcuts overlay
+	ToggleFindBar,            // ⌘F — toggle find-in-page bar
+	HideFindBar,              // Esc / close button in find bar
+	SidebarFind,              // ⌘F while the sidebar has key — search the chats
+	FindInPage(String),       // search query from find bar input
+	FindNext,                 // next match (Enter in find bar)
+	FindPrev,                 // previous match (⇧Enter in find bar)
+	FindCount(usize, usize),  // (current, total) — match count from tab WebView
 	WebContentTerminated(usize), // (tab_id) — WebContent XPC process killed by OS
-	ScrollDown,            // ⌃D — scroll down one full screen
-	ScrollUp,              // ⌃U — scroll up one full screen
-	ScrollTop,             // ⌃T — scroll to top of page
-	ScrollBottom,          // ⌃B — scroll to bottom of page
-	Screenshot,            // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
-	ScreenshotFullPage,    // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
+	ScrollDown,               // ⌃D — scroll down one full screen
+	ScrollUp,                 // ⌃U — scroll up one full screen
+	ScrollTop,                // ⌃T — scroll to top of page
+	ScrollBottom,             // ⌃B — scroll to bottom of page
+	Screenshot,               // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
+	ScreenshotFullPage,       // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
 	SnapshotCaptured(usize, String, String), // (tab_id, page_url, base64_data_uri) — frozen tab snapshot for instant restore
 	FaviconCacheLoaded(HashMap<String, String>), // background-loaded favicon cache from disk
 	InlineEditRequest,                       // ⌘⇧E — capture selection, show modal
@@ -1110,6 +1110,9 @@ fn main() {
 	// ScaleFactorChanged; `mut` exists for that.
 	let mut address_bar_h = (ADDRESS_BAR_H_LOGICAL * browser_win.scale_factor()) as u32;
 	let mut footer_h = (FOOTER_H_LOGICAL * browser_win.scale_factor()) as u32;
+	// Tab WebViews live in this view, which ends where the footer starts, so
+	// a docked Web Inspector stops above the footer too.
+	let page_area_view = unsafe { macos::add_page_area_view(browser_win.ns_window(), FOOTER_H_LOGICAL) } as usize;
 
 	let make_webview = {
 		let browser_win = Arc::clone(&browser_win);
@@ -1496,30 +1499,15 @@ fn main() {
 					}
 				}
 			}
-			// Send the tab WKWebView to the back of browser_win.contentView's
-			// subviews. All chrome overlays (address bar, progress, inline
-			// edit, notification, footer) are siblings of tab webviews; the
-			// default NSView z-order is creation order, so a tab opened AFTER
-			// those overlays would paint on top of them. That hides the
+			// Tabs sit in the page area view, which is behind every chrome
+			// overlay in browser_win (address bar, progress, inline edit,
+			// notification, footer). A tab left where wry puts it, on top of
+			// the content view's subviews, would paint over them and hide the
 			// address bar's autocomplete dropdown (which lives inside the bar
-			// webview's grown 340 px region) behind whichever tab the user
-			// opened most recently. Pinning each tab below its siblings keeps
-			// the overlays permanently on top.
+			// webview's grown 340 px region).
 			unsafe {
-				use objc2::msg_send;
-				use objc2::runtime::AnyObject;
-				let view: *mut AnyObject = objc2::rc::Retained::as_ptr(&wv.webview()) as *mut AnyObject;
-				let superview: *mut AnyObject = msg_send![view, superview];
-				if !superview.is_null() {
-					// NSWindowBelow = -1: place `view` behind all existing siblings.
-					let nil_view: *mut AnyObject = std::ptr::null_mut();
-					let _: () = msg_send![
-						superview,
-						addSubview: view,
-						positioned: -1i64,
-						relativeTo: nil_view
-					];
-				}
+				let view = objc2::rc::Retained::as_ptr(&wv.webview()) as *mut objc2::runtime::AnyObject;
+				macos::move_into_page_area(view, page_area_view as *mut objc2::runtime::AnyObject);
 			}
 			wv
 		}

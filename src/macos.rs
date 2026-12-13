@@ -647,6 +647,57 @@ pub unsafe fn window_is_key(window: *mut std::ffi::c_void) -> bool {
 	!window.is_null() && msg_send![window as *mut AnyObject, isKeyWindow]
 }
 
+/// Add the view that holds every tab WebView: the window's content area
+/// minus a strip of `bottom_inset` points at the bottom, behind all other
+/// subviews. WebKit lays a docked Web Inspector out from the bottom edge of
+/// the inspected view's parent, so a tab parented to the content view itself
+/// gets an inspector that runs under whatever sits at the window's bottom.
+///
+/// # Safety
+/// `window` must be a live NSWindow pointer, accessed on the main thread.
+pub unsafe fn add_page_area_view(window: *mut std::ffi::c_void, bottom_inset: f64) -> *mut objc2::runtime::AnyObject {
+	use objc2::runtime::AnyObject;
+	use objc2::{class, msg_send};
+	use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+	// NSViewWidthSizable | NSViewHeightSizable: follow the window, keeping the
+	// bottom strip at its fixed height.
+	const FOLLOW_WINDOW_SIZE: usize = 2 | 16;
+	const NS_WINDOW_BELOW: isize = -1;
+
+	let content: *mut AnyObject = msg_send![window as *mut AnyObject, contentView];
+	let bounds: CGRect = msg_send![content, bounds];
+	let flipped: bool = msg_send![content, isFlipped];
+	let frame = CGRect {
+		origin: CGPoint::new(0.0, if flipped { 0.0 } else { bottom_inset }),
+		size: CGSize::new(bounds.size.width, (bounds.size.height - bottom_inset).max(0.0)),
+	};
+	let view: *mut AnyObject = msg_send![class!(NSView), alloc];
+	let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
+	let _: () = msg_send![view, setAutoresizingMask: FOLLOW_WINDOW_SIZE];
+	let _: () = msg_send![content, addSubview: view, positioned: NS_WINDOW_BELOW, relativeTo: std::ptr::null_mut::<AnyObject>()];
+	view
+}
+
+/// Move a tab WebView into the page area view, keeping its place on screen,
+/// behind the tabs already there.
+///
+/// # Safety
+/// Both pointers must be live NSViews, accessed on the main thread.
+pub unsafe fn move_into_page_area(tab_view: *mut objc2::runtime::AnyObject, page_area: *mut objc2::runtime::AnyObject) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+	use objc2_core_foundation::CGRect;
+
+	const NS_WINDOW_BELOW: isize = -1;
+
+	let old_parent: *mut AnyObject = msg_send![tab_view, superview];
+	let frame: CGRect = msg_send![tab_view, frame];
+	let frame: CGRect = msg_send![page_area, convertRect: frame, fromView: old_parent];
+	let _: () = msg_send![page_area, addSubview: tab_view, positioned: NS_WINDOW_BELOW, relativeTo: std::ptr::null_mut::<AnyObject>()];
+	let _: () = msg_send![tab_view, setFrame: frame];
+}
+
 /// Push tab_id to front of MRU list, removing any prior occurrence.
 /// Keeps the list bounded to 64 entries (more than enough for any session).
 pub fn mru_push(mru: &mut Vec<usize>, id: usize) {

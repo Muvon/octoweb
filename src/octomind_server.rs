@@ -132,10 +132,7 @@ pub fn restart() -> anyhow::Result<Endpoint> {
 /// Stop the child in `slot`, if any, then install what `start` returns. The
 /// caller holds the `SERVER` lock: that is what orders the old child's end
 /// against the replacement's start.
-fn replace(
-	slot: &mut Option<Running>,
-	start: impl FnOnce() -> anyhow::Result<Running>,
-) -> anyhow::Result<Endpoint> {
+fn replace(slot: &mut Option<Running>, start: impl FnOnce() -> anyhow::Result<Running>) -> anyhow::Result<Endpoint> {
 	if let Some(mut running) = slot.take() {
 		tracing::info!(pid = running.child.id(), "stopping the octomind server");
 		terminate(&mut running.child);
