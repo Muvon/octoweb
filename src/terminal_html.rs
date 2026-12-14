@@ -168,9 +168,11 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   }
 
   #terms { position: relative; flex: 1 1 auto; min-height: 0; }
-  /* visibility, not display: hidden tabs keep a size, so they re-fit with the panel. */
-  .panes { position: absolute; inset: 0; display: flex; visibility: hidden; }
-  .panes.active { visibility: visible; }
+  /* visibility, not display: hidden tabs keep a size, so they fit the moment
+     they show. Moved out of the viewport as well: xterm.js stops drawing a
+     terminal only when it leaves the viewport, and a hidden one is still in it. */
+  .panes { position: absolute; inset: 0; display: flex; visibility: hidden; transform: translateX(-200%); }
+  .panes.active { visibility: visible; transform: none; }
   /* One wrapper per workspace in the strip and in the pane area; only the
      workspace on screen shows. */
   #tabs > .space { display: contents; }
@@ -325,6 +327,8 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   // keeps its slot until garbage collection, so contexts can't be recycled
   // between panes. The margin below 16 covers closed panes not yet collected.
   const MAX_WEBGL_PANES = 12;
+  // How long a pane's size must hold before its shell hears of it.
+  const RESIZE_SETTLE_MS = 60;
 
   // A pane on screen keeps a context once it has one. The DOM renderer draws
   // block/box glyphs from the font, which leaves seams between cells; WebGL
@@ -408,8 +412,14 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
       const text = term.getSelection();
       if (text) ipc({ type: 'copy_selection', text: text });
     });
-    term.onResize(function(size) {
-      ipc({ type: 'resize', id: id, cols: size.cols, rows: size.rows });
+    // Every new size makes the shell redraw its prompt, and a dragged panel
+    // edge passes through many: the shell hears only the one it settles on.
+    let resizeTimer = 0;
+    term.onResize(function() {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(function() {
+        if (panes.get(id) === p) ipc({ type: 'resize', id: id, cols: term.cols, rows: term.rows });
+      }, RESIZE_SETTLE_MS);
     });
     return p;
   }
@@ -694,8 +704,15 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     ipc({ type: 'resize_panel_end', height: Math.round(window.innerHeight) + step });
   });
 
+  // A dragged panel edge fires this many times a frame. Only the tab on
+  // screen is fitted, once per frame; showTab fits another when it shows.
+  let fitFrame = 0;
   window.addEventListener('resize', function() {
-    panes.forEach(function(p) { p.fit(); });
+    if (fitFrame) return;
+    fitFrame = requestAnimationFrame(function() {
+      fitFrame = 0;
+      if (space && space.active) refit(space.active);
+    });
   });
 
   // WebKit can drop the GPU texture behind the shared glyph atlas while the

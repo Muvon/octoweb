@@ -3515,6 +3515,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       // queue (per-session: each session has its own pending list)
       msgQueue: [],
       drainingQueue: false,
+      // Stop was pressed: when the turn ends, the queue goes out as one message.
+      mergeQueueOnStop: false,
       submitting: false,
       // input draft (per-session, isolated)
       draft: { sid, text: '', images: [], docs: [], revision: 0, reading: 0, mounted: false },
@@ -6171,7 +6173,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       s.busy = false;
       finishLiveTurn(s);
       syncFeed(s);
-      setTimeout(() => drainQueueForSession(s), 80);
+      const merge = s.mergeQueueOnStop;
+      s.mergeQueueOnStop = false;
+      setTimeout(() => drainQueueForSession(s, merge), 80);
       // A2UI: a click optimistically locks its card into "Processing…" and
       // waits for the agent's next envelope to lift it. Turn end (Done /
       // Cancelled / Error) means no envelope is coming — unlock the cards.
@@ -6702,23 +6706,35 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   function updateInputLock() {
     const lock = active && active.msgQueue.length >= MAX_QUEUE;
     inputRow.classList.toggle('locked', lock);
+    const wasLocked = input.disabled;
     input.disabled = lock;
+    // Disabling the input dropped its focus: hand it back unless something else took it.
+    if (wasLocked && !lock && document.activeElement === document.body) input.focus();
   }
 
-  function drainQueueForSession(s) {
+  // Sends the head of the queue, or with `merge` (the turn was stopped) the
+  // whole queue as one message. A slash command runs only as a message of its
+  // own, so a queue holding one still goes out one by one.
+  function drainQueueForSession(s, merge) {
     if (!s || s.busy || s.submitting || s.drainingQueue || s.msgQueue.length === 0) return;
     s.drainingQueue = true;
     try {
       // Re-check inside the serialized section: a send or A2UI action may have
       // claimed the session after the delayed drain was scheduled.
       if (s.busy || s.submitting || s.msgQueue.length === 0) return;
-      const next = s.msgQueue.shift();
+      const whole = merge && !s.msgQueue.some(entry => entry.text.startsWith('/'));
+      const taken = s.msgQueue.splice(0, whole ? s.msgQueue.length : 1);
+      const next = {
+        text: taken.map(entry => entry.text).filter(Boolean).join('\n\n'),
+        images: taken.flatMap(entry => entry.images),
+        docs: taken.flatMap(entry => entry.docs),
+      };
       if (active === s) {
         renderQueue();
         updateInputLock();
       }
       if (!dispatchPromptForSession(s, next.text, next.images, next.docs)) {
-        s.msgQueue.unshift(next);
+        s.msgQueue.unshift(...taken);
         if (active === s) {
           renderQueue();
           updateInputLock();
@@ -7010,6 +7026,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   function stop() {
     if (!active) return;
+    active.mergeQueueOnStop = true;
     window.ipc.postMessage(JSON.stringify({ type: 'acp_cancel', session_id: active.sid }));
     // Don't optimistically clear busy/spinner here — the agent will emit
     // Cancelled which routes through __setThinking(sid, false) and clears
@@ -7059,6 +7076,18 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return;
     }
     if (cycleSession(e.shiftKey)) e.preventDefault();
+  });
+  // Ctrl+Enter sends everything waiting now: the draft joins the queue, the
+  // running turn stops, and the queue goes out as one message. With no turn
+  // running it sends like Enter. On the document: a full queue disables the input.
+  document.addEventListener('keydown', async e => {
+    if (e.key !== 'Enter' || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
+    if (e.target && e.target.closest && e.target.closest('.a2ui-body, #session-create-panel, .session-rename')) return;
+    e.preventDefault();
+    const s = active;
+    if (!s) return;
+    await send();
+    if (active === s && s.busy && s.msgQueue.length) stop();
   });
   input.addEventListener('keydown', e => {
     if (_ph.isInSearchMode()) return;
