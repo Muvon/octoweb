@@ -410,6 +410,10 @@ fn query_len(s: &[u8]) -> Option<usize> {
 				(b'p', b"$") => true,
 				// Terminal name and version (XTVERSION).
 				(b'q', b"") => matches!(params, b">" | b">0"),
+				// Window and cell size reports (XTWINOPS), which the image addon answers.
+				(b't', b"") => matches!(params, b"14" | b"16" | b"18"),
+				// Sixel colour count and geometry (XTSMGRAPHICS).
+				(b'S', b"") => params.starts_with(b"?"),
 				_ => false,
 			};
 			query.then_some(inter_end + 1)
@@ -426,6 +430,12 @@ fn query_len(s: &[u8]) -> Option<usize> {
 			let number = body.split(|&b| b == b';').next()?;
 			let colour = number == b"4" || matches!(number, [b'1', d] if d.is_ascii_digit());
 			(colour && body.ends_with(b";?")).then_some(end)
+		}
+		// Kitty graphics (APC G up to ST): the terminal answers any of its
+		// commands, a picture's included, so replays show none of them.
+		b'_' if s.get(2) == Some(&b'G') => {
+			let st = s[2..].windows(2).position(|w| w == b"\x1b\\")?;
+			Some(2 + st + 2)
 		}
 		// DCS up to ST: setting (DECRQSS) and capability (XTGETTCAP) requests.
 		b'P' if s[2..].starts_with(b"$q") || s[2..].starts_with(b"+q") => {
@@ -768,7 +778,7 @@ mod tests {
 		let saved = b"diff\x1b]2;git diff\x07\x1b]1;git\x07\x1b]10;?\x07\x1b]11;?\x07\x1b[c\x1b=\r";
 		assert_eq!(without_queries(saved), b"diff\x1b]2;git diff\x07\x1b]1;git\x07\x1b=\r");
 
-		let queries: [&[u8]; 12] = [
+		let queries: [&[u8]; 16] = [
 			b"\x1b[c",
 			b"\x1b[0c",
 			b"\x1b[>c",
@@ -781,6 +791,10 @@ mod tests {
 			b"\x1b]4;1;?\x07",
 			b"\x1bP$qm\x1b\\",
 			b"\x1bP+q544e\x1b\\",
+			b"\x1b[14t",
+			b"\x1b[18t",
+			b"\x1b[?1;1;0S",
+			b"\x1b_Ga=T,f=100,i=7;AAAA\x1b\\",
 		];
 		for q in queries {
 			assert_eq!(without_queries(&[b"a", q, b"b"].concat()), b"ab", "{q:?}");
@@ -790,6 +804,10 @@ mod tests {
 		// setting (not asking for) a colour.
 		let output = b"\x1b[31mred\x1b[0m\x1b[2;5H\x1b[?1049h\x1b]2;title\x07\x1b]11;#ffffff\x07\x1b[?1;2c";
 		assert_eq!(without_queries(output), output);
+
+		// Pictures nobody answers stay (sixel, iTerm), and so do a scroll and a resize.
+		let drawn = b"\x1bPq#0~~\x1b\\\x1b]1337;File=inline=1:AAAA\x07\x1b[2S\x1b[8;24;80t";
+		assert_eq!(without_queries(drawn), drawn);
 	}
 
 	#[test]

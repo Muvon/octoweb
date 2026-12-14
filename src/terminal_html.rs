@@ -25,6 +25,7 @@ const FIT_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-fit.min.js");
 const WEB_LINKS_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-web-links.min.js");
 const WEBGL_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-webgl.min.js");
 const UNICODE11_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-unicode11.min.js");
+const IMAGE_ADDON_JS: &str = include_str!("../assets/lib/xterm-addon-image.min.js");
 
 /// `keybindings_json` is `Keymap::ui_json`, for the controls' shortcut titles.
 /// `shell_theme_json` is `terminal::shell_theme`, or `null` to use only the
@@ -227,6 +228,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
 <script>/*@@WEB_LINKS_ADDON_JS@@*/</script>
 <script>/*@@WEBGL_ADDON_JS@@*/</script>
 <script>/*@@UNICODE11_ADDON_JS@@*/</script>
+<script>/*@@IMAGE_ADDON_JS@@*/</script>
 <script>
 (function() {
   const panel = document.getElementById('panel');
@@ -391,6 +393,8 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     // Default width tables are Unicode 6: emoji count as one cell and overflow.
     term.loadAddon(new Unicode11Addon.Unicode11Addon());
     term.unicode.activeVersion = '11';
+    // Pictures a program prints: sixel, iTerm's inline images, Kitty graphics.
+    term.loadAddon(new ImageAddon.ImageAddon());
 
     el.addEventListener('focusin', function() { focusPane(p); });
     term.onTitleChange(function(title) {
@@ -927,4 +931,5 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
         .replace("/*@@WEB_LINKS_ADDON_JS@@*/", WEB_LINKS_ADDON_JS)
         .replace("/*@@WEBGL_ADDON_JS@@*/", WEBGL_ADDON_JS)
         .replace("/*@@UNICODE11_ADDON_JS@@*/", UNICODE11_ADDON_JS)
+        .replace("/*@@IMAGE_ADDON_JS@@*/", IMAGE_ADDON_JS)
 }
