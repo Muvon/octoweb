@@ -661,7 +661,10 @@ mod tests {
 
 	#[test]
 	fn notes_of_a_new_task_are_indented_under_it() {
-		let entry = with_notes("- [ ] Ship", "\nCheck [keys](https://e.x)\n\n- [ ] log [a]\n## not a day\n");
+		let entry = with_notes(
+			"- [ ] Ship",
+			"\nCheck [keys](https://e.x)\n\n- [ ] log [a]\n## not a day\n",
+		);
 		assert_eq!(
 			entry,
 			"- [ ] Ship\n  Check keys(https://e.x)\n\n  - [ ] log a\n  ## not a day"

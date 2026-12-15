@@ -130,7 +130,7 @@ pub enum McpCommand {
 		expect: Option<String>,
 		/// Skip the synthetic paste / editing-command attempts and go straight
 		/// to trusted native keystrokes.
-		keys_only: bool,
+		mode: crate::dom_actions::TypeMode,
 		response: oneshot::Sender<Result<String, String>>,
 	},
 	/// Navigate back in browser history — Ok carries where the tab settled
@@ -854,7 +854,7 @@ pub struct TypeRequest {
 	#[schemars(description = "Text to set. Replaces the existing value — does not append.")]
 	pub text: String,
 	#[schemars(
-		description = "Use 'auto' (default) for normal text entry or 'keys' for editors that require native keystrokes or typing shortcuts."
+		description = "'auto' (default) types one line of up to 300 characters key by key at a person's pace, about 10 characters a second, and pastes longer or multi-line text. 'keys' sends native keystrokes at full speed, newlines as Enter."
 	)]
 	pub mode: Option<String>,
 	#[schemars(
@@ -1824,12 +1824,13 @@ impl McpServer {
 	}
 
 	#[tool(
-		description = "Replace the text in an input, textarea or contenteditable editor. Does not append or submit. Check readback warnings before submitting; if typing is still in progress, re-read rather than retype. Use browser_press_key for individual keys."
+		description = "Replace the text in an input, textarea or contenteditable editor. Short text is typed key by key as a person would, so suggestions and input masks react; longer text is pasted. Does not append or submit. Check readback warnings before submitting; if typing is still in progress, re-read rather than retype. Use browser_press_key for individual keys."
 	)]
 	async fn browser_type(&self, Parameters(req): Parameters<TypeRequest>) -> Result<CallToolResult, McpError> {
-		let keys_only = match req.mode.as_deref().unwrap_or("auto") {
-			"auto" => false,
-			"keys" => true,
+		use crate::dom_actions::{auto_mode, type_watchdog_ms, TypeMode};
+		let mode = match req.mode.as_deref().unwrap_or("auto") {
+			"auto" => auto_mode(&req.text),
+			"keys" => TypeMode::Keys,
 			other => {
 				return Ok(err_result(format!(
 					"mode must be \"auto\" or \"keys\", got \"{other}\""
@@ -1837,7 +1838,7 @@ impl McpServer {
 			}
 		};
 		// Keystrokes take time per character, so a long text gets a longer wait.
-		let watchdog_ms = crate::dom_actions::type_watchdog_ms(req.text.chars().count());
+		let watchdog_ms = type_watchdog_ms(req.text.chars().count(), mode);
 		let timeout = COMMAND_TIMEOUT.max(std::time::Duration::from_millis(watchdog_ms + WATCHDOG_HEADROOM_MS));
 		let summary = browser_try!(
 			self.send_command_within(timeout, |tx| McpCommand::Type {
@@ -1845,7 +1846,7 @@ impl McpServer {
 				selector: req.selector.clone(),
 				text: req.text,
 				expect: req.expect.clone(),
-				keys_only,
+				mode,
 				response: tx,
 			})
 			.await?
@@ -1870,13 +1871,16 @@ impl McpServer {
 		let mut aborted = false;
 		let last_idx = req.fields.len() - 1;
 		for (idx, f) in req.fields.iter().enumerate() {
+			let mode = crate::dom_actions::auto_mode(&f.value);
+			let watchdog_ms = crate::dom_actions::type_watchdog_ms(f.value.chars().count(), mode);
+			let timeout = COMMAND_TIMEOUT.max(std::time::Duration::from_millis(watchdog_ms + WATCHDOG_HEADROOM_MS));
 			let r = self
-				.send_command(|tx| McpCommand::Type {
+				.send_command_within(timeout, |tx| McpCommand::Type {
 					tab_id: req.tab_id,
 					selector: f.selector.clone(),
 					text: f.value.clone(),
 					expect: None,
-					keys_only: false,
+					mode,
 					response: tx,
 				})
 				.await?;
@@ -1886,7 +1890,7 @@ impl McpServer {
 				// claim-instead-of-observation this tool surface is being cured
 				// of — and it is the shape that hid a value the page threw away.
 				Ok(effect) => {
-					let stuck = !effect.contains("TEXT DID NOT");
+					let stuck = !effect.contains("TEXT DID NOT") && !effect.contains("STILL TYPING");
 					if stuck {
 						filled += 1;
 					}

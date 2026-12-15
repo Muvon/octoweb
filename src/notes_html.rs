@@ -1394,7 +1394,10 @@ mod tests {
 		// Undated tasks stay in an open task's notes; dated ones, and those
 		// under a done task, get a row (VIEW-10).
 		assert_eq!(page["rows"], serde_json::json!(["a", "d", "f"]));
-		assert_eq!(page["counts"], serde_json::json!(["1/3", "0/1", "0/0", "0/0", "0/1", "0/0"]));
+		assert_eq!(
+			page["counts"],
+			serde_json::json!(["1/3", "0/1", "0/0", "0/0", "0/1", "0/0"])
+		);
 		assert_eq!(
 			page["enter"],
 			serde_json::json!([

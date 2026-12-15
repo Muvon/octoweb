@@ -334,15 +334,20 @@ pub fn press_key(wk: *mut AnyObject, key: &KeyInfo, modifiers: &[String]) {
 /// ponytail: synchronous; chunk across event-loop ticks if long articles stall the UI.
 pub fn type_text(wk: *mut AnyObject, text: &str) {
 	for ch in text.chars() {
-		let key = match ch {
-			'\r' => continue,
-			'\n' => key_info("Enter"),
-			'\t' => key_info("Tab"),
-			c => key_info(c.encode_utf8(&mut [0; 4])),
-		};
-		if let Some(key) = key {
-			press_key(wk, &key, &[]);
-		}
+		type_char(wk, ch);
+	}
+}
+
+/// One character of [`type_text`].
+pub fn type_char(wk: *mut AnyObject, ch: char) {
+	let key = match ch {
+		'\r' => return,
+		'\n' => key_info("Enter"),
+		'\t' => key_info("Tab"),
+		c => key_info(c.encode_utf8(&mut [0; 4])),
+	};
+	if let Some(key) = key {
+		press_key(wk, &key, &[]);
 	}
 }
 

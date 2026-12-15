@@ -109,7 +109,14 @@ HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CO
 | Tasks (workspace notes; never ticks or deletes) | `tasks_list`, `tasks_add` |
 | Sidebar UI | `render_ui` (A2UI surface; blocks until the user answers) |
 
-Interactions run through an actionability harness (`dom_actions.rs`): resolve with retry, bounding-box stability, occlusion detection, pointer+mouse event sequences. Async scripts evaluate via `callAsyncJavaScript` (`async_eval.rs`) so Promises are actually awaited. End-to-end suite: `test_mcp.py` + `tests/fixtures/` (28 tests against a live instance).
+Interactions run through an actionability harness (`dom_actions.rs`): resolve with retry, bounding-box stability, occlusion detection, then trusted native events (`native_input.rs`). Async scripts evaluate via `callAsyncJavaScript` (`async_eval.rs`) so Promises are actually awaited. End-to-end suite: `test_mcp.py` + `tests/fixtures/` (28 tests against a live instance).
+
+**Typing (`dom_actions::TypeMode`):** the assistant uses a site the way its user does, so `browser_type` and
+`browser_fill_form` type key by key with trusted events at 500–700 characters a minute, and suggestions, input masks and
+as-you-type checks run. Keep these rules:
+- A field with line breaks, tabs or more than 300 characters is filled at once: a typed Enter could submit or send too early
+- Focus is checked before every key (`type_paced` in `main.rs`): typing stops and says so rather than land in another field
+- Known gaps: scrolling sends no wheel events, and `<select>` values are set by script
 
 **Architecture:**
 - `McpServer` tool handlers → `McpCommand` enum → `mpsc` channel → main event loop

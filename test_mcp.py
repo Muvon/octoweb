@@ -806,6 +806,45 @@ def type_textarea():
 
 
 @test
+def type_is_paced_like_a_person():
+    """Short text arrives as trusted keystrokes, unevenly spaced, at 500-700 a minute; several lines do not."""
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "window.__k = []; document.getElementById('ta').addEventListener('keydown', "
+                     "function (e) { window.__k.push([e.isTrusted, performance.now()]); }); 1")
+        words = "Typed at a person's own pace."
+        text = tool_text("browser_type", {"tab_id": tab, "selector": "#ta", "text": words}, timeout=30)
+        expect("DID NOT" not in text and "stopped" not in text, f"paced typing failed: {text!r}")
+        expect(words in exec_js(tab, "document.getElementById('ta').value"), "the text did not land whole")
+        keys = json.loads(json.loads(exec_js(tab, "JSON.stringify(window.__k)")))
+        expect(len(keys) == len(words) and all(k[0] for k in keys), f"one trusted keydown per character: {keys}")
+        gaps = [b[1] - a[1] for a, b in zip(keys, keys[1:])]
+        cpm = 60000 * len(gaps) / sum(gaps)
+        # Page timers and the machine's load move each key a little.
+        expect(400 < cpm < 800, f"typed at {cpm:.0f} characters a minute")
+        expect(max(gaps) - min(gaps) > 10, f"the gaps are all alike: {gaps}")
+        tool_text("browser_type", {"tab_id": tab, "selector": "#ta", "text": "two\nlines"})
+        count = exec_js(tab, "window.__k.length")
+        expect(count.strip('"') == str(len(words)), f"a line break was typed: {count}")
+
+
+@test
+def paced_typing_follows_code_boxes_and_stops_when_focus_leaves():
+    """One-character code boxes hand over to the next; a focus jump elsewhere stops the typing and says so."""
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "document.body.innerHTML = '<input id=a maxlength=1><input id=b maxlength=1><input id=c maxlength=1>"
+                     "<input id=name><input id=other>'; ['a', 'b'].forEach(function (id, i) { "
+                     "document.getElementById(id).addEventListener('input', function () { "
+                     "document.getElementById('bc'[i]).focus(); }); }); "
+                     "document.getElementById('name').addEventListener('input', function (e) { "
+                     "if (e.target.value.length === 5) document.getElementById('other').focus(); }); 1")
+        text = tool_text("browser_type", {"tab_id": tab, "selector": "#a", "text": "123"})
+        code = exec_js(tab, "['a', 'b', 'c'].map(function (id) { return document.getElementById(id).value; }).join('')")
+        expect("123" in code and "DID NOT" not in text, f"code boxes hold {code!r}: {text!r}")
+        text = tool_text("browser_type", {"tab_id": tab, "selector": "#name", "text": "Ada Lovelace"})
+        expect("stopped" in text and "focus moved" in text, f"a focus jump must be reported: {text!r}")
+
+
+@test
 def type_react_controlled():
     """Typed text must survive a controlled input that re-renders from state."""
     with fixture_tab("controlled_input.html") as tab:

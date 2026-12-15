@@ -7269,7 +7269,7 @@ fn main() {
                             let _ = response.send(Err("No active tab".to_string()));
                         }
                     }
-                    McpCommand::Type { tab_id, selector, text, expect, keys_only, response } => {
+                    McpCommand::Type { tab_id, selector, text, expect, mode, response } => {
                         let target_id = tab_id.or(Some(mcp_default_tab));
                         if let Some(id) = target_id {
                             if selector.trim().is_empty() {
@@ -7278,8 +7278,8 @@ fn main() {
                             }
                             let _ = mcp_ensure_tab!(ws_idx, id);
                             if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
-                                let script = dom_actions::type_script(&selector, &text, expect.as_deref(), keys_only);
-                                let watchdog_ms = dom_actions::type_watchdog_ms(text.chars().count());
+                                let script = dom_actions::type_script(&selector, &text, expect.as_deref(), mode);
+                                let watchdog_ms = dom_actions::type_watchdog_ms(text.chars().count(), mode);
                                 let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
                                 let response_cb = response.clone();
                                 let sel_for_err = selector.clone();
@@ -7313,6 +7313,29 @@ fn main() {
                                             format!("Typed into {sel_for_err} with native keystrokes"),
                                             expect.clone(),
                                             |ptr| native_input::type_text(ptr, &text),
+                                        );
+                                        return;
+                                    }
+                                    // 'typed:<run>': focused and cleared, to be typed at a pace.
+                                    if let Some(run) = inner.strip_prefix("typed:").and_then(|id| id.parse().ok()) {
+                                        let keys: Vec<char> = text.chars().collect();
+                                        type_paced(
+                                            std::rc::Rc::new(PacedTyping {
+                                                wk: wk.clone(),
+                                                ctx: NativeActionCtx {
+                                                    tab_id: id,
+                                                    gen0,
+                                                    response: response_cb.clone(),
+                                                    proxy: proxy_cb.clone(),
+                                                },
+                                                run,
+                                                target: sel_for_err.clone(),
+                                                expect: expect.clone(),
+                                                due: dom_actions::typing_schedule(keys.len()),
+                                                keys,
+                                                start: std::time::Instant::now(),
+                                            }),
+                                            0,
                                         );
                                         return;
                                     }
@@ -15048,6 +15071,61 @@ fn finish_native_action<T: objc2::Message + 'static>(
 	});
 }
 
+/// A `browser_type` being typed at a pace (`dom_actions::TypeMode::Paced`).
+struct PacedTyping<T> {
+	wk: objc2::rc::Retained<T>,
+	ctx: NativeActionCtx,
+	/// Which run of the page's `__octoweb_typing` this is.
+	run: u64,
+	target: String,
+	expect: Option<String>,
+	keys: Vec<char>,
+	/// When each key is due, in ms after `start`.
+	due: Vec<u64>,
+	start: std::time::Instant,
+}
+
+/// Type `t` from key `at` on, one page round trip per key: the page waits out
+/// the gap and confirms the field still has the keyboard, so nothing lands in
+/// a field the user or the page moved to. Keys that fell behind (timers of a
+/// hidden page are throttled) go out together, which keeps the overall speed.
+fn type_paced<T: objc2::Message + 'static>(t: std::rc::Rc<PacedTyping<T>>, at: usize) {
+	// The watchdog answered already: the caller believes typing is over.
+	if t.ctx.response.lock().unwrap().is_none() {
+		return;
+	}
+	let Some(&due) = t.due.get(at) else {
+		let verb = format!("Typed into {}", t.target);
+		return finish_native_action(t.wk.clone(), &t.ctx, verb, t.expect.clone(), |_| {});
+	};
+	let elapsed = |t: &PacedTyping<T>| t.start.elapsed().as_millis() as u64;
+	let script = dom_actions::typing_step_script(t.run, due.saturating_sub(elapsed(&t)));
+	let ptr = objc2::rc::Retained::as_ptr(&t.wk) as *mut objc2::runtime::AnyObject;
+	async_eval::eval_async_expr_ptr(ptr, &script, move |res| {
+		// An error means a navigation tore the page down mid-text.
+		let state = res
+			.ok()
+			.and_then(|v| serde_json::from_str::<String>(&v).ok())
+			.unwrap_or_else(|| "the page changed".to_string());
+		if state != "ok" {
+			let verb = format!(
+				"Typed {at} of {} characters into {}, then stopped: {state}",
+				t.keys.len(),
+				t.target
+			);
+			return finish_native_action(t.wk.clone(), &t.ctx, verb, t.expect.clone(), |_| {});
+		}
+		let ptr = objc2::rc::Retained::as_ptr(&t.wk) as *mut objc2::runtime::AnyObject;
+		native_input::type_char(ptr, t.keys[at]);
+		let mut next = at + 1;
+		while t.due.get(next).is_some_and(|due| *due <= elapsed(&t)) {
+			native_input::type_char(ptr, t.keys[next]);
+			next += 1;
+		}
+		type_paced(t.clone(), next);
+	});
+}
+
 /// Ceiling on answering a settled navigation. The readiness probe stops itself
 /// at 8 s; this only fires when a further navigation dropped its callback.
 const SETTLE_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(10);
@@ -16080,12 +16158,20 @@ mod chrome_js_syntax_tests {
 			("dismiss_overlay", d::dismiss_overlay_script()),
 			("effect_plain", d::effect_script(None)),
 			("effect_expect", d::effect_script(Some("text:Saved"))),
-			("type_plain", d::type_script("@3", "hello world", None, false)),
+			(
+				"type_plain",
+				d::type_script("@3", "hello world", None, d::TypeMode::Paste),
+			),
+			(
+				"type_paced",
+				d::type_script("@3", "hello world", None, d::TypeMode::Paced),
+			),
+			("typing_step", d::typing_step_script(1, 90)),
 			(
 				"type_long",
-				d::type_script("#c", &"x".repeat(120), Some("text:Posted"), false),
+				d::type_script("#c", &"x".repeat(120), Some("text:Posted"), d::TypeMode::Paste),
 			),
-			("type_keys_only", d::type_script("@4", "abc", None, true)),
+			("type_keys_only", d::type_script("@4", "abc", None, d::TypeMode::Keys)),
 			("select_option", d::select_option_script("@5", "v", None)),
 			("scroll", d::scroll_script("@6", "down", Some(200))),
 		];

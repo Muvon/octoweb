@@ -17,9 +17,9 @@
 //!    so the AI knows *what* to dismiss.
 //! 4. **Act**. Pointer and key actions do NOT dispatch synthetic events any
 //!    more: the harness only *locates* the target (top-document CSS px) and
-//!    Rust delivers a trusted native event (native_input.rs). Value-setting
-//!    actions (type / select_option) still act in JS — they need direct model
-//!    access, not trust.
+//!    Rust delivers a trusted native event (native_input.rs). Typing does
+//!    the same for short single-line text (`TypeMode::Paced`); longer text
+//!    and `select_option` set the value in JS.
 //! 5. **Effect capture**. Before acting, `__pre()` records URL, title,
 //!    focus, dialogs and network position and starts a MutationObserver.
 //!    After the action settles, `diff()` reports what changed — the AI gets
@@ -69,9 +69,86 @@ pub fn key_wait_ms(chars: usize) -> u64 {
 }
 
 /// Watchdog for a `browser_type` of `chars` characters: the action watchdog
-/// plus the keystroke wait.
-pub fn type_watchdog_ms(chars: usize) -> u64 {
-	WATCHDOG_MS + key_wait_ms(chars)
+/// plus the keystroke wait, and the typing itself at its slowest pace.
+pub fn type_watchdog_ms(chars: usize, mode: TypeMode) -> u64 {
+	let typing = match mode {
+		TypeMode::Paced => (chars as f64 * 60_000.0 / TYPE_CPM_MIN) as u64,
+		TypeMode::Paste | TypeMode::Keys => 0,
+	};
+	WATCHDOG_MS + key_wait_ms(chars) + typing
+}
+
+/// How `browser_type` enters text.
+///
+/// The assistant should use a site the way its user does. A value set by
+/// script fires one `input` event and no key events, so whatever a site does
+/// while someone types never ran. The uneven pace is a typist's rhythm, not a
+/// way past bot checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeMode {
+	/// Trusted keystrokes at a typist's pace, so the page's own typing
+	/// behaviour runs: suggestions, masks, as-you-type checks.
+	Paced,
+	/// The whole text at once, as a paste.
+	Paste,
+	/// Trusted keystrokes as fast as the page takes them.
+	Keys,
+}
+
+/// Pace of [`TypeMode::Paced`], in characters per minute: each text gets a
+/// speed in this range.
+const TYPE_CPM_MIN: f64 = 500.0;
+const TYPE_CPM_MAX: f64 = 700.0;
+
+/// How far one keystroke's gap strays from the text's speed, either way.
+const TYPE_JITTER: f64 = 0.35;
+
+/// Longest text typed at a pace (about half a minute). Past it a person
+/// pastes too, and the caller would be left waiting.
+const PACED_MAX_CHARS: usize = 300;
+
+/// The mode `text` is entered with when the caller names none. A line break is
+/// never typed: Enter submits a field and sends in most chat boxes; Tab would
+/// leave the field.
+pub fn auto_mode(text: &str) -> TypeMode {
+	if text.chars().count() <= PACED_MAX_CHARS && !text.chars().any(char::is_control) {
+		TypeMode::Paced
+	} else {
+		TypeMode::Paste
+	}
+}
+
+/// When each of `chars` keystrokes is due, in ms from the start. The gaps are
+/// uneven, but the whole text takes exactly what its speed says, however short.
+pub fn typing_schedule(chars: usize) -> Vec<u64> {
+	let cpm = TYPE_CPM_MIN + (TYPE_CPM_MAX - TYPE_CPM_MIN) * random();
+	let gaps: Vec<f64> = (0..chars)
+		.map(|_| 1.0 - TYPE_JITTER + 2.0 * TYPE_JITTER * random())
+		.collect();
+	let scale = chars as f64 * 60_000.0 / cpm / gaps.iter().sum::<f64>();
+	let mut at = 0.0;
+	gaps.iter()
+		.map(|gap| {
+			at += gap * scale;
+			at.ceil() as u64
+		})
+		.collect()
+}
+
+/// 0.0 to 1.0, from std's randomly seeded hasher: typing rhythm needs no more.
+fn random() -> f64 {
+	use std::hash::{BuildHasher, Hasher};
+	let bits = std::collections::hash_map::RandomState::new().build_hasher().finish();
+	bits as f64 / u64::MAX as f64
+}
+
+/// Before each paced keystroke: wait `wait_ms`, then say whether run `id`
+/// still has the keyboard — `'ok'`, or why not.
+pub fn typing_step_script(id: u64, wait_ms: u64) -> String {
+	format!(
+		"new Promise(function(r){{ setTimeout(function(){{ var t = window.__octoweb_typing; \
+		 r(!t ? 'the page changed' : t.id !== {id} ? 'another action started typing' : t.check()); }}, {wait_ms}); }})"
+	)
 }
 
 /// Effect-capture helpers, shared by the harness and the standalone effect
@@ -630,8 +707,13 @@ pub fn effect_script(expect: Option<&str>) -> String {
     )
 }
 
-pub fn type_script(selector: &str, text: &str, expect: Option<&str>, keys_only: bool) -> String {
-	// Two paths, both replace (don't append) per the tool contract:
+pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeMode) -> String {
+	// `Paced` aims as below, then resolves `'typed:<run>'`: Rust sends the
+	// text key by key, asking `__octoweb_typing.check()` before each whether
+	// the field still has the keyboard. A field that cannot be typed into that
+	// way (a date picker, one that refuses focus) takes the paste paths.
+	//
+	// Otherwise two paths, both replace (don't append) per the tool contract:
 	//
 	//  - contenteditable → a fallback chain, because no single primitive works
 	//    across editors AND background tabs:
@@ -664,14 +746,42 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, keys_only: 
 	//  - <input>/<textarea> → set value via the prototype setter (bypasses
 	//    React's controlled-input cache) and fire input+change.
 	//
-	// `keys_only` skips the paste/command attempts: aim the same way, then
+	// `Keys` skips the paste/command attempts: aim the same way, then
 	// `'keys'` — keystrokes typed over a selection replace it natively.
 	//
 	// Value setter must come from the element's own interface AND window
 	// (iframe elements have their own constructors); WebKit brand-checks
 	// prototype setters, so HTMLInputElement's setter throws on <textarea>.
 	let act = r#"
-    var TXT = __TXT__, KEYS_ONLY = __KEYS_ONLY__;
+    var TXT = __TXT__, KEYS_ONLY = __KEYS_ONLY__, PACED = __PACED__;
+    var advanced = false;
+    // Does `n` have the keyboard, in its own root and every frame above it?
+    function holds(n) {
+      var a = n.getRootNode().activeElement;
+      if (!a || (a !== n && !n.contains(a))) return false;
+      for (var w = n.ownerDocument.defaultView; w && w !== window; w = w.parent) {
+        var f = w.frameElement;
+        if (!f || f.getRootNode().activeElement !== f) return false;
+      }
+      return true;
+    }
+    function armPaced(field) {
+      var id = window.__octoweb_typing_run = (window.__octoweb_typing_run || 0) + 1;
+      window.__octoweb_typing = { id: id, check: function () {
+        if (field.isConnected && holds(field)) return 'ok';
+        // A full one-character box hands over to the next: code entry fields.
+        var a = field.isConnected ? field.getRootNode().activeElement : null;
+        if (a && a.tagName === 'INPUT' && field.maxLength > 0 && field.value.length >= field.maxLength) {
+          field = a; advanced = true;
+          return 'ok';
+        }
+        // The rest is not coming: the readback must not wait for it.
+        if (window.__octoweb_keys) window.__octoweb_keys.want = 0;
+        return field.isConnected ? 'the keyboard focus moved to another element' : 'the field was removed from the page';
+      } };
+      armKeys();
+      return 'typed:' + id;
+    }
     // One keyup per character Rust is about to send — `\r` is the only one it
     // drops; Array.from counts code points, as Rust's chars() does. Absolute
     // target, not a reset, so a stray keyup cannot uncount it.
@@ -783,6 +893,10 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, keys_only: 
         return __done('true');
       }
       if (KEYS_ONLY) return cut(function () { aim(); armKeys(); armVerify(); __resolve('keys'); });
+      if (PACED) {
+        if (!holds(host)) { try { host.focus(); } catch (e) {} }
+        if (holds(host)) return cut(function () { aim(); armVerify(); __resolve(armPaced(host)); });
+      }
       cut(function () {
         var orig = norm(host.textContent), before = orig.length, mutated = 0, mo = null;
         try {
@@ -839,7 +953,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, keys_only: 
         var now = live ? String(el.value == null ? '' : el.value) : '';
         var k = window.__octoweb_keys;
         return {
-          ok: live && now === TXT,
+          ok: live && (now === TXT || advanced),
           connected: live,
           got: now.substring(0, 60),
           len: now.length,
@@ -856,13 +970,23 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, keys_only: 
       armFieldVerify();
       return __resolve('keys');
     }
+    var typable = el.tagName === 'TEXTAREA' || /^(text|search|email|url|tel|password|number)$/.test(el.type);
+    if (PACED && TXT !== '' && typable && holds(el)) {
+      if (el.value !== '') {
+        if (setter) setter.call(el, ''); else el.value = '';
+        fire(el, new IE('input', { bubbles: true, composed: true, inputType: 'deleteContentBackward' }));
+      }
+      armFieldVerify();
+      return __resolve(armPaced(el));
+    }
     if (setter) setter.call(el, TXT); else el.value = TXT;
     fire(el, new IE('input', { bubbles: true, composed: true, inputType: 'insertReplacementText', data: TXT }));
     fire(el, new Event('change', { bubbles: true }));
     armFieldVerify();
     __done('true');
 "#
-    .replace("__KEYS_ONLY__", if keys_only { "true" } else { "false" })
+    .replace("__KEYS_ONLY__", if mode == TypeMode::Keys { "true" } else { "false" })
+    .replace("__PACED__", if mode == TypeMode::Paced { "true" } else { "false" })
     .replace("__KEY_WAIT__", &key_wait_ms(text.chars().count()).to_string())
     // Last: the text itself may contain a placeholder's name.
     .replace("__TXT__", &json(text));
@@ -930,12 +1054,41 @@ mod tests {
 		// LinkedIn's measured pace, ~4 ms per key, fits a 20 000-char article.
 		let article = 20_000;
 		assert!(key_wait_ms(article) >= article as u64 * 4);
-		assert!(type_watchdog_ms(article) > key_wait_ms(article) + SETTLE_MS);
+		assert!(type_watchdog_ms(article, TypeMode::Keys) > key_wait_ms(article) + SETTLE_MS);
+	}
+
+	#[test]
+	fn paced_typing_keeps_a_typists_speed_with_uneven_gaps() {
+		assert!(typing_schedule(0).is_empty());
+		for chars in [1, 2, 5, 40, PACED_MAX_CHARS].repeat(50) {
+			let due = typing_schedule(chars);
+			assert_eq!(due.len(), chars);
+			let took = due[chars - 1];
+			// A millisecond of rounding at the slow end.
+			let cpm = chars as f64 * 60_000.0 / took as f64;
+			assert!((495.0..=700.0).contains(&cpm), "{chars} characters at {cpm} a minute");
+			assert!(type_watchdog_ms(chars, TypeMode::Paced) > took + WATCHDOG_MS);
+			let gaps: Vec<u64> = due.windows(2).map(|w| w[1] - w[0]).collect();
+			assert!(
+				chars < 40 || gaps.iter().any(|g| *g != gaps[0]),
+				"every gap is the same"
+			);
+		}
+	}
+
+	#[test]
+	fn only_short_single_line_text_is_paced() {
+		assert_eq!(auto_mode("Ada Lovelace"), TypeMode::Paced);
+		assert_eq!(auto_mode(&"x".repeat(PACED_MAX_CHARS)), TypeMode::Paced);
+		assert_eq!(auto_mode(&"x".repeat(PACED_MAX_CHARS + 1)), TypeMode::Paste);
+		// Enter would submit or send, Tab would leave the field.
+		assert_eq!(auto_mode("hi\nthere"), TypeMode::Paste);
+		assert_eq!(auto_mode("a\tb"), TypeMode::Paste);
 	}
 
 	#[test]
 	fn type_script_budgets_its_own_text_and_keeps_placeholders_in_text() {
-		let s = type_script("#e", "__KEY_WAIT__ é", None, true);
+		let s = type_script("#e", "__KEY_WAIT__ é", None, TypeMode::Keys);
 		assert!(s.contains("k.wait = 3000;"), "budget not substituted");
 		assert!(s.contains("\"__KEY_WAIT__ é\""), "text was rewritten by a placeholder");
 	}
@@ -964,9 +1117,10 @@ mod tests {
 			hover_locate_script("#a"),
 			key_focus_script(None),
 			key_focus_script(Some("@2")),
-			type_script("#t", "he\"llo", None, false),
-			type_script("#t", "x", Some("text:Saved"), false),
-			type_script("#t", "a\nb", None, true),
+			type_script("#t", "he\"llo", None, TypeMode::Paced),
+			type_script("#t", "x", Some("text:Saved"), TypeMode::Paste),
+			type_script("#t", "a\nb", None, TypeMode::Keys),
+			typing_step_script(1, 90),
 			select_option_script("#s", "v", None),
 			scroll_script("#c", "down", Some(10)),
 			effect_script(None),

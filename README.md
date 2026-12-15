@@ -195,7 +195,7 @@ Claude Desktop / octomind / any MCP client
 | `browser_get_page_content` | Get page text content (innerText) — first 20 000 characters by default, with the total and a resume `offset` |
 | `browser_execute_js` | Run JavaScript in the page (Promises are awaited) |
 | `browser_click` | Click an element — auto-retries until present, stable, and unobstructed; reports what covers it |
-| `browser_type` | Set an input/textarea/contenteditable value (React-safe) |
+| `browser_type` | Replace the text of an input, textarea or rich editor. One line of up to 300 characters is typed key by key at 500–700 characters a minute; longer text is pasted |
 | `browser_fill_form` | Fill several fields — and optionally submit — in one call |
 | `browser_dismiss_overlay` | Dismiss cookie/consent overlays — prefers Reject/Decline, never auto-accepts |
 | `browser_hover` | Hover with full pointer + mouse event sequence |
