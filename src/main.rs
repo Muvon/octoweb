@@ -7469,7 +7469,7 @@ fn main() {
                                         .collect();
                                     serde_json::to_string_pretty(&tasks).unwrap_or_default()
                                 }),
-                            mcp::TasksRequest::Add { text, due } => {
+                            mcp::TasksRequest::Add { text, due, notes: details } => {
                                 let today = calendar_time::local_date(calendar_time::now());
                                 let due = match due.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
                                     None => Ok(None),
@@ -7482,8 +7482,9 @@ fn main() {
                                     Ok(_) if text.trim().is_empty() => Err("The task has no text.".to_string()),
                                     Ok(due) => {
                                         let line = notes::task_line(&text, due);
-                                        match append_notes!(ws.as_str(), &line, false) {
-                                            Ok(()) => Ok(format!("Added to the workspace notes: {line}")),
+                                        let entry = notes::with_notes(&line, details.as_deref().unwrap_or_default());
+                                        match append_notes!(ws.as_str(), &entry, false) {
+                                            Ok(()) => Ok(format!("Added to the workspace notes: {entry}")),
                                             Err(e) => Err(format!("Could not update the notes: {e}")),
                                         }
                                     }

@@ -1202,8 +1202,13 @@ pub struct MailAddTasksRequest {
 pub enum TasksRequest {
 	/// Open tasks, or every task with `done`.
 	List { done: bool },
-	/// A new task under today's heading, due on `due` if given.
-	Add { text: String, due: Option<String> },
+	/// A new task under today's heading, due on `due` if given, with `notes`
+	/// indented under it.
+	Add {
+		text: String,
+		due: Option<String>,
+		notes: Option<String>,
+	},
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1220,6 +1225,11 @@ pub struct TasksAddRequest {
 	#[schemars(description = "Due date, YYYY-MM-DD (words like tomorrow or fri work too)")]
 	#[serde(default)]
 	pub due: Option<String>,
+	#[schemars(
+		description = "Details kept under the task, one or more lines of markdown; '- [ ] step' lines are its subtasks. Square brackets elsewhere are removed, so write links as plain URLs"
+	)]
+	#[serde(default)]
+	pub notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2196,12 +2206,13 @@ impl McpServer {
 	}
 
 	#[tool(
-		description = "Add one task under today's heading in this workspace's notes, optionally with a due date. Use mail_add_tasks instead when the task should link to a conversation."
+		description = "Add one task under today's heading in this workspace's notes, optionally with a due date and details (notes). Use mail_add_tasks instead when the task should link to a conversation."
 	)]
 	async fn tasks_add(&self, Parameters(req): Parameters<TasksAddRequest>) -> Result<CallToolResult, McpError> {
 		self.tasks(TasksRequest::Add {
 			text: req.text,
 			due: req.due,
+			notes: req.notes,
 		})
 		.await
 	}

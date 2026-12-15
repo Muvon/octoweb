@@ -64,6 +64,10 @@ subtasks as a tree · one list across workspaces (v2) · done dates.
   stay. Markdown continues a list item this way, so the notes show under
   their task in Obsidian and in any markdown view. A task line among them is
   a task of its own too.
+- **TSK-6** In the text, ⇧↩ on a task shall start a line of its notes, and
+  Enter on an indented line shall keep its indent; on a line with nothing but
+  its indent it removes the indent, ending the notes. Enter on an empty list
+  item removes its marker first.
 
 ## Tasks in Notes
 
@@ -79,9 +83,9 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
   puts the keyboard in the text, or hides the pane when it is already there.
 - **VIEW-2** The block shall list the open tasks in groups: **Overdue**,
   **Today** and **Upcoming** (each with its day), by date, then file order;
-  tasks without a date sit behind one line ("3 tasks without a date") that
-  shows them as **No date**, in file order. Empty groups are not shown. Done
-  tasks show only in the text.
+  then **No date**, in file order, whose heading says how many it holds and
+  folds it; it stays folded or open as the user left it. Empty groups are not
+  shown. Done tasks show only in the text.
 - **VIEW-3** A row shall show the box, the task's text with links as their
   label (a mail task's in its account's colour, mail TRI-9), and its due
   date as Today, Tomorrow, a weekday within the week ahead, or a date;
@@ -90,8 +94,10 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
   the text as ⌘↩ does there; ticking a mail task closes its conversation too
   (mail TRI-10). A ticked row stays, struck through, until the pane hides, so
   a second click unticks it.
-- **VIEW-5** Clicking a task's text, or ↩ on the focused row, shall put the
-  caret on its line in the text below and scroll to it.
+- **VIEW-5** Clicking a row anywhere but its box, or ↩ on the focused row,
+  shall open its task's notes under it, or close them. **Show in notes** under
+  open notes, or o on the focused row, shall put the caret on the task's line
+  in the text below and scroll to it.
 - **VIEW-6** ↓ from the add field enters the list; ↑/↓ and j/k move between
   rows, ↑ from the first returns to the field, n goes to the field; Tab and
   ⇧Tab move through the pane's tabs; Esc clears the field, else hides the
@@ -99,16 +105,20 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
 - **VIEW-7** Enter in the add field shall add the task under today's heading,
   as captures do: "Pay rent >fri", ">fri pay rent" and "Pay >fri rent" all
   add `- [ ] Pay rent 📅 2026-10-30`. A date with no task text adds nothing
-  and marks the field.
-- **VIEW-8** A row shall have a triangle in its left margin, shown on rows
-  whose task has notes (TSK-5) and on the row under the pointer or the
-  keyboard. Clicking it, or → on the focused row, opens the notes under the
-  row; clicking it again, or ←, closes them. Notes left empty close by
-  themselves.
+  and marks the field. ⇧↩ adds the task and opens its notes to be typed.
+- **VIEW-8** A row shall always have a triangle in its left margin, faint
+  when its task has no notes (TSK-5). → on the focused row opens the notes and
+  ← closes them. With its notes open, a row shows its whole text, wrapped.
+  Notes left empty close by themselves.
 - **VIEW-9** Open notes shall be edited where they show: every key is written
   to the text below, indented under the task, and saved as typing in the text
   is. Opening empty notes, or → on a row whose notes are open, puts the
-  keyboard in them; Esc returns it to the row; ⌘-click opens a link.
+  keyboard in them; Esc returns it to the row. They are highlighted and edited
+  as the text is: a click or ⌘↩ ticks a task, ⌘-click opens a link, Enter
+  continues a list or an indent.
+- **VIEW-10** A task without a date among the notes of a task on show shall
+  have no row of its own: it shows in those notes, and the row counts the done
+  and all tasks among them (`1/2`). One with a date has its own row as well.
 
 ## Count
 
@@ -129,8 +139,8 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
 ## Agents
 
 - **AGT-1** MCP shall expose `tasks_list` (the workspace's tasks with text,
-  due date, day, notes and done; open ones unless asked) and `tasks_add` (text and an
-  optional due date, added under today's heading). `mail_add_tasks` stays for
+  due date, day, notes and done; open ones unless asked) and `tasks_add` (text, an
+  optional due date and optional notes, added under today's heading). `mail_add_tasks` stays for
   tasks that link a conversation.
 - **AGT-2** Task text from agents shall have its brackets removed, as
   `mail_add_tasks` does, so no task turns into a link that hides where it goes.

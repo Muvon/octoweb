@@ -134,7 +134,9 @@ pub fn append(text: &str, date: &str, entry: &str) -> String {
 		out.push_str(&heading);
 	}
 	let last_line = out.lines().last().unwrap_or("");
-	let separator = if last_line.starts_with("- ") && entry.starts_with("- ") {
+	// An item, or the notes indented under one.
+	let in_list = last_line.starts_with("- ") || last_line.starts_with(char::is_whitespace);
+	let separator = if in_list && entry.starts_with("- ") {
 		"\n"
 	} else {
 		"\n\n"
@@ -390,6 +392,25 @@ pub fn task_line(text: &str, due: Option<Date>) -> String {
 	}
 }
 
+/// The task line `task` with `notes` indented under it (TSK-5). Brackets go,
+/// as in `task_line`, but for the box of a task among the notes.
+pub fn with_notes(task: &str, notes: &str) -> String {
+	let mut out = task.to_string();
+	for line in notes.trim_end().lines().skip_while(|l| l.trim().is_empty()) {
+		out.push('\n');
+		let line = line.trim_end();
+		if line.is_empty() {
+			continue;
+		}
+		// The box ends one character after its mark.
+		let (head, rest) = line.split_at(task_box(line).map_or(0, |(mark, _)| mark + 2));
+		out.push_str("  ");
+		out.push_str(head);
+		out.push_str(&rest.replace(['[', ']'], ""));
+	}
+	out
+}
+
 /// A task line from one task in an AI answer: a trailing ` >YYYY-MM-DD`
 /// (or any `>` date) becomes its `📅` date (calendar AI-4).
 pub fn answer_task(answer: &str, today: Date) -> String {
@@ -554,6 +575,10 @@ mod tests {
 		assert_eq!(day, "## 2026-10-13\n\n- [ ] a\n- [ ] b\n");
 		let day = append(&day, "2026-10-13", "> q\n\n— [t](u)");
 		assert_eq!(day, "## 2026-10-13\n\n- [ ] a\n- [ ] b\n\n> q\n\n— [t](u)\n");
+		assert_eq!(
+			append("## 2026-10-13\n\n- [ ] a\n  note\n", "2026-10-13", "- [ ] b"),
+			"## 2026-10-13\n\n- [ ] a\n  note\n- [ ] b\n"
+		);
 		let next = append("my notes\n\n## 2026-10-13\n\n- [x] a\n\n", "2026-10-14", "- [ ] c");
 		assert_eq!(
 			next,
@@ -632,6 +657,19 @@ mod tests {
 		);
 		assert_eq!(s("oct 28"), Some(("2026-10-28".into(), String::new())));
 		assert_eq!(s("hello there"), None);
+	}
+
+	#[test]
+	fn notes_of_a_new_task_are_indented_under_it() {
+		let entry = with_notes("- [ ] Ship", "\nCheck [keys](https://e.x)\n\n- [ ] log [a]\n## not a day\n");
+		assert_eq!(
+			entry,
+			"- [ ] Ship\n  Check keys(https://e.x)\n\n  - [ ] log a\n  ## not a day"
+		);
+		let t = tasks(&entry);
+		assert_eq!(t.len(), 2);
+		assert_eq!(t[0].body, "Check keys(https://e.x)\n\n- [ ] log a\n## not a day");
+		assert_eq!(with_notes("- [ ] Ship", " \n"), "- [ ] Ship");
 	}
 
 	#[test]

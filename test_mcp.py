@@ -464,13 +464,14 @@ def legacy_initialize_is_still_served():
 def tasks_add_and_list_round_trip():
     """tasks_add writes a dated task into the workspace notes; tasks_list reads it back (003-tasks AGT-1)."""
     marker = f"E2E task {int(time.time() * 1000)}"
-    text = tool_text("tasks_add", {"text": f"{marker} [x]", "due": "2026-12-01"})
+    text = tool_text("tasks_add", {"text": f"{marker} [x]", "due": "2026-12-01", "notes": "First line\n- [ ] step"})
     expect("\U0001F4C5 2026-12-01" in text, f"tasks_add should write the due date: {text}")
     expect("[x]" not in text, f"brackets must be stripped (AGT-2): {text}")
     tasks = parse_json_text(tool_text("tasks_list"), "tasks_list")
     hit = [t for t in tasks if t.get("text", "").startswith(marker)]
     expect(hit and hit[0].get("due") == "2026-12-01" and hit[0].get("done") is False,
            f"tasks_list should list the new task: {tasks}")
+    expect(hit[0].get("body") == "First line\n- [ ] step", f"tasks_list should return the task's notes: {hit[0]}")
     is_err, _, text = call_tool("tasks_add", {"text": "x", "due": "someday soon"})
     expect(is_err, f"a due that is not a date must be refused: {text}")
 
