@@ -179,4 +179,15 @@ pub const CSS: &str = r#"
     border-radius: 5px;
     box-shadow: 0 0 0 0.5px var(--hairline);
   }
+
+  /* A pane tab's shortcut after its name (`webview_utils::PANE_KEYS_JS`):
+     whole, its last key only, or none, as the header has room. */
+  .pane-key { color: var(--label-3); font-size: 11px; font-weight: 400; letter-spacing: 0.2px; }
+  .pane-key i, .pane-key b { font: inherit; }
+  #bar[data-keys="full"] .seg, #bar[data-keys="short"] .seg { flex-shrink: 0; }
+  #bar[data-keys="short"] { gap: 2px; }
+  #bar[data-keys="short"] .tab { padding: 0 5px; gap: 4px; }
+  /* Monospaced, for its serifs: a plain I alone reads as a divider. */
+  #bar[data-keys="short"] .pane-key b { font: 10px var(--font-mono); }
+  #bar[data-keys="short"] .pane-key i, #bar[data-keys="none"] .pane-key { display: none; }
 "#;

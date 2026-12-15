@@ -59,6 +59,7 @@ class Element {
     }
     querySelectorAll() { return []; }
     matches() { return false; }
+    setAttribute() {}
     scrollIntoView() {}
     focus() { context.document.activeElement = this; }
   }
@@ -69,7 +70,9 @@ class Element {
     readAsDataURL(file) { timers.set(++timerId, () => { this.result = 'data:' + file.type + ';base64,QUJD'; this.onload(); }); }
   }
   const context = {
-    document: { body: new Element(), activeElement: new Element(), getElementById: id => nodes.get(id), querySelector: () => null, addEventListener() {} },
+    document: { body: new Element(), activeElement: new Element(), getElementById: id => nodes.get(id), querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+    ResizeObserver: class { observe() {} },
+    MutationObserver: class { observe() {} },
     FileReader,
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,

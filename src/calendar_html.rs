@@ -235,9 +235,9 @@ pub fn html(keybindings_json: &str) -> String {
   <div id="resize-handle" role="separator" aria-label="Resize pane" aria-orientation="vertical" tabindex="0"></div>
   <div id="bar">
     <div class="seg" role="tablist">
-      <button class="tab" id="tab-notes" type="button" role="tab">Notes <span class="badge" id="due"></span></button>
-      <button class="tab" id="tab-mail" type="button" role="tab">Mail <span class="badge" id="unread"></span></button>
-      <button class="tab active" id="tab-cal" type="button" role="tab" aria-selected="true">Calendar</button>
+      <button class="tab" id="tab-notes" type="button" role="tab">Notes <span class="pane-key" data-action="notes" aria-hidden="true"><i></i><b></b></span><span class="badge" id="due"></span></button>
+      <button class="tab" id="tab-mail" type="button" role="tab">Mail <span class="pane-key" data-action="inbox" aria-hidden="true"><i></i><b></b></span><span class="badge" id="unread"></span></button>
+      <button class="tab active" id="tab-cal" type="button" role="tab" aria-selected="true">Calendar <span class="pane-key" data-action="calendar" aria-hidden="true"><i></i><b></b></span></button>
     </div>
     <span class="spacer"></span>
     <button class="icon-btn" id="share-btn" type="button" title="Copy my free times (s)" aria-label="Copy availability">
@@ -1278,13 +1278,12 @@ pub fn html(keybindings_json: &str) -> String {
     }
   };
 
+/*@@PANE_KEYS@@*/
   window.__setShortcuts = function(data) {
     const actions = data && Array.isArray(data.actions) ? data.actions : [];
+    paneKeys(actions);
     const chordFor = function(id) { const a = actions.find(function(x) { return x.id === id; }); return a && Array.isArray(a.keys) ? a.keys.join('') : ''; };
-    S.chords = { join: chordFor('join_meeting'), calendar: chordFor('calendar'), notes: chordFor('notes'), inbox: chordFor('inbox'), fullscreen: chordFor('sidebar_fullscreen') };
-    $('tab-notes').title = 'Notes' + (S.chords.notes ? ' (' + S.chords.notes + ')' : '');
-    $('tab-mail').title = 'Mail' + (S.chords.inbox ? ' (' + S.chords.inbox + ')' : '');
-    $('tab-cal').title = 'Calendar' + (S.chords.calendar ? ' (' + S.chords.calendar + ')' : '');
+    S.chords = { join: chordFor('join_meeting'), fullscreen: chordFor('sidebar_fullscreen') };
     $('fullscreen-btn').title = 'Toggle fullscreen' + (S.chords.fullscreen ? ' (' + S.chords.fullscreen + ')' : '');
     renderNext();
   };
@@ -1297,6 +1296,7 @@ pub fn html(keybindings_json: &str) -> String {
 </html>"##
 		.replace("/*@@THEME@@*/", crate::theme::CSS)
 		.replace("/*@@KEYBINDINGS_JSON@@*/", keybindings_json)
+		.replace("/*@@PANE_KEYS@@*/", crate::webview_utils::PANE_KEYS_JS)
 }
 
 #[cfg(test)]

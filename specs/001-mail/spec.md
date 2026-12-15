@@ -109,7 +109,9 @@ are joined by links, not merged into one list.
   the pane on their tab, switch to their tab when the pane shows the other
   one, and hide the pane when it already shows theirs.
 - **PANE-3** The pane header shall show both tabs, with the unread Important
-  count on Mail; clicking a tab shall switch to it.
+  count on Mail; clicking a tab shall switch to it. Each tab shall show its
+  shortcut after its name: whole when the header has room, else its last key,
+  else only in the tooltip.
 - **PANE-4** Mail shall show the list of conversations, opening into the
   thread in place; in fullscreen, list and thread shall sit side by side.
 

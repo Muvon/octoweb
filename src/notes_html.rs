@@ -310,9 +310,9 @@ pub fn html(keybindings_json: &str) -> String {
   <div id="resize-handle" role="separator" aria-label="Resize notes" aria-orientation="vertical" tabindex="0"></div>
   <div id="bar">
     <div class="seg" role="tablist">
-      <button class="tab active" id="tab-notes" type="button" role="tab" aria-selected="true">Notes <span class="badge" id="due"></span></button>
-      <button class="tab" id="tab-mail" type="button" role="tab">Mail <span class="badge" id="unread"></span></button>
-      <button class="tab" id="tab-cal" type="button" role="tab">Calendar</button>
+      <button class="tab active" id="tab-notes" type="button" role="tab" aria-selected="true">Notes <span class="pane-key" data-action="notes" aria-hidden="true"><i></i><b></b></span><span class="badge" id="due"></span></button>
+      <button class="tab" id="tab-mail" type="button" role="tab">Mail <span class="pane-key" data-action="inbox" aria-hidden="true"><i></i><b></b></span><span class="badge" id="unread"></span></button>
+      <button class="tab" id="tab-cal" type="button" role="tab">Calendar <span class="pane-key" data-action="calendar" aria-hidden="true"><i></i><b></b></span></button>
     </div>
     <span id="space"></span>
     <button id="reveal-btn" type="button" title="Show file in Finder" aria-label="Show notes file in Finder">
@@ -1306,8 +1306,10 @@ pub fn html(keybindings_json: &str) -> String {
 
   window.__notesFullscreen = setFullscreen;
 
+/*@@PANE_KEYS@@*/
   window.__setShortcuts = function(data) {
     const actions = data && Array.isArray(data.actions) ? data.actions : [];
+    paneKeys(actions);
     const chordFor = function(id) {
       const action = actions.find(function(item) { return item.id === id; });
       return action && Array.isArray(action.keys) ? action.keys.join('') : '';
@@ -1334,6 +1336,7 @@ pub fn html(keybindings_json: &str) -> String {
 </html>"#
         .replace("/*@@THEME@@*/", crate::theme::CSS)
         .replace("/*@@KEYBINDINGS_JSON@@*/", keybindings_json)
+        .replace("/*@@PANE_KEYS@@*/", crate::webview_utils::PANE_KEYS_JS)
         .replace("/*@@TASK_GRAMMAR@@*/", TASK_GRAMMAR_JS)
 }
 

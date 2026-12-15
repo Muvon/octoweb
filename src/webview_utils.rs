@@ -183,6 +183,36 @@ extern "C-unwind" fn window_frame(
 	}
 }
 
+/// The pane tabs' shortcuts (Notes, Mail, Calendar), shown after their names
+/// and in their tooltips, shared by the three pages. The pane is narrow and
+/// badges and buttons come and go, so the header is measured: the whole
+/// shortcut when it fits, else its last key, else none. Styled by
+/// `.pane-key` in `theme.rs`.
+pub const PANE_KEYS_JS: &str = r#"
+  const paneBar = document.getElementById('bar');
+  function fitPaneKeys() {
+    for (const level of ['full', 'short', 'none']) {
+      paneBar.setAttribute('data-keys', level);
+      if (paneBar.scrollWidth <= paneBar.clientWidth) return;
+    }
+  }
+  function paneKeys(actions) {
+    document.querySelectorAll('.pane-key').forEach(function(el) {
+      const action = actions.find(function(a) { return a.id === el.getAttribute('data-action'); });
+      const keys = action && Array.isArray(action.keys) ? action.keys : [];
+      el.hidden = !keys.length;
+      el.querySelector('i').textContent = keys.slice(0, -1).join('');
+      el.querySelector('b').textContent = keys.slice(-1).join('');
+      const tab = el.parentNode;
+      tab.title = tab.firstChild.textContent.trim() + (keys.length ? ' (' + keys.join('') + ')' : '');
+    });
+    fitPaneKeys();
+  }
+  new ResizeObserver(fitPaneKeys).observe(paneBar);
+  // A badge's count, or a button shown or hidden.
+  new MutationObserver(fitPaneKeys).observe(paneBar, { subtree: true, childList: true, characterData: true, attributeFilter: ['hidden'] });
+"#;
+
 /// Safari's `window.safari`, injected into every frame at document-start.
 ///
 /// Safari pages have `window.safari`; WKWebView apps don't, even with Safari's
@@ -1201,6 +1231,46 @@ mod tests {
 		assert!(allow("blob:null/0b1c".into()), "an attachment preview");
 		assert!(!allow("about:blank".into()), "back to the blank page");
 		assert!(!allow("https://example.com/".into()));
+	}
+
+	/// The header shows as much of each tab's shortcut as fits, by its real keys.
+	#[test]
+	fn pane_tabs_show_as_much_of_their_shortcut_as_fits() {
+		use super::PANE_KEYS_JS;
+		let source = format!(
+			"const need = {{ full: 330, short: 270, none: 230 }};
+			const part = () => ({{ textContent: '' }});
+			const i = part(), b = part(), tab = {{ firstChild: {{ textContent: 'Mail ' }} }};
+			const key = {{ getAttribute: () => 'inbox', querySelector: s => s === 'i' ? i : b, parentNode: tab }};
+			let level = '';
+			const bar = {{
+				clientWidth: 0,
+				get scrollWidth() {{ return need[level]; }},
+				setAttribute: (_, v) => {{ level = v; }},
+			}};
+			const document = {{ getElementById: () => bar, querySelectorAll: () => [key] }};
+			class ResizeObserver {{ observe() {{}} }}
+			class MutationObserver {{ observe() {{}} }}
+			{PANE_KEYS_JS}
+			const levels = [330, 329, 270, 269, 100].map(w => {{ bar.clientWidth = w; fitPaneKeys(); return level; }});
+			paneKeys([{{ id: 'inbox', keys: ['⌘', '⇧', 'I'] }}]);
+			const bound = [key.hidden, i.textContent, b.textContent, tab.title];
+			paneKeys([{{ id: 'inbox', keys: [] }}]);
+			console.log(JSON.stringify([levels, bound, [key.hidden, tab.title]]));"
+		);
+		let Some(out) = crate::a2ui_js::run_node("pane_keys", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+		assert_eq!(
+			got,
+			serde_json::json!([
+				["full", "short", "short", "none", "none"],
+				[false, "⌘⇧", "I", "Mail (⌘⇧I)"],
+				[true, "Mail"]
+			])
+		);
 	}
 
 	/// `</` is broken up for the HTML parser yet must read back as itself —
