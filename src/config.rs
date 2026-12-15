@@ -835,6 +835,12 @@ pub struct MailAccount {
 	pub color: String,
 	#[serde(default)]
 	pub signature: String,
+	/// Other addresses this mailbox receives at and may send from (ACC-6).
+	#[serde(default)]
+	pub aliases: Vec<MailAlias>,
+	/// Address new mail goes out from; empty for the account's own.
+	#[serde(default)]
+	pub default_from: String,
 	#[serde(default)]
 	pub gatekeeper: bool,
 	#[serde(default)]
@@ -878,6 +884,17 @@ pub struct MailAccount {
 	/// Typed in Settings, moved to the Keychain on arrival. Never persisted.
 	#[serde(default, skip_serializing)]
 	pub password: Option<String>,
+}
+
+/// Another address of a mail account. An empty name or signature is the
+/// account's.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+pub struct MailAlias {
+	pub address: String,
+	#[serde(default)]
+	pub name: String,
+	#[serde(default)]
+	pub signature: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]

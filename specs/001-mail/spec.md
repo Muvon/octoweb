@@ -96,6 +96,14 @@ the Keychain, and so does a client secret.
   "not in any workspace", and stop notifying until it is given one.
 - **ACC-5** Each account shall have a colour, shown as a dot on every message
   from it, and a signature appended to messages sent from it.
+- **ACC-6** An account shall have aliases: other addresses its mailbox receives
+  mail at. Each has a name and a signature of its own, or the account's where
+  left empty, and one address of the account is the default for new mail. Mail
+  from an alias counts as the user's own everywhere. The address itself is
+  created at the provider.
+- **ACC-6a** For Gmail accounts signed in with Google, the system shall import
+  the verified send-as addresses on request, keeping the aliases the user
+  already has. Gmail's default address is taken with the first aliases only.
 
 ## Inbox
 
@@ -230,8 +238,16 @@ are joined by links, not merged into one list.
   in every client.
 - **WRT-2** The composer shall write plain text with light markdown (bold,
   italic, links, lists), sent as `multipart/alternative` text + HTML.
-- **WRT-3** The From account shall default to the account that received the
-  thread, and be changeable among the workspace's accounts.
+- **WRT-3** The From of a reply or forward shall default to the address the
+  mail was sent to: the first of the account's addresses in To, then in Cc,
+  then in `Delivered-To` / `X-Original-To` (aliases before the mailbox's own
+  address). With none of them, and for new mail, it shall be the account's
+  default address. It shall be changeable among every address of the
+  workspace's accounts.
+- **WRT-3a** Reply all shall leave out every address of the account.
+- **WRT-3b** A message shall carry its From address as the SMTP envelope
+  sender. Where the server refuses a message for good, it shall become a draft
+  again, with the server's reason, rather than be retried.
 - **WRT-4** Sending shall wait 10 seconds with an **Undo** before the message
   leaves; undo shall reopen the draft unchanged.
 - **WRT-5** **Send later** shall schedule a message for a chosen time. Where

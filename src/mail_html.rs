@@ -1367,7 +1367,7 @@ pub fn html(keybindings_json: &str) -> String {
         ' <span class="snip">— ' + esc(snip) + '</span></span><span class="time">' + esc(fmtTime(m.date)) + '</span>' + copyBtn(i, m.body_loaded) + '</div></div>';
     }
     const who = m.from.name ? '<b>' + esc(m.from.name) + '</b> <span class="addr">' + esc(m.from.addr) + '</span>' : '<b>' + esc(m.from.addr) + '</b>';
-    const recipients = m.to.concat(m.cc).map(function(a) { return a.addr === t.me ? 'me' : (a.name || a.addr); }).join(', ');
+    const recipients = m.to.concat(m.cc).map(function(a) { return isMine(t.account, a.addr) ? 'me' : (a.name || a.addr); }).join(', ');
     let html = '<div class="msg" data-i="' + i + '"><div class="msg-head">' + avatar(m.from, m.brand) + '<span class="who">' + who + '</span><span class="time">' + esc(fmtTime(m.date, true)) + '</span>' + copyBtn(i, m.body_loaded) + '</div>' +
       (recipients ? '<div class="msg-to">to ' + esc(recipients) + '</div>' : '');
     if (m.html && REMOTE.test(m.html) && !imagesOn(t, m, i)) {
@@ -1902,6 +1902,13 @@ pub fn html(keybindings_json: &str) -> String {
 
   // ── Composer (WRT) ──────────────────────────────────────────────────────────
   function newKey() { return 'new:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+  // Whether `addr` is one of the account's own addresses: its first, or an alias.
+  function isMine(accountKey, addr) {
+    const lower = addr.toLowerCase();
+    // A conversation still open can outlive its account in this workspace.
+    const a = account(accountKey);
+    return !!a && a.identities.some(function(i) { return i.address === lower; });
+  }
   function defaultAccount() { return (S.thread && S.thread.account) || (S.accounts[0] && S.accounts[0].key) || ''; }
   function compose(fields) {
     openComposer(Object.assign({ key: newKey(), account: defaultAccount(), mode: 'new', thread: null, message: null, to: '', cc: '', bcc: '', subject: '', body: '', attachments: [] }, fields || {}));
@@ -1909,23 +1916,22 @@ pub fn html(keybindings_json: &str) -> String {
   function reply(mode) {
     const t = S.thread;
     if (!t || !t.messages || !t.messages.length) return;
-    const me = t.me;
-    const theirs = t.messages.slice().reverse().find(function(m) { return m.from.addr !== me; }) || t.messages[t.messages.length - 1];
+    const theirs = t.messages.slice().reverse().find(function(m) { return !isMine(t.account, m.from.addr); }) || t.messages[t.messages.length - 1];
     const subject = theirs.subject || '';
-    const d = { key: replyKey(t), account: t.account, mode: mode, thread: t.thread, thread_account: t.account, message: theirs.id, to: '', cc: '', bcc: '', body: '', attachments: [] };
+    const d = { key: replyKey(t), account: t.account, mode: mode, thread: t.thread, thread_account: t.account, message: theirs.id, from: t.reply_from, to: '', cc: '', bcc: '', body: '', attachments: [] };
     if (mode === 'forward') {
       d.key = newKey();
       d.subject = /^fwd?:/i.test(subject) ? subject : 'Fwd: ' + subject;
     } else {
       d.subject = /^re:/i.test(subject) ? subject : 'Re: ' + subject;
-      const to = theirs.from.addr === me ? theirs.to.map(function(a) { return a.addr; }) : [(theirs.reply_to || theirs.from).addr];
+      const to = isMine(t.account, theirs.from.addr) ? theirs.to.map(function(a) { return a.addr; }) : [(theirs.reply_to || theirs.from).addr];
       d.to = to.join(', ');
       if (mode === 'all') {
-        const seen = new Set(to.concat([me]));
-        d.cc = theirs.to.concat(theirs.cc).map(function(a) { return a.addr; }).filter(function(a) { if (seen.has(a)) return false; seen.add(a); return true; }).join(', ');
+        const seen = new Set(to);
+        d.cc = theirs.to.concat(theirs.cc).map(function(a) { return a.addr; }).filter(function(a) { if (isMine(t.account, a) || seen.has(a)) return false; seen.add(a); return true; }).join(', ');
       }
     }
-    if (t.draft && mode !== 'forward' && t.draft.key === d.key) Object.assign(d, t.draft, { mode: mode === 'all' ? 'all' : t.draft.mode });
+    if (t.draft && mode !== 'forward' && t.draft.key === d.key) Object.assign(d, t.draft, { mode: mode === 'all' ? 'all' : t.draft.mode, from: t.draft.from || t.reply_from });
     openComposer(d);
   }
   function openComposer(d) {
@@ -1939,6 +1945,9 @@ pub fn html(keybindings_json: &str) -> String {
     }
     S.composer = d;
     S.composerError = '';
+    // A draft stored before aliases, or from an alias since removed, sends from the account's default.
+    const own = account(d.account);
+    if (own && !own.identities.some(function(i) { return i.address === d.from; })) d.from = own.default_from;
     // A remind chosen last time is back on its button.
     if (d.remind_after && !d._remind) { d._remind = d.remind_after; d._remindLabel = remindLabel(d.remind_after); }
     if (!d.thread) { S.thread = null; panel.classList.add('detail'); detail.innerHTML = ''; detail._k = null; detail.dataset.enter = ''; markOpen(null); }
@@ -1950,8 +1959,14 @@ pub fn html(keybindings_json: &str) -> String {
     const slot = d.thread ? $('reply-slot') : detail;
     if (!slot) return;
     const title = { new: 'New message', reply: 'Reply', all: 'Reply all', forward: 'Forward' }[d.mode] || 'Message';
+    // Grouped by account only when an alias makes the plain list ambiguous.
+    const grouped = S.accounts.length > 1 && S.accounts.some(function(a) { return a.identities.length > 1; });
     const from = S.accounts.map(function(a) {
-      return '<option value="' + esc(a.key) + '"' + (a.key === d.account ? ' selected' : '') + '>' + esc((a.name ? a.name + ' <' + a.address + '>' : a.address)) + '</option>';
+      const options = a.identities.map(function(i) {
+        const selected = a.key === d.account && i.address === d.from;
+        return '<option value="' + esc(JSON.stringify([a.key, i.address])) + '"' + (selected ? ' selected' : '') + '>' + esc(i.name ? i.name + ' <' + i.address + '>' : i.address) + '</option>';
+      }).join('');
+      return grouped ? '<optgroup label="' + esc(a.address) + '">' + options + '</optgroup>' : options;
     }).join('');
     const showCc = d.cc || d.bcc || d._cc;
     const w = S.writers.get(d.key) || null;
@@ -1992,7 +2007,7 @@ pub fn html(keybindings_json: &str) -> String {
     });
     const body = $('c-body');
     if (body) wireBody(d, body);
-    $('c-from').addEventListener('change', function() { d.account = $('c-from').value; saveDraft(); });
+    $('c-from').addEventListener('change', function() { const pick = JSON.parse($('c-from').value); d.account = pick[0]; d.from = pick[1]; saveDraft(); });
     const cc = $('c-show-cc');
     if (cc) cc.addEventListener('click', function() { d._cc = true; renderComposer(); $('c-cc').focus(); });
     $('c-send').addEventListener('click', function() { send(null); });
@@ -2219,7 +2234,7 @@ pub fn html(keybindings_json: &str) -> String {
   }
 
   function cleanDraft(d) {
-    return { key: d.key, account: d.account, mode: d.mode, thread: d.thread, thread_account: d.thread_account, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [], remind_after: d._remind || null };
+    return { key: d.key, account: d.account, from: d.from, mode: d.mode, thread: d.thread, thread_account: d.thread_account, message: d.message, to: d.to, cc: d.cc, bcc: d.bcc, subject: d.subject, body: d.body, attachments: d.attachments || [], remind_after: d._remind || null };
   }
   // What goes to the store. Attachments travel only when they changed: a
   // multi-MB file with every keystroke would be a drag. Otherwise the store
@@ -2410,7 +2425,7 @@ pub fn html(keybindings_json: &str) -> String {
     // The conversation's account, not From: the reply belongs to the thread.
     const item = { account: S.thread.account, thread: d.thread };
     S.writers.set(d.key, { key: d.key, item: item, phase: 'writing', text: '', request: { instruction: instruction, text: text, times: !!times } });
-    const req = { type: 'ai', kind: 'draft', item: item, text: instruction, body: text };
+    const req = { type: 'ai', kind: 'draft', item: item, text: instruction, body: text, from_account: d.account, from: d.from };
     if (times) req.times = true;
     ipc(req);
     renderComposer();
@@ -2838,6 +2853,14 @@ pub fn html(keybindings_json: &str) -> String {
       if (d) { ipc(saveRequest(d)); openComposer(d); keepThreadDraft(d); }
       refresh();
     },
+    // The server refused the queued message for good; the store has the draft again.
+    sendRefused: function(data) {
+      const d = data.draft;
+      S.sending.delete('id:' + data.id);
+      // A composer the user is typing in stays; the draft waits in Drafts.
+      if (!S.composer) { openComposer(d); keepThreadDraft(d); S.composerError = data.error; renderComposer(); }
+      refresh();
+    },
     sendError: function(data) {
       const d = S.sending.get(data.key);
       S.sending.delete(data.key);
@@ -3011,7 +3034,7 @@ mod tests {
 	#[test]
 	fn mail_page_search_and_workspace_draft_restoration() {
 		let source = format!(
-			"{}\ncheckSearch({});",
+			"{}\nconst page = {};\ncheckSearch(page);\ncheckAliases(page);",
 			include_str!("mail_search_test.js"),
 			serde_json::to_string(&super::html("null")).unwrap(),
 		);

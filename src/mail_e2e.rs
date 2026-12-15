@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 
-use crate::config::{MailAccount, MailProvider, SmtpSecurity};
+use crate::config::{MailAccount, MailAlias, MailProvider, SmtpSecurity};
 use crate::mail::{Account, Command, Draft, DraftFile, Event, Item, Mail, PageRequest, Verb};
 
 const IMAP: (&str, u16) = ("127.0.0.1", 3143);
 const SMTP_PORT: u16 = 3025;
+const ALIAS: &str = "sales@brand.test";
 const WAIT: Duration = Duration::from_secs(30);
 
 fn account(address: &str, gatekeeper: bool) -> Account {
@@ -29,6 +30,11 @@ fn account(address: &str, gatekeeper: bool) -> Account {
 		name: "Me".into(),
 		color: String::new(),
 		signature: "Me".into(),
+		aliases: vec![MailAlias {
+			address: ALIAS.into(),
+			..Default::default()
+		}],
+		default_from: String::new(),
 		gatekeeper,
 		scope: Default::default(),
 		imap_host: IMAP.0.into(),
@@ -369,8 +375,10 @@ fn mail_e2e() {
 		server("me@local.test", "INBOX").iter().any(|(id, _)| *id == lunch)
 	});
 
-	// A reply threads in the recipient's client (WRT-1) and is filed in Sent (WRT-8).
+	// A reply from an alias (ACC-6) threads in the recipient's client (WRT-1) and
+	// is filed in Sent (WRT-8).
 	let reply = Draft {
+		from: ALIAS.into(),
 		key: format!("reply:{}:{lunch}", h.key),
 		account: h.key.clone(),
 		mode: "reply".into(),
@@ -388,9 +396,20 @@ fn mail_e2e() {
 	});
 	assert_eq!(h.page_reply("queued")["later"], true);
 	eventually("reply delivered with In-Reply-To", || {
-		server("anna@local.test", "INBOX").iter().any(|(_, irt)| *irt == lunch)
+		server("anna@local.test", "INBOX")
+			.iter()
+			.any(|(id, irt)| *irt == lunch && id.ends_with("@brand.test"))
 	});
 	eventually("reply filed in Sent", || !server("me@local.test", "Sent").is_empty());
+	h.page(PageRequest::Thread {
+		account: h.key.clone(),
+		thread: lunch.clone(),
+		peek: true,
+	});
+	let thread = h.page_reply("thread");
+	assert_eq!(thread["messages"][1]["from"]["addr"], ALIAS);
+	assert_eq!(thread["row"]["mine"], true);
+	assert_eq!(thread["reply_from"], "me@local.test", "Anna wrote to the main address");
 
 	// Undo send keeps a message from leaving (WRT-4).
 	let undone = Draft {

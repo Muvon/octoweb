@@ -31,6 +31,9 @@ pub struct Parsed {
 	pub reply_to: Option<Addr>,
 	pub to: Vec<Addr>,
 	pub cc: Vec<Addr>,
+	/// Addresses the receiving servers delivered it to: the only trace of an
+	/// alias when the mail came by Bcc or a mailing list.
+	pub delivered_to: Vec<String>,
 	pub subject: String,
 	/// Unix seconds.
 	pub date: i64,
@@ -89,6 +92,19 @@ pub fn parse(raw: &[u8], fallback_id: &str) -> Option<Parsed> {
 		.find(|h| h.name.as_str().eq_ignore_ascii_case("Authentication-Results"))
 		.and_then(|h| std::str::from_utf8(msg.raw_message().get(h.offset_start as usize..h.offset_end as usize)?).ok());
 	let brand = brand(bulk, &from.addr, auth);
+	let delivered_to = msg
+		.headers()
+		.iter()
+		.filter(|h| {
+			["Delivered-To", "X-Original-To"]
+				.iter()
+				.any(|n| h.name.as_str().eq_ignore_ascii_case(n))
+		})
+		.filter_map(|h| {
+			std::str::from_utf8(msg.raw_message().get(h.offset_start as usize..h.offset_end as usize)?).ok()
+		})
+		.map(|v| v.trim().trim_matches(['<', '>']).to_ascii_lowercase())
+		.collect();
 	let preview = preview(text.as_deref().unwrap_or_default(), html.as_deref());
 	Some(Parsed {
 		message_id,
@@ -96,6 +112,7 @@ pub fn parse(raw: &[u8], fallback_id: &str) -> Option<Parsed> {
 		reply_to: first(msg.reply_to()),
 		to: all(msg.to()),
 		cc: all(msg.cc()),
+		delivered_to,
 		subject: msg.subject().unwrap_or_default().trim().to_string(),
 		date: msg.date().map_or(0, |d| d.to_timestamp()),
 		text,
@@ -371,6 +388,15 @@ fn inline_cid_images(html: &str, msg: &mail_parser::Message) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn delivery_headers_name_the_alias() {
+		let raw = "Delivered-To: me@x.org\r\nX-Original-To: <Sales@x.org>\r\nFrom: a@b\r\nTo: list@y\r\nSubject: x\r\n\r\nbody\r\n";
+		assert_eq!(
+			parse(raw.as_bytes(), "f").unwrap().delivered_to,
+			["me@x.org", "sales@x.org"]
+		);
+	}
 
 	const RAW: &str = "Message-ID: <abc@x>\r\n\
 In-Reply-To: <p1@x>\r\n\

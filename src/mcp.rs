@@ -1147,6 +1147,11 @@ pub struct MailCreateDraftRequest {
 	#[schemars(description = "Draft account key. Defaults to the thread's account or the workspace's first account.")]
 	#[serde(default)]
 	pub account: Option<String>,
+	#[schemars(
+		description = "Address to send from: the account's own or one of its aliases. Defaults to the address the thread was sent to, or the account's default."
+	)]
+	#[serde(default)]
+	pub from: Option<String>,
 	#[schemars(description = "Thread id to reply in; omit for a new message")]
 	#[serde(default)]
 	pub thread: Option<String>,
@@ -2129,6 +2134,7 @@ impl McpServer {
 	) -> Result<CallToolResult, McpError> {
 		let draft = crate::mail::Draft {
 			account: req.account.unwrap_or_default(),
+			from: req.from.unwrap_or_default(),
 			thread: req.thread,
 			mode: req.mode.unwrap_or_default(),
 			to: req.to.unwrap_or_default(),

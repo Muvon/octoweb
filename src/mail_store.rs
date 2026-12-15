@@ -29,8 +29,49 @@ pub const JUNK: &str = "junk";
 #[derive(Debug, Clone)]
 pub struct AccountRef {
 	pub key: String,
-	pub address: String,
+	/// Every address that is the user's here: the account's own, then its
+	/// aliases. Lowercase.
+	pub own: Vec<String>,
+	/// The one of `own` new mail goes out from.
+	pub default_from: String,
 	pub gatekeeper: bool,
+}
+
+impl AccountRef {
+	pub fn owns(&self, addr: &str) -> bool {
+		self.own.iter().any(|a| a.eq_ignore_ascii_case(addr))
+	}
+
+	/// The message of a conversation a reply answers: the latest from someone
+	/// else, or the latest when the user wrote them all.
+	pub fn answers<'a>(&self, messages: &'a [MessageView]) -> Option<&'a MessageView> {
+		messages
+			.iter()
+			.rev()
+			.find(|m| !self.owns(&m.from.addr))
+			.or(messages.last())
+	}
+
+	/// The address to answer `m` from (WRT-3): the one it was sent to, in To,
+	/// then Cc. With neither (Bcc, a mailing list) the one it was delivered to,
+	/// aliases first: providers name the mailbox itself on all its mail.
+	pub fn reply_from(&self, m: &MessageView) -> String {
+		if self.owns(&m.from.addr) {
+			return m.from.addr.to_ascii_lowercase();
+		}
+		let addressed = m.to.iter().chain(&m.cc).map(|a| &a.addr).find(|a| self.owns(a));
+		let delivered = || {
+			let (aliases, own): (Vec<_>, Vec<_>) = m
+				.delivered_to
+				.iter()
+				.filter(|a| self.owns(a))
+				.partition(|a| **a != self.own[0]);
+			aliases.into_iter().chain(own).next()
+		};
+		addressed
+			.or_else(delivered)
+			.map_or_else(|| self.default_from.clone(), |a| a.to_ascii_lowercase())
+	}
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -88,6 +129,8 @@ pub struct MessageView {
 	pub reply_to: Option<Addr>,
 	pub to: Vec<Addr>,
 	pub cc: Vec<Addr>,
+	#[serde(skip)]
+	pub delivered_to: Vec<String>,
 	pub subject: String,
 	pub date: i64,
 	pub text: Option<String>,
@@ -276,6 +319,11 @@ impl Store {
 		if self.conn.prepare("SELECT brand FROM messages LIMIT 0").is_err() {
 			self.conn.execute_batch("ALTER TABLE messages ADD COLUMN brand TEXT")?;
 		}
+		// Added later: mail stored before it is answered from its To and Cc alone.
+		if self.conn.prepare("SELECT delivered_to FROM messages LIMIT 0").is_err() {
+			self.conn
+				.execute_batch("ALTER TABLE messages ADD COLUMN delivered_to TEXT NOT NULL DEFAULT '[]'")?;
+		}
 		// Added later too: a message queued before it has no draft to come back as.
 		if self.conn.prepare("SELECT draft FROM outbox LIMIT 0").is_err() {
 			self.conn.execute_batch("ALTER TABLE outbox ADD COLUMN draft TEXT")?;
@@ -389,9 +437,9 @@ impl Store {
 			.execute(
 				"INSERT INTO messages(account, folder, uid, message_id, thread, parents, subject,
                     nsubject, from_name, from_addr, reply_to, to_json, cc_json, date, preview,
-                    text, html, attachments, body, bulk, seen, brand)
+                    text, html, attachments, body, bulk, seen, brand, delivered_to)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                    ?17, ?18, ?19, ?20, ?21, ?22)",
+                    ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
 				params![
 					account,
 					folder,
@@ -415,6 +463,7 @@ impl Store {
 					p.bulk,
 					seen,
 					p.brand,
+					json(&p.delivered_to),
 				],
 			)
 			.expect("insert message");
@@ -615,7 +664,7 @@ impl Store {
 				}
 				match self.gate(&account.key, &row.from_addr).as_deref() {
 					Some("blocked" | "spam") => continue,
-					None if account.gatekeeper && row.from_addr != account.address => {
+					None if account.gatekeeper && !account.owns(&row.from_addr) => {
 						view.new_senders.push(row);
 						continue;
 					}
@@ -682,7 +731,7 @@ impl Store {
 		let theirs = rows
 			.iter()
 			.rev()
-			.find(|m| m.from_addr != account.address)
+			.find(|m| !account.owns(&m.from_addr))
 			.unwrap_or(latest);
 		let state = self.thread_state(&account.key, thread);
 		let class = match self.sender_class(&account.key, &theirs.from_addr).as_deref() {
@@ -707,7 +756,7 @@ impl Store {
 			unread,
 			date,
 			preview: latest.preview.clone(),
-			mine: latest.from_addr == account.address,
+			mine: account.owns(&latest.from_addr),
 			attachment: rows.iter().any(|m| m.attachments != "[]"),
 			pinned: state.pinned,
 			muted: state.muted,
@@ -725,7 +774,7 @@ impl Store {
 			.conn
 			.prepare_cached(
 				"SELECT id, message_id, folder, uid, from_name, from_addr, reply_to, to_json,
-                    cc_json, subject, date, text, html, attachments, body, seen, parents, brand
+                    cc_json, subject, date, text, html, attachments, body, seen, parents, brand, delivered_to
                  FROM messages WHERE account = ?1 AND thread = ?2 ORDER BY date ASC, id ASC",
 			)
 			.expect("thread");
@@ -753,6 +802,7 @@ impl Store {
 				seen: r.get(15)?,
 				parents: from_json(&r.get::<_, String>(16)?),
 				brand: r.get(17)?,
+				delivered_to: from_json(&r.get::<_, String>(18)?),
 			})
 		})
 		.expect("thread messages")
@@ -985,7 +1035,7 @@ impl Store {
 
 	/// Reminders due at `now`: unanswered threads come back to the inbox;
 	/// answered ones are dropped quietly.
-	pub fn fire_reminders(&self, now: i64, own: &HashMap<String, String>) -> Vec<(String, String)> {
+	pub fn fire_reminders(&self, now: i64, own: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
 		let mut fired = Vec::new();
 		for (account, thread) in self.due("remind_at", now) {
 			let since: i64 = self
@@ -996,16 +1046,14 @@ impl Store {
 					|r| r.get(0),
 				)
 				.expect("remind since");
-			let me = own.get(&account).map(String::as_str).unwrap_or_default();
-			let answered: bool = self
+			let mine = own.get(&account).map(Vec::as_slice).unwrap_or_default();
+			let answered = self
 				.conn
-				.query_row(
-					"SELECT EXISTS(SELECT 1 FROM messages WHERE account = ?1 AND thread = ?2
-                        AND date > ?3 AND from_addr != ?4)",
-					params![account, thread, since, me],
-					|r| r.get(0),
-				)
-				.expect("answered");
+				.prepare_cached("SELECT from_addr FROM messages WHERE account = ?1 AND thread = ?2 AND date > ?3")
+				.expect("answered")
+				.query_map(params![account, thread, since], |r| r.get::<_, String>(0))
+				.expect("answered")
+				.any(|from| !mine.contains(&from.expect("from address")));
 			self.conn
 				.execute(
 					"UPDATE threads SET remind_at = NULL,
@@ -1472,9 +1520,70 @@ mod tests {
 	fn acct(gatekeeper: bool) -> AccountRef {
 		AccountRef {
 			key: "a".into(),
-			address: "me@x.org".into(),
+			own: vec!["me@x.org".into(), "sales@x.org".into()],
+			default_from: "me@x.org".into(),
 			gatekeeper,
 		}
+	}
+
+	#[test]
+	fn replies_go_out_from_the_address_the_mail_was_sent_to() {
+		let s = Store::in_memory();
+		let mut a = acct(false);
+		a.default_from = "sales@x.org".into();
+		let sent_to = |id: &str, from: &str, to: &str, cc: &str, delivered: &[&str]| {
+			let addr = |addr: &str| Addr {
+				name: String::new(),
+				addr: addr.into(),
+			};
+			let mut p = msg(id, &[], from, id, 1, false);
+			p.to = vec![addr("list@y"), addr(to)];
+			p.cc = vec![addr(cc)];
+			p.delivered_to = delivered.iter().map(|d| d.to_string()).collect();
+			let thread = s.insert("a", INBOX, None, false, true, &p).thread;
+			a.reply_from(&s.thread("a", &thread)[0])
+		};
+		assert_eq!(sent_to("to", "ann@y", "me@x.org", "sales@x.org", &[]), "me@x.org");
+		assert_eq!(
+			sent_to("cc", "ann@y", "bob@y", "me@x.org", &["sales@x.org"]),
+			"me@x.org"
+		);
+		let both = ["me@x.org", "sales@x.org"];
+		assert_eq!(sent_to("bcc", "ann@y", "bob@y", "carl@y", &both), "sales@x.org");
+		assert_eq!(sent_to("box", "ann@y", "bob@y", "carl@y", &["me@x.org"]), "me@x.org");
+		assert_eq!(sent_to("none", "ann@y", "bob@y", "carl@y", &[]), "sales@x.org");
+		assert_eq!(sent_to("mine", "me@x.org", "bob@y", "carl@y", &[]), "me@x.org");
+	}
+
+	#[test]
+	fn mail_from_an_alias_is_the_users() {
+		let s = Store::in_memory();
+		let thread = s
+			.insert(
+				"a",
+				INBOX,
+				Some(1),
+				true,
+				true,
+				&msg("q", &[], "ann@y", "Hi", 10, false),
+			)
+			.thread;
+		s.insert(
+			"a",
+			SENT,
+			Some(2),
+			true,
+			true,
+			&msg("r", &["q"], "sales@x.org", "Re: Hi", 20, false),
+		);
+		let row = s.thread_row(&acct(true), &thread, false).unwrap();
+		assert!(row.mine);
+		assert_eq!(row.from_addr, "ann@y");
+		let own = HashMap::from([("a".to_string(), acct(false).own)]);
+		s.set_reminder("a", &thread, 30, 5);
+		assert!(s.fire_reminders(30, &own).is_empty(), "ann wrote after it was set");
+		s.set_reminder("a", &thread, 30, 15);
+		assert_eq!(s.fire_reminders(30, &own).len(), 1, "only the alias wrote since");
 	}
 
 	#[test]
@@ -1692,7 +1801,7 @@ mod tests {
 			true,
 			&msg("r2", &["s2"], "bob@y", "Re: Other", 50, false),
 		);
-		let own = HashMap::from([("a".to_string(), "me@x.org".to_string())]);
+		let own = HashMap::from([("a".to_string(), acct(false).own)]);
 		assert_eq!(s.fire_reminders(100, &own), vec![("a".to_string(), "s1".to_string())]);
 		let v = s.inbox(&[acct(false)], 101);
 		let row = v.important.iter().find(|t| t.thread == "s1").unwrap();

@@ -224,7 +224,9 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 `link_routes`: sites whose links, opened by another app, go to a workspace (`workspace` id, `sites`); matched by
 `workspace::workspace_for_link` in the `AppEvent::OpenExternalLink` handler.
 
-Per mail account: `calendar` (bool, default true) and `caldav_url` (CalDAV server override).
+Per mail account: `calendar` (bool, default true), `caldav_url` (CalDAV server override), `aliases` (`address`, `name`,
+`signature`; empty ones fall back to the account's) and `default_from` (address new mail goes out from, empty = the account's own).
+Read them through `mail::identities()` / `mail::default_identity()`.
 `calendar_feeds`: subscribed ICS feeds (`id`, `url`, `name`, `color`, `scope`), run as read-only sources keyed `feed<hex id>`.
 
 Calendar interchange: `.ics` import (`calendar::import`, Google `events.import`, Graph POST with mapped recurrence,

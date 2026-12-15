@@ -87,6 +87,11 @@ class Element {
   return { nodes, messages, timers, mail: context.window.__mail, search, list };
 }
 
+// A workspace account as Rust hands it over, its own address first.
+function identity(key, address, ...aliases) {
+  return { key, address, default_from: address, identities: [address, ...aliases].map(a => ({ address: a, name: '' })) };
+}
+
 // What Rust keeps of a page's drafts (mail.rs store_draft): the last write of
 // a key wins, attachments only when they come, newest first.
 function storedDrafts(messages, ws) {
@@ -103,11 +108,47 @@ function storedDrafts(messages, ws) {
   return Array.from(store.values()).reverse();
 }
 
+function checkAliases(html) {
+  // A reply goes out from the address Rust picked, and reply all writes to
+  // none of the account's own addresses.
+  const shop = boot(html);
+  const lastDraft = () => shop.messages.filter(m => m.type === 'save_draft').pop().draft;
+  const shopAccounts = [{ ...identity('shop', 'me@shop.test', 'sales@brand.test'), default_from: 'sales@brand.test' }, identity('home', 'me@home.test')];
+  shop.mail.setup({ ws: 'work', ai: true, accounts: shopAccounts });
+  shop.mail.open('shop', 't1', false);
+  const order = { id: 1, date: 1, subject: 'Order', from: { name: '', addr: 'anna@x.test' }, to: [{ name: '', addr: 'Sales@brand.test' }, { name: '', addr: 'bob@x.test' }],
+    cc: [{ name: '', addr: 'me@shop.test' }], text: 'Hi', seen: true, body_loaded: true };
+  shop.mail.thread({ account: 'shop', thread: 't1', messages: [order], reply_from: 'me@shop.test' });
+  assert.match(shop.nodes.get('detail-pane').innerHTML, /to me, bob@x\.test, me/);
+  shop.mail.key({ key: 'a' });
+  const slot = () => shop.nodes.get('reply-slot').innerHTML;
+  assert.match(slot(), /id="c-to" value="anna@x\.test"/);
+  assert.match(slot(), /id="c-cc" value="bob@x\.test"/);
+  assert.match(slot(), /<optgroup label="me@shop\.test">/);
+  assert.match(slot(), /selected>me@shop\.test</);
+  const from = shop.nodes.get('c-from');
+  from.value = JSON.stringify(['shop', 'sales@brand.test']); from.fire('change');
+  assert.equal(lastDraft().account, 'shop');
+  assert.equal(lastDraft().from, 'sales@brand.test');
+  // A removed alias falls back to the account's default.
+  shop.mail.openDraft({ key: 'new:old', account: 'shop', from: 'gone@brand.test', mode: 'new', to: '', cc: '', bcc: '', subject: '', body: '', attachments: [] });
+  assert.match(shop.nodes.get('detail-pane').innerHTML, /selected>sales@brand\.test</);
+  // A refused message leaves the composer in use alone, and opens in a free one.
+  const turnedDown = { key: 'new:no', account: 'shop', from: 'sales@brand.test', mode: 'new', to: 'z@x', cc: '', bcc: '', subject: 'Refused', body: '', attachments: [] };
+  shop.mail.sendRefused({ id: 9, draft: turnedDown, error: 'Sender not allowed' });
+  assert.doesNotMatch(shop.nodes.get('detail-pane').innerHTML, /Refused/);
+  const idle = boot(html);
+  idle.mail.setup({ ws: 'work', ai: true, accounts: shopAccounts });
+  idle.mail.sendRefused({ id: 9, draft: turnedDown, error: 'Sender not allowed' });
+  assert.match(idle.nodes.get('detail-pane').innerHTML, /value="Refused"/);
+  assert.match(idle.nodes.get('detail-pane').innerHTML, /Sender not allowed/);
+}
+
 function checkSearch(html) {
   const page = boot(html);
   const { nodes, messages, timers, mail, search, list } = page;
   const last = () => messages[messages.length - 1];
-  function setup(ws) { mail.setup({ ws, ai: true, accounts: [{ key: 'acc', address: 'me@example.com' }] }); }
+  function setup(ws) { mail.setup({ ws, ai: true, accounts: [identity('acc', 'me@example.com')] }); }
   function type(query) {
     search.value = query; search.fire('input');
     for (const [id, fn] of timers) { timers.delete(id); fn(); }
@@ -208,7 +249,7 @@ function checkSearch(html) {
   assert.match(nodes.get('detail-pane').innerHTML, /value="Meeting &amp; notes"/);
   // Two accounts can have the same thread id. Click a saved reply whose
   // From was changed: it belongs under the original account's messages.
-  function team() { mail.setup({ ws: 'team', accounts: [{ key: 'from' }, { key: 'owner' }] }); }
+  function team() { mail.setup({ ws: 'team', accounts: [identity('from', 'from@example.com'), identity('owner', 'owner@example.com')] }); }
   team();
   const reply = { ...draft, key: 'reply:owner:same', mode: 'reply', account: 'from', thread_account: 'owner',
     thread: 'same', message: 7, subject: 'Re: Proposal', body: 'Reply text' };
@@ -231,7 +272,7 @@ function checkSearch(html) {
   assert.match(nodes.get('detail-pane').innerHTML, /Context/);
   assert.match(nodes.get('reply-slot').innerHTML, /value="Revised subject"/);
   assert.match(nodes.get('reply-slot').innerHTML, /AI revision/);
-  mail.setup({ws: 'team', accounts: [{key: 'from'}]});
+  mail.setup({ws: 'team', accounts: [identity('from', 'from@example.com')]});
   assert.ok(!nodes.get('panel').classList.contains('detail'), 'revoked account cannot be restored');
   assert.ok(messages.every(message => message.type !== 'ai'));
 
@@ -277,7 +318,7 @@ function checkSearch(html) {
 
   // Restart: a new page has only the store, and the workspace's newest draft
   // comes back as it was left.
-  const accounts = [{ key: 'acc', address: 'me@example.com' }];
+  const accounts = [identity('acc', 'me@example.com')];
   const view = { new_senders: [], important: [], other: [] };
   const again = boot(html);
   again.mail.setup({ ws: 'work', ai: true, accounts });

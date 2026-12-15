@@ -295,6 +295,7 @@ enum AppEvent {
 	MailPage(mail::Message),          // message from the mail page
 	OpenMailThread(mail::Item, bool), // open a conversation in the mail tab; true when from notes
 	MailVerify(String),               // Settings → Mail "Check connection" for this account key
+	MailImportAliases(String),        // Settings → Mail "Import from Gmail" for this account key
 	MailSignIn(String),               // Settings → Mail "Sign in with Google/Microsoft" for this account key
 	ToggleCalendar,                   // ⌘⇧G — show/hide the pane on Calendar
 	ShowCalendar,                     // the pane on Calendar, if not already
@@ -1966,6 +1967,11 @@ fn main() {
 						Some("mail_sign_in") => {
 							if let Some(id) = v["id"].as_str() {
 								let _ = p.send_event(AppEvent::MailSignIn(id.to_string()));
+							}
+						}
+						Some("mail_import_aliases") => {
+							if let Some(id) = v["id"].as_str() {
+								let _ = p.send_event(AppEvent::MailImportAliases(id.to_string()));
 							}
 						}
 						Some("calendar_connect") => {
@@ -4138,6 +4144,7 @@ fn main() {
                         mail_status.get(&key).cloned().unwrap_or(("connecting", String::new()));
                     serde_json::json!({
                         "key": key, "address": a.address, "name": a.name, "color": mail::account_color(a, i),
+                        "identities": mail::identities(a), "default_from": mail::default_identity(a).address,
                         "state": state, "message": message,
                     })
                 })
@@ -6736,6 +6743,8 @@ fn main() {
                         item: None,
                         text: String::new(),
                         body: String::new(),
+                        from_account: String::new(),
+                        from: String::new(),
                         times: false,
                     };
                     engine.send(mail::Command::Page { ws, accounts, req });
@@ -11890,15 +11899,11 @@ fn main() {
                             let me = account.as_ref().and_then(|k| cfg.mail_accounts.iter().find(|a| mail::hex(&a.id) == *k));
                             match (account, me) {
                                 (Some(account), Some(me)) => {
-                                    let me_line = if me.name.is_empty() {
-                                        me.address.clone()
-                                    } else {
-                                        format!("{} <{}>", me.name, me.address)
-                                    };
+                                    let me = mail::default_identity(me);
                                     let prompt = mail::follow_up_prompt(
                                         &mail::untrusted(&calendar::prompt_text(&event)),
-                                        &me_line,
-                                        !me.signature.trim().is_empty(),
+                                        &me.line(),
+                                        me.has_signature(),
                                         &section.body,
                                     );
                                     let to = event
@@ -12033,6 +12038,21 @@ fn main() {
                         })
                     }
                     _ => {}
+                }
+            }
+
+            // ── Settings → Mail "Import from Gmail" (ACC-6a) ───────────────────
+            Event::UserEvent(AppEvent::MailImportAliases(key)) => {
+                let account = cfg
+                    .mail_accounts
+                    .iter()
+                    .find(|a| mail::hex(&a.id) == key)
+                    .and_then(|a| mail::password(&a.id).map(|secret| mail::Account::resolve(a, secret)));
+                match (account, &mail_engine) {
+                    (Some(account), Some(engine)) => engine.send(mail::Command::ImportAliases(account)),
+                    _ => {
+                        let _ = settings_wv.evaluate_script(&aliases_imported_script(&key, "Sign in with Google first.", None));
+                    }
                 }
             }
 
@@ -12310,6 +12330,41 @@ fn main() {
                             ));
                         }
                     }
+                }
+                mail::Event::Aliases { account, result } => {
+                    let merged = result.and_then(|(found, default)| {
+                        let a = cfg
+                            .mail_accounts
+                            .iter_mut()
+                            .find(|a| mail::hex(&a.id) == account)
+                            .ok_or("The account was removed")?;
+                        let added = mail::merge_aliases(a, found, &default);
+                        Ok((added, serde_json::json!({ "aliases": a.aliases, "default_from": a.default_from })))
+                    });
+                    let script = match merged {
+                        Ok((added, now)) => {
+                            cfg.save();
+                            sync_mail_accounts!();
+                            let message = match added {
+                                0 => "No new aliases in Gmail".to_string(),
+                                1 => "Added 1 alias".to_string(),
+                                n => format!("Added {n} aliases"),
+                            };
+                            aliases_imported_script(&account, &message, Some(now))
+                        }
+                        Err(e) => aliases_imported_script(&account, &e, None),
+                    };
+                    let _ = settings_wv.evaluate_script(&script);
+                }
+                mail::Event::SendRefused { id, draft, error } => {
+                    let here = mail::accounts_in(&cfg.mail_accounts, &workspace_manager.active().id);
+                    if here.contains(&draft.account) {
+                        let _ = mail_wv.evaluate_script(&mail::script(
+                            "sendRefused",
+                            &serde_json::json!({ "id": id, "draft": draft, "error": error }),
+                        ));
+                    }
+                    toast!(format!("{error} — the message is back in Mail → Drafts."), "\u{26A0}\u{FE0F}", "Not sent");
                 }
                 mail::Event::Verified { account, result } => {
                     let _ = settings_wv.evaluate_script(&format!(
@@ -14768,6 +14823,18 @@ fn mail_status_script(status: &HashMap<String, (&'static str, String)>) -> Strin
 	format!(
 		"window.__setMailStatus && window.__setMailStatus({})",
 		serde_json::Value::Object(json)
+	)
+}
+
+/// Script showing how an alias import for account `key` went in Settings → Mail:
+/// `now` is its `{aliases, default_from}` after one that worked. Not the whole
+/// config, which would redraw over what is being typed.
+fn aliases_imported_script(key: &str, message: &str, now: Option<serde_json::Value>) -> String {
+	format!(
+		"window.__mailAliasesImported && window.__mailAliasesImported({}, {}, {})",
+		serde_json::json!(key),
+		serde_json::json!(message),
+		serde_json::json!(now),
 	)
 }
 

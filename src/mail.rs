@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use crate::config::{MailAccount, MailAuth, MailProvider, SmtpSecurity};
+use crate::config::{MailAccount, MailAlias, MailAuth, MailProvider, SmtpSecurity};
 use crate::mail_parse::{self, Parsed};
 use crate::mail_store::{AccountRef, MessageView, ServerRef, Store, ARCHIVE, INBOX, JUNK, SENT};
 
@@ -45,14 +45,75 @@ const SEARCH_LIMIT: usize = 50;
 
 // ── Accounts ──────────────────────────────────────────────────────────────────
 
+/// An address an account sends from, with the name and signature that go with it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Identity {
+	/// Lowercase.
+	pub address: String,
+	pub name: String,
+	pub signature: String,
+}
+
+impl Identity {
+	/// As a mail header shows it: `Name <address>`, or the address alone.
+	pub fn line(&self) -> String {
+		if self.name.is_empty() {
+			self.address.clone()
+		} else {
+			format!("{} <{}>", self.name, self.address)
+		}
+	}
+
+	pub fn has_signature(&self) -> bool {
+		!self.signature.trim().is_empty()
+	}
+}
+
+/// What `a` can send as, its own address first. Aliases still being typed in
+/// Settings, or listed twice, are left out.
+pub fn identities(a: &MailAccount) -> Vec<Identity> {
+	let mut out = vec![Identity {
+		address: a.address.trim().to_ascii_lowercase(),
+		name: a.name.trim().to_string(),
+		signature: a.signature.clone(),
+	}];
+	for alias in &a.aliases {
+		let address = alias.address.trim().to_ascii_lowercase();
+		if address.parse::<lettre::Address>().is_err() || out.iter().any(|i| i.address == address) {
+			continue;
+		}
+		let name = alias.name.trim();
+		out.push(Identity {
+			address,
+			name: if name.is_empty() { a.name.trim() } else { name }.to_string(),
+			signature: if alias.signature.trim().is_empty() {
+				a.signature.clone()
+			} else {
+				alias.signature.clone()
+			},
+		});
+	}
+	out
+}
+
+/// The one of `identities(a)` new mail goes out from.
+pub fn default_identity(a: &MailAccount) -> Identity {
+	let all = identities(a);
+	let chosen = a.default_from.trim();
+	let at = all.iter().position(|i| i.address.eq_ignore_ascii_case(chosen));
+	all[at.unwrap_or(0)].clone()
+}
+
 /// An account with its servers resolved and its password read.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Account {
 	pub key: String,
 	pub provider: MailProvider,
 	pub address: String,
-	pub name: String,
-	pub signature: String,
+	/// What it can send as: its own address, then its aliases.
+	pub identities: Vec<Identity>,
+	/// Address of the one new mail goes out from.
+	pub default_from: String,
 	pub gatekeeper: bool,
 	pub imap_host: String,
 	pub imap_port: u16,
@@ -142,8 +203,8 @@ impl Account {
 		Self {
 			key: hex(&a.id),
 			provider: a.provider,
-			name: a.name.trim().to_string(),
-			signature: a.signature.clone(),
+			identities: identities(a),
+			default_from: default_identity(a).address,
 			gatekeeper: a.gatekeeper,
 			imap_host,
 			imap_port,
@@ -163,9 +224,20 @@ impl Account {
 	fn as_ref(&self) -> AccountRef {
 		AccountRef {
 			key: self.key.clone(),
-			address: self.address.clone(),
+			own: self.own(),
+			default_from: self.default_from.clone(),
 			gatekeeper: self.gatekeeper,
 		}
+	}
+
+	fn own(&self) -> Vec<String> {
+		self.identities.iter().map(|i| i.address.clone()).collect()
+	}
+
+	/// The identity with address `from`; empty is the account's default.
+	fn identity(&self, from: &str) -> Option<&Identity> {
+		let from = if from.is_empty() { &self.default_from } else { from };
+		self.identities.iter().find(|i| i.address.eq_ignore_ascii_case(from))
 	}
 }
 
@@ -394,6 +466,9 @@ pub enum Verb {
 pub struct Draft {
 	pub key: String,
 	pub account: String,
+	/// Which of the account's addresses it goes out from; empty for its default.
+	#[serde(default)]
+	pub from: String,
 	/// `new`, `reply`, `all` or `forward`.
 	pub mode: String,
 	#[serde(default)]
@@ -509,6 +584,11 @@ pub enum PageRequest {
 		/// Drafts: what is in the composer — notes, or an earlier draft.
 		#[serde(default)]
 		body: String,
+		/// Drafts: the composer's From, its account and address.
+		#[serde(default)]
+		from_account: String,
+		#[serde(default)]
+		from: String,
 		/// Drafts: offer my free times (calendar AI-2); main.rs adds them to
 		/// `text` before the request reaches the engine.
 		#[serde(default)]
@@ -639,6 +719,9 @@ pub enum Command {
 		client_secret: String,
 		hint: String,
 	},
+	/// Read the account's send-as addresses from Gmail; answered with
+	/// `Event::Aliases`.
+	ImportAliases(Account),
 	Page {
 		ws: String,
 		accounts: Vec<String>,
@@ -720,6 +803,18 @@ pub enum Event {
 	SignedIn {
 		account: String,
 		result: Result<String, String>,
+	},
+	/// The addresses Gmail lets the account send from, without its own, and
+	/// the one it sends from by default.
+	Aliases {
+		account: String,
+		result: Result<(Vec<MailAlias>, String), String>,
+	},
+	/// The server refused a queued message for good: it is a draft again.
+	SendRefused {
+		id: i64,
+		draft: Draft,
+		error: String,
 	},
 	Notify {
 		item: Item,
@@ -883,12 +978,12 @@ impl Shared {
 			.collect()
 	}
 
-	fn own_addresses(&self) -> HashMap<String, String> {
+	fn own_addresses(&self) -> HashMap<String, Vec<String>> {
 		self.accounts
 			.lock()
 			.unwrap()
 			.values()
-			.map(|a| (a.key.clone(), a.address.clone()))
+			.map(|a| (a.key.clone(), a.own()))
 			.collect()
 	}
 
@@ -1009,6 +1104,16 @@ async fn run(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Command>) {
 						None => Err("OAuth works for Gmail and Outlook accounts.".into()),
 					};
 					shared.emit(Event::SignedIn { account: key, result });
+				});
+			}
+			Command::ImportAliases(account) => {
+				let shared = shared.clone();
+				tokio::spawn(async move {
+					let result = gmail_aliases(&account).await;
+					shared.emit(Event::Aliases {
+						account: account.key,
+						result,
+					});
 				});
 			}
 			Command::Verify(account) => {
@@ -1672,7 +1777,7 @@ fn arrive(shared: &Shared, account: &Account, arrivals: Vec<Arrival>) {
 			}
 			continue;
 		}
-		if a.seen || *from == account.address {
+		if a.seen || aref.owns(from) {
 			continue;
 		}
 		let gatekept = account.gatekeeper && store.gate(key, from).is_none();
@@ -1733,6 +1838,74 @@ async fn verify(account: &Account) -> Result<(), String> {
 // ── On-demand fetch ───────────────────────────────────────────────────────────
 
 /// The full raw message, from wherever it is on the server now.
+const GMAIL_SEND_AS: &str = "https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs";
+
+/// The addresses Gmail lets `account` send from (ACC-6a), and its default one.
+/// The mail sign-in's own permission covers the request.
+async fn gmail_aliases(account: &Account) -> Result<(Vec<MailAlias>, String), String> {
+	let oauth = account
+		.oauth
+		.as_ref()
+		.filter(|_| account.provider == MailProvider::Gmail)
+		.ok_or("Sign in with Google to import aliases.")?;
+	let token = crate::mail_oauth::access_token(oauth).await?;
+	let resp = crate::http::send(crate::http::Request::new("GET", GMAIL_SEND_AS).bearer(&token)).await?;
+	if resp.ok() {
+		return Ok(parse_send_as(&resp.json()?));
+	}
+	let body = resp.json().unwrap_or_default();
+	let message = body["error"]["message"].as_str().unwrap_or_default();
+	if resp.body.contains("accessNotConfigured") || resp.body.contains("SERVICE_DISABLED") {
+		return Err(format!(
+			"The Gmail API is off for the OAuth client's Cloud project. Turn it on: https://console.cloud.google.com/apis/library/gmail.googleapis.com — {message}"
+		));
+	}
+	Err(if message.is_empty() {
+		format!("Gmail answered {}", resp.status)
+	} else {
+		message.to_string()
+	})
+}
+
+/// Gmail's send-as list as aliases. One waiting for its verification mail is
+/// left out: Gmail would put the main address in its place.
+fn parse_send_as(body: &serde_json::Value) -> (Vec<MailAlias>, String) {
+	let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().trim().to_string();
+	let mut aliases = Vec::new();
+	let mut default = String::new();
+	for s in body["sendAs"].as_array().into_iter().flatten() {
+		if s["verificationStatus"] == "pending" {
+			continue;
+		}
+		let address = text(&s["sendAsEmail"]).to_ascii_lowercase();
+		if s["isDefault"] == true {
+			default.clone_from(&address);
+		}
+		if s["isPrimary"] != true {
+			aliases.push(MailAlias {
+				address,
+				name: text(&s["displayName"]),
+				signature: mail_parse::html_to_text(&text(&s["signature"])).trim().to_string(),
+			});
+		}
+	}
+	(aliases, default)
+}
+
+/// Add what Gmail listed to `a`, keeping the aliases the user already has.
+/// Gmail's default is taken only with the first aliases: later an empty
+/// `default_from` is the user's own choice. Returns how many are new.
+pub fn merge_aliases(a: &mut MailAccount, found: Vec<MailAlias>, default: &str) -> usize {
+	let known: HashSet<String> = identities(a).into_iter().map(|i| i.address).collect();
+	let before = a.aliases.len();
+	a.aliases
+		.extend(found.into_iter().filter(|f| !known.contains(&f.address)));
+	if before == 0 && a.default_from.is_empty() && !default.eq_ignore_ascii_case(a.address.trim()) {
+		a.default_from = default.to_string();
+	}
+	a.aliases.len() - before
+}
+
 async fn fetch_raw(shared: &Shared, account: &Account, r: &ServerRef) -> Result<Vec<u8>, String> {
 	let mut session = connect(account).await?;
 	let folders = match shared.folders.lock().unwrap().get(&account.key).cloned() {
@@ -2092,11 +2265,24 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 			item: Some(item),
 			text,
 			body,
+			from_account,
+			from,
 			..
 		} if kind == "draft" && accounts.contains(&item.account) => {
 			let attachments = attachments_text(shared, &item).await;
 			let key = format!("reply:{}:{}", item.account, item.thread);
-			match draft_prompt(shared, &item, &text, &body, &attachments) {
+			let sender = accounts
+				.contains(&from_account)
+				.then(|| shared.account(&from_account))
+				.flatten();
+			let Some(me) = sender.as_ref().and_then(|a| a.identity(&from)) else {
+				to_page(script(
+					"draftFailed",
+					&serde_json::json!({ "key": key, "message": "Choose another From: this address is no longer available." }),
+				));
+				return;
+			};
+			match draft_prompt(shared, &item, me, &text, &body, &attachments) {
 				Some(prompt) => shared.emit(Event::Job {
 					job: Job::Draft { key },
 					prompt,
@@ -2211,8 +2397,10 @@ async fn send_thread(shared: &Shared, ws: &str, account_key: &str, thread: &str,
 		.map(|m| m.from.addr.clone())
 		.collect();
 	let draft = store.draft(&format!("reply:{account_key}:{thread}"));
-	let row = store.thread_row(&account.as_ref(), thread, false);
+	let aref = account.as_ref();
+	let row = store.thread_row(&aref, thread, false);
 	drop(store);
+	let reply_from = aref.answers(&messages).map(|m| aref.reply_from(m));
 	shared.emit(Event::ToPage {
 		ws: ws.to_string(),
 		script: script(
@@ -2226,7 +2414,7 @@ async fn send_thread(shared: &Shared, ws: &str, account_key: &str, thread: &str,
 				"images": images,
 				"draft": draft.and_then(|d| stored_draft(&d)),
 				"row": row,
-				"me": account.address,
+				"reply_from": reply_from,
 			}),
 		),
 	});
@@ -2588,14 +2776,17 @@ fn build_message(
 	if to.is_empty() && cc.is_empty() && bcc.is_empty() {
 		return Err("Add a recipient.".into());
 	}
+	let me = account.identity(&draft.from).ok_or_else(|| {
+		format!(
+			"{} is no longer an address of this account. Choose another From.",
+			draft.from
+		)
+	})?;
 	let from: Mailbox = Mailbox::new(
-		(!account.name.is_empty()).then(|| account.name.clone()),
-		account
-			.address
-			.parse()
-			.map_err(|e| format!("{}: {e}", account.address))?,
+		(!me.name.is_empty()).then(|| me.name.clone()),
+		me.address.parse().map_err(|e| format!("{}: {e}", me.address))?,
 	);
-	let domain = account.address.split('@').nth(1).unwrap_or("octoweb.local");
+	let domain = me.address.split('@').nth(1).unwrap_or("octoweb.local");
 	let message_id = format!("{}@{domain}", random_hex());
 	let mut builder = lettre::Message::builder()
 		.from(from)
@@ -2617,7 +2808,7 @@ fn build_message(
 		refs.push(m.message_id.clone());
 		builder = builder.references(refs.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" "));
 	}
-	let (text, html) = compose_bodies(&draft.body, &account.signature, original, &draft.mode);
+	let (text, html) = compose_bodies(&draft.body, &me.signature, original, &draft.mode);
 	let alternative = MultiPart::alternative_plain_html(text, html);
 	let mut files: Vec<(String, String, Vec<u8>)> = forwarded;
 	for f in &draft.attachments {
@@ -2926,6 +3117,37 @@ fn inline_md(line: &str) -> String {
 	out
 }
 
+/// SMTP codes about the login, not the message: the password or the sign-in
+/// can be put right while the message waits.
+const SMTP_LOGIN_CODES: [&str; 4] = ["530", "534", "535", "538"];
+
+/// Whether the server turned the message itself down for good, as it does with
+/// a sender address it does not accept: sending it again changes nothing.
+fn refused(e: &lettre::transport::smtp::Error) -> bool {
+	e.is_permanent()
+		&& e.status()
+			.is_none_or(|code| !SMTP_LOGIN_CODES.contains(&code.to_string().as_str()))
+}
+
+/// Take a refused message out of the outbox and make it a draft again. False
+/// for one queued before drafts were kept, which has nothing to come back as.
+fn return_refused(shared: &Shared, id: i64, error: String) -> bool {
+	let store = shared.store();
+	let Some(mut draft) = store.send_draft(id).and_then(|json| stored_draft(&json)) else {
+		return false;
+	};
+	// A conversation keeps one reply draft: one begun since this was queued stays.
+	if store.draft(&draft.key).is_some() {
+		draft.key = format!("new:{}", random_hex());
+	}
+	store.cancel_send(id);
+	let json = serde_json::to_string(&draft).expect("draft");
+	store.save_draft(&draft.key, &json, now());
+	drop(store);
+	shared.emit(Event::SendRefused { id, draft, error });
+	true
+}
+
 /// Send what is due; afterwards file it in Sent and set its reminder.
 async fn send_due(shared: &Shared) {
 	let due = shared.store().due_sends(now());
@@ -2934,8 +3156,12 @@ async fn send_due(shared: &Shared) {
 			continue;
 		};
 		let late = now() - out.send_at > LATE_SEND_SECS;
+		// The message's own From, an alias included, so SPF is checked against
+		// its domain; its mailbox receives the bounces.
+		let sender = mail_parse::parse(&out.raw, &out.message_id).map_or_else(String::new, |p| p.from.addr);
+		let mut turned_down = false;
 		let envelope = match (
-			account.address.parse::<lettre::Address>(),
+			sender.parse::<lettre::Address>(),
 			out.recipients
 				.iter()
 				.map(|r| r.parse::<lettre::Address>())
@@ -2947,11 +3173,10 @@ async fn send_due(shared: &Shared) {
 		let result = match (envelope, smtp(&account).await) {
 			(Ok(envelope), Ok(transport)) => {
 				use lettre::AsyncTransport;
-				transport
-					.send_raw(&envelope, &out.raw)
-					.await
-					.map(|_| ())
-					.map_err(|e| format!("SMTP: {e}"))
+				transport.send_raw(&envelope, &out.raw).await.map(|_| ()).map_err(|e| {
+					turned_down = refused(&e);
+					format!("SMTP: {e}")
+				})
 			}
 			(Err(e), _) | (_, Err(e)) => Err(e),
 		};
@@ -2968,6 +3193,9 @@ async fn send_due(shared: &Shared) {
 			}
 			Err(e) => {
 				tracing::warn!(account = %account.key, error = %e, "send failed");
+				if turned_down && return_refused(shared, out.id, e.clone()) {
+					continue;
+				}
 				// Try again on the next tick rather than spinning. It stays the same
 				// queued message, so Cancel still finds it, and its draft.
 				shared.store().send_failed(out.id, &e, now() + 60);
@@ -3101,13 +3329,15 @@ const VOICE_SAMPLES: usize = 3;
 /// In an XML block: octomind strips those before matching a message against
 /// capability triggers, so old mail (quotes included) can't switch tools on.
 fn past_replies(shared: &Shared, item: &Item) -> String {
+	let Some(me) = shared.account(&item.account).map(|a| a.as_ref()) else {
+		return String::new();
+	};
 	let store = shared.store();
-	let me = shared.account(&item.account).map(|a| a.address).unwrap_or_default();
 	let Some(them) = store
 		.thread(&item.account, &item.thread)
 		.into_iter()
 		.rev()
-		.find(|m| m.from.addr != me)
+		.find(|m| !me.owns(&m.from.addr))
 		.map(|m| m.from.addr)
 	else {
 		return String::new();
@@ -3208,21 +3438,24 @@ fn attachment_text(mime: &str, name: &str, bytes: &[u8]) -> Option<String> {
 /// The mail writer's input (AI-3, agent `octoweb:mail-writer`): the
 /// conversation, its attachments, the user's voice, the optional instruction
 /// and, in `<text>`, the composer's words — rough notes, or a draft to revise.
-/// The agent's own instructions say what to do with each.
-fn draft_prompt(shared: &Shared, item: &Item, instruction: &str, text: &str, attachments: &str) -> Option<String> {
+/// The agent's own instructions say what to do with each. `me` is who the
+/// composer's From says is writing.
+fn draft_prompt(
+	shared: &Shared,
+	item: &Item,
+	me: &Identity,
+	instruction: &str,
+	text: &str,
+	attachments: &str,
+) -> Option<String> {
 	let thread = thread_text(shared, item)?;
-	let me = shared.account(&item.account)?;
 	let voice = past_replies(shared, item);
 	// Who is writing: on a first reply to someone nothing else names the
 	// user, and the writer would sign "[Your name]".
-	let me_line = if me.name.is_empty() {
-		me.address.clone()
-	} else {
-		format!("{} <{}>", me.name, me.address)
-	};
+	let me_line = me.line();
 	// The app appends the account's signature when one is set; otherwise the
 	// user's sign-off and name belong in the body.
-	let signature = signature_line(!me.signature.trim().is_empty());
+	let signature = signature_line(me.has_signature());
 	let instruction = match instruction.trim() {
 		"" => String::new(),
 		i => format!("\n\nInstruction: {i}"),
@@ -3478,10 +3711,7 @@ pub fn parse_event_line(response: &str) -> Option<String> {
 /// the guests an event drafted from it may have (calendar AI-1), so a
 /// message cannot slip its own addresses into the invitation.
 fn thread_people(shared: &Shared, item: &Item) -> Vec<String> {
-	let me = shared
-		.account(&item.account)
-		.map(|a| a.address.to_lowercase())
-		.unwrap_or_default();
+	let me = shared.account(&item.account).map(|a| a.own()).unwrap_or_default();
 	let mut people: Vec<String> = Vec::new();
 	for m in shared.store().thread(&item.account, &item.thread) {
 		for a in std::iter::once(&m.from)
@@ -3490,7 +3720,7 @@ fn thread_people(shared: &Shared, item: &Item) -> Vec<String> {
 			.chain(&m.cc)
 		{
 			let addr = a.addr.to_lowercase();
-			if !addr.is_empty() && addr != me && !people.contains(&addr) {
+			if !addr.is_empty() && !me.contains(&addr) && !people.contains(&addr) {
 				people.push(addr);
 			}
 		}
@@ -3721,12 +3951,18 @@ fn prepare_agent_draft(store: &Store, accounts: &[AccountRef], draft: &mut Draft
 			return Err("Thread exists in multiple accounts; supply its account key.".into());
 		}
 		let messages = store.thread(&owner.key, thread);
-		let last = messages
-			.iter()
-			.rev()
-			.find(|m| !m.from.addr.eq_ignore_ascii_case(&owner.address))
-			.or(messages.last())
-			.ok_or("Thread is empty.")?;
+		let last = owner.answers(&messages).ok_or("Thread is empty.")?;
+		if draft.from.is_empty() {
+			draft.from = owner.reply_from(last);
+		} else if owner.owns(&draft.from) {
+			draft.from.make_ascii_lowercase();
+		} else {
+			return Err(format!(
+				"{} is not an address of the thread's account. Use one of: {}.",
+				draft.from,
+				owner.own.join(", ")
+			));
+		}
 		draft.account.clone_from(&owner.key);
 		draft.thread_account = Some(owner.key.clone());
 		draft.message = Some(last.id);
@@ -3734,7 +3970,7 @@ fn prepare_agent_draft(store: &Store, accounts: &[AccountRef], draft: &mut Draft
 			draft.mode = "reply".into();
 		}
 		if draft.mode != "forward" && draft.to.is_empty() {
-			draft.to = if last.from.addr.eq_ignore_ascii_case(&owner.address) {
+			draft.to = if owner.owns(&last.from.addr) {
 				last.to.iter().map(|a| a.addr.as_str()).collect::<Vec<_>>().join(", ")
 			} else {
 				last.reply_to.as_ref().unwrap_or(&last.from).addr.clone()
@@ -3779,10 +4015,17 @@ fn prepare_agent_draft(store: &Store, accounts: &[AccountRef], draft: &mut Draft
 		if draft.subject.trim().is_empty() {
 			return Err("Supply a subject for a new message.".into());
 		}
-		let account = accounts
-			.iter()
-			.find(eligible)
-			.ok_or("No such account in this workspace.")?;
+		let mut open = accounts.iter().filter(eligible).peekable();
+		if open.peek().is_none() {
+			return Err("No such account in this workspace.".into());
+		}
+		let account = open
+			.find(|a| draft.from.is_empty() || a.owns(&draft.from))
+			.ok_or_else(|| format!("{} is not an address of a mail account here.", draft.from))?;
+		if draft.from.is_empty() {
+			draft.from.clone_from(&account.default_from);
+		}
+		draft.from.make_ascii_lowercase();
 		draft.account.clone_from(&account.key);
 		draft.mode = "new".into();
 		draft.key = format!("new:{}", random_hex());
@@ -3891,8 +4134,14 @@ mod tests {
 			key: key.into(),
 			provider: MailProvider::Other,
 			address: "me@example.com".into(),
-			name: String::new(),
-			signature: String::new(),
+			identities: ["me@example.com", "sales@example.com"]
+				.map(|address| Identity {
+					address: address.into(),
+					name: String::new(),
+					signature: String::new(),
+				})
+				.into(),
+			default_from: "me@example.com".into(),
 			gatekeeper: false,
 			imap_host: String::new(),
 			imap_port: 0,
@@ -3938,6 +4187,24 @@ mod tests {
 			}),
 		};
 		let ids = vec!["a".to_string(), "b".to_string()];
+		let new_from = |from: &str| McpRequest::CreateDraft {
+			draft: Box::new(Draft {
+				from: from.into(),
+				subject: "Hi".into(),
+				..Default::default()
+			}),
+		};
+		assert!(mcp(&state, "work".into(), ids.clone(), new_from("ceo@else.com"))
+			.await
+			.is_err());
+		mcp(&state, "work".into(), ids.clone(), new_from("Sales@Example.com"))
+			.await
+			.unwrap();
+		let Event::OpenDraft { draft, .. } = rx.try_recv().unwrap() else {
+			panic!("expected draft")
+		};
+		assert_eq!(draft.from, "sales@example.com");
+		state.store().delete_draft(&draft.key);
 		assert!(mcp(&state, "work".into(), ids.clone(), create("a", "")).await.is_err());
 		mcp(&state, "work".into(), ids.clone(), create("", "")).await.unwrap();
 		let Event::OpenDraft { ws, draft } = rx.try_recv().unwrap() else {
@@ -3947,6 +4214,7 @@ mod tests {
 		assert_eq!(draft.subject, "Re: Contract");
 		assert_eq!(draft.to, "anna@example.com");
 		assert_eq!(draft.account, "b");
+		assert_eq!(draft.from, "me@example.com");
 		assert_eq!(draft.thread.as_ref(), Some(&thread));
 		assert_eq!(draft.thread_account.as_deref(), Some("b"));
 		assert_eq!(draft.message, Some(state.store().thread("b", &thread)[0].id));
@@ -4235,6 +4503,8 @@ mod tests {
 			.insert("a".into(), test_mail_account("a"));
 		let state = Arc::new(state);
 		let brief = || PageRequest::Ai {
+			from_account: String::new(),
+			from: String::new(),
 			kind: "brief".into(),
 			item: None,
 			text: String::new(),
@@ -4503,8 +4773,8 @@ mod tests {
 			key: "k".into(),
 			provider: MailProvider::Gmail,
 			address: "me@gmail.com".into(),
-			name: String::new(),
-			signature: String::new(),
+			identities: Vec::new(),
+			default_from: String::new(),
 			gatekeeper: false,
 			imap_host: "127.0.0.1".into(),
 			imap_port,
@@ -4551,6 +4821,8 @@ mod tests {
 			name: String::new(),
 			color: String::new(),
 			signature: String::new(),
+			aliases: Vec::new(),
+			default_from: String::new(),
 			gatekeeper: false,
 			scope: Default::default(),
 			imap_host: String::new(),
@@ -4717,6 +4989,8 @@ mod tests {
 			name: "John".into(),
 			color: String::new(),
 			signature: String::new(),
+			aliases: Vec::new(),
+			default_from: String::new(),
 			gatekeeper: false,
 			scope: Default::default(),
 			imap_host: String::new(),
@@ -4767,6 +5041,8 @@ mod tests {
 				name: "Me".into(),
 				color: String::new(),
 				signature: "Me\nCEO".into(),
+				aliases: Vec::new(),
+				default_from: String::new(),
 				gatekeeper: false,
 				scope: Default::default(),
 				imap_host: String::new(),
@@ -4803,6 +5079,7 @@ mod tests {
 			reply_to: None,
 			to: vec![],
 			cc: vec![],
+			delivered_to: vec![],
 			subject: "Lunch".into(),
 			date: 1_791_885_600,
 			text: Some("Tuesday?".into()),
@@ -4837,6 +5114,29 @@ mod tests {
 			html.contains(&format!("<blockquote style=\"{QUOTE_STYLE}\">said")),
 			"{html}"
 		);
+
+		// From an alias: its address, its name and its own signature; an
+		// address the account does not have is refused.
+		let mut account = account;
+		account.identities.push(Identity {
+			address: "sales@brand.com".into(),
+			name: "Brand Sales".into(),
+			signature: "The shop".into(),
+		});
+		let from = |from: &str| Draft {
+			from: from.into(),
+			..draft.clone()
+		};
+		let built = build_message(&account, &from("sales@brand.com"), None, Vec::new()).unwrap();
+		assert!(built.message_id.ends_with("@brand.com"));
+		let p = mail_parse::parse(&built.raw, "x").unwrap();
+		assert_eq!(
+			(p.from.name.as_str(), p.from.addr.as_str()),
+			("Brand Sales", "sales@brand.com")
+		);
+		let text = p.text.unwrap();
+		assert!(text.contains("The shop") && !text.contains("CEO"), "{text}");
+		assert!(build_message(&account, &from("gone@brand.com"), None, Vec::new()).is_err());
 		assert!(build_message(
 			&account,
 			&Draft {
@@ -4847,6 +5147,92 @@ mod tests {
 			Vec::new()
 		)
 		.is_err());
+	}
+
+	#[test]
+	fn aliases_fall_back_to_the_account_and_skip_bad_entries() {
+		let mut a: MailAccount = serde_json::from_value(serde_json::json!({
+			"id": vec![1; 16], "provider": "gmail", "address": "Me@Shop.com", "name": "Me", "signature": "CEO",
+			"aliases": [
+				{ "address": " Sales@Brand.com ", "name": "Sales", "signature": "The shop" },
+				{ "address": "info@brand.com" },
+				{ "address": "me@shop.com" },
+				{ "address": "half-typed@" },
+				{ "address": "sales@brand.com" },
+			],
+			"default_from": "info@brand.com",
+		}))
+		.unwrap();
+		let lines: Vec<(String, String)> = identities(&a).iter().map(|i| (i.line(), i.signature.clone())).collect();
+		let expected = [
+			("Me <me@shop.com>", "CEO"),
+			("Sales <sales@brand.com>", "The shop"),
+			("Me <info@brand.com>", "CEO"),
+		];
+		assert_eq!(lines, expected.map(|(l, s)| (l.to_string(), s.to_string())));
+		assert_eq!(default_identity(&a).address, "info@brand.com");
+		a.default_from = "removed@brand.com".into();
+		assert_eq!(default_identity(&a).address, "me@shop.com");
+	}
+
+	#[test]
+	fn gmail_send_as_becomes_aliases_without_touching_the_users() {
+		let (found, default) = parse_send_as(&serde_json::json!({ "sendAs": [
+			{ "sendAsEmail": "me@shop.com", "isPrimary": true, "displayName": "Me" },
+			{ "sendAsEmail": "Sales@brand.com", "isDefault": true, "displayName": "Sales", "signature": "<div>The <b>shop</b></div>", "verificationStatus": "accepted" },
+			{ "sendAsEmail": "old@yahoo.com", "verificationStatus": "pending" },
+			{ "sendAsEmail": "info@brand.com" },
+		] }));
+		assert_eq!(default, "sales@brand.com");
+		assert_eq!(found.len(), 2);
+		assert_eq!(found[0].signature, "The shop");
+		let mut a: MailAccount = serde_json::from_value(serde_json::json!({
+			"id": vec![1; 16], "provider": "gmail", "address": "me@shop.com",
+			"aliases": [{ "address": "sales@brand.com", "name": "My own wording" }],
+		}))
+		.unwrap();
+		assert_eq!(merge_aliases(&mut a, found.clone(), &default), 1);
+		assert_eq!(a.aliases[0].name, "My own wording");
+		assert_eq!(a.default_from, "", "the user's choice stays");
+		assert_eq!(merge_aliases(&mut a, found.clone(), &default), 0);
+		a.aliases.clear();
+		assert_eq!(merge_aliases(&mut a, found, &default), 2);
+		assert_eq!(a.default_from, "sales@brand.com");
+	}
+
+	#[test]
+	fn a_refused_message_is_a_draft_again() {
+		let (tx, rx) = std::sync::mpsc::channel();
+		let mut state = shared(Store::in_memory());
+		state.sink = Box::new(move |e| tx.send(e).unwrap());
+		let draft = Draft {
+			key: "new:1".into(),
+			from: "sales@brand.com".into(),
+			..Default::default()
+		};
+		let json = serde_json::to_string(&draft).unwrap();
+		let queue = |draft: Option<&str>| {
+			state
+				.store()
+				.queue_send("a", b"raw", 0, None, None, "m@x", &["z@x".to_string()], draft)
+		};
+		let id = queue(Some(&json));
+		assert!(return_refused(&state, id, "550 not yours".into()));
+		assert!(state.store().due_sends(now()).is_empty());
+		assert!(state.store().draft("new:1").is_some());
+		assert!(matches!(rx.try_recv(), Ok(Event::SendRefused { draft, .. }) if draft.from == "sales@brand.com"));
+		// Another draft has its key by now: both are kept.
+		state.store().save_draft("new:1", "newer", now());
+		assert!(return_refused(&state, queue(Some(&json)), "550 not yours".into()));
+		assert_eq!(state.store().draft("new:1").as_deref(), Some("newer"));
+		assert_eq!(state.store().drafts().len(), 2);
+		let id = queue(None);
+		assert!(!return_refused(&state, id, "550 not yours".into()));
+		assert_eq!(
+			state.store().due_sends(now()).len(),
+			1,
+			"nothing to come back as: it stays queued"
+		);
 	}
 
 	fn shared(store: Store) -> Shared {
@@ -4925,8 +5311,8 @@ mod tests {
 			key: "a".into(),
 			provider: MailProvider::Other,
 			address: "me@example.com".into(),
-			name: String::new(),
-			signature: String::new(),
+			identities: Vec::new(),
+			default_from: String::new(),
 			gatekeeper: false,
 			imap_host: "127.0.0.1".into(),
 			imap_port: port,
@@ -5107,6 +5493,8 @@ mod tests {
 				name: "Don Karter".into(),
 				color: String::new(),
 				signature: String::new(),
+				aliases: Vec::new(),
+				default_from: String::new(),
 				gatekeeper: false,
 				scope: Default::default(),
 				imap_host: "imap.x".into(),
@@ -5128,6 +5516,7 @@ mod tests {
 			"pw".into(),
 		);
 		me.key = "acc".into();
+		let writer = me.identities[0].clone();
 		shared.accounts.lock().unwrap().insert(me.key.clone(), me);
 		let item = Item {
 			account: "acc".into(),
@@ -5137,6 +5526,7 @@ mod tests {
 		let p = draft_prompt(
 			&shared,
 			&item,
+			&writer,
 			" keep it short ",
 			"ok with numbers\nask filing date\n",
 			attachments,
@@ -5153,7 +5543,7 @@ mod tests {
 		assert!(p.contains("<my-past-emails>\nHow I usually write to them"));
 		assert!(p.contains("\n---\nThanks, all good.\n</my-past-emails>"));
 
-		let bare = draft_prompt(&shared, &item, "", "  ", "").unwrap();
+		let bare = draft_prompt(&shared, &item, &writer, "", "  ", "").unwrap();
 		assert!(!bare.contains("Instruction:"));
 		assert!(bare.ends_with("<text>\n\n</text>"));
 	}

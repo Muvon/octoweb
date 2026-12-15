@@ -151,6 +151,7 @@ pub fn html() -> String {
   }
 
   .row input[type="text"],
+  .row input[type="email"],
   .row input[type="password"],
   .row input[type="number"] {
     flex: 1;
@@ -168,9 +169,11 @@ pub fn html() -> String {
     text-align: right;
     transition: background var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
   }
+  .row input[type="email"]:hover,
   .row input[type="text"]:hover,
   .row input[type="password"]:hover,
   .row input[type="number"]:hover { background: var(--fill-hover); }
+  .row input[type="email"]:focus,
   .row input[type="text"]:focus,
   .row input[type="password"]:focus,
   .row input[type="number"]:focus {
@@ -446,6 +449,13 @@ pub fn html() -> String {
   #ext-pick { flex-shrink: 0; margin-left: 12px; }
   .ext-scope .seg { flex-wrap: wrap; }
   .mail-link { color: var(--accent); cursor: pointer; text-decoration: underline; }
+  .proxy-link:disabled { opacity: .45; cursor: default; }
+  .proxy-link:disabled:hover { background: transparent; }
+  .row[hidden], .row-error:empty { display: none; }
+  .row .alias-actions { flex: none; }
+  .alias-import .kb-note { min-width: 0; overflow-wrap: anywhere; }
+  .alias-group { margin: 0 12px 8px; border-radius: var(--r-ctl); box-shadow: 0 0 0 0.5px var(--hairline); }
+  .alias-group + .row { box-shadow: 0 0.5px 0 var(--hairline) inset; }
   .ext-scope .ws-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; vertical-align: 1px; }
 </style>
 </head>
@@ -1628,6 +1638,7 @@ pub fn html() -> String {
   var mailAccounts = [];
   var mailStatus = {};
   var mailCheck = {};
+  var mailAliasImport = {};
   var openMail = -1;
   var mailRemoveArmed = null;
   var mailList = document.getElementById('mail-list');
@@ -1691,6 +1702,90 @@ pub fn html() -> String {
       '<span class="row-hint">Its inbox, search and notifications appear only there.</span></div>' +
       '<span class="seg" role="group" aria-labelledby="mail-' + i + '-scope">' + chips + '</span></div>';
   }
+  // ── Aliases of a mail account ──
+  var ALIAS_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  // One message per alias, '' when it is fine. An empty address is a row still being filled in.
+  function aliasProblems(a) {
+    var own = a.address.trim().toLowerCase(), seen = {};
+    return a.aliases.map(function(alias) {
+      var key = alias.address;
+      if (!key) return '';
+      if (!ALIAS_SHAPE.test(key)) return 'Enter a full address';
+      if (key === own) return 'This is the account’s own address';
+      if (seen[key]) return 'Already added';
+      seen[key] = true;
+      return '';
+    });
+  }
+  function validAliases(a) {
+    var problems = aliasProblems(a);
+    return a.aliases.filter(function(alias, n) { return alias.address && !problems[n]; });
+  }
+  function fromOptions(a) {
+    return '<option value="">' + esc(a.address || 'The account’s address') + '</option>' +
+      validAliases(a).map(function(alias) {
+        return '<option value="' + esc(alias.address) + '"' + (alias.address === a.default_from ? ' selected' : '') + '>' + esc(alias.address) + '</option>';
+      }).join('');
+  }
+  // The import message can carry a link (the page where Google asks for a permission).
+  function linkifyMessage(text) {
+    return esc(text).replace(/https:\/\/[^\s<]*[^\s<.,;:)]/g, function(url) {
+      return '<a class="mail-link" data-url="' + url + '">' + url + '</a>';
+    });
+  }
+  function aliasGroup(alias, i, n, problem) {
+    var id = 'mail-' + i + '-alias-' + n;
+    return '<div class="alias-group" role="group" aria-labelledby="' + id + '-title">' +
+      '<div class="row"><span class="row-label" id="' + id + '-title">Alias ' + (n + 1) + '</span>' +
+        '<button class="proxy-remove" data-alias-remove="' + n + '" aria-label="Remove alias ' + (n + 1) + '">Remove</button></div>' +
+      proxyRow('Address', id + '-address',
+        '<input type="email" id="' + id + '-address" data-alias="address" data-alias-i="' + n + '" placeholder="alias@example.com" value="' + esc(alias.address) + '" spellcheck="false" aria-invalid="' + !!problem + '" aria-describedby="' + id + '-error">' +
+        '<span class="row-error" id="' + id + '-error">' + esc(problem) + '</span>') +
+      proxyRow('Name', id + '-name', '<input type="text" id="' + id + '-name" data-alias="name" data-alias-i="' + n + '" placeholder="Same as the account" value="' + esc(alias.name) + '">') +
+      proxyRow('Signature', id + '-signature', '<textarea id="' + id + '-signature" data-alias="signature" data-alias-i="' + n + '" rows="3" placeholder="Same as the account">' + esc(alias.signature) + '</textarea>') +
+      '</div>';
+  }
+  function aliasRows(a, i) {
+    var id = 'mail-' + i;
+    var imp = mailAliasImport[mailHex(a)] || {};
+    var canImport = a.provider === 'gmail' && a.auth === 'oauth' && a.has_password;
+    var hint = 'Other addresses this mailbox receives mail at. Create them at your provider first, or it may refuse or rewrite them.' +
+      (a.provider === 'outlook' ? ' An administrator must allow sending from aliases in Microsoft 365.' : '');
+    var problems = aliasProblems(a);
+    return '<div class="row with-hint"><div class="row-label-stack"><span class="row-label">Aliases</span><span class="row-hint">' + hint + '</span></div>' +
+        '<span class="proxy-inline alias-actions">' +
+          (canImport ? '<button class="proxy-link" data-alias-import' + (imp.busy ? ' disabled' : '') + '>' + (imp.busy ? 'Importing…' : 'Import from Gmail') + '</button>' : '') +
+          '<button class="proxy-link" data-alias-add>Add alias</button></span></div>' +
+      (canImport && imp.message ? '<div class="row alias-import"><span class="kb-note' + (imp.ok ? '' : ' ext-error') + '" role="status">' + linkifyMessage(imp.message) + '</span></div>' : '') +
+      a.aliases.map(function(alias, n) { return aliasGroup(alias, i, n, problems[n]); }).join('') +
+      '<div class="row with-hint" data-alias-from-row' + (validAliases(a).length ? '' : ' hidden') + '><div class="row-label-stack">' +
+        '<label class="row-label" for="' + id + '-from">Send new mail from</label>' +
+        '<span class="row-hint">Replies go out from the address the mail was sent to.</span></div>' +
+        '<select id="' + id + '-from" data-mail-from>' + fromOptions(a) + '</select></div>';
+  }
+  // Edits update the card in place: a full render here would destroy the field
+  // focus is moving to when the user tabs from one alias field to the next.
+  function refreshAliasState(card, a, i) {
+    aliasProblems(a).forEach(function(problem, n) {
+      var id = '#mail-' + i + '-alias-' + n;
+      card.querySelector(id + '-error').textContent = problem;
+      card.querySelector(id + '-address').setAttribute('aria-invalid', String(!!problem));
+    });
+    var row = card.querySelector('[data-alias-from-row]');
+    row.hidden = !validAliases(a).length;
+    row.querySelector('select').innerHTML = fromOptions(a);
+  }
+  function aliasEdited(card, a, i, el) {
+    var alias = a.aliases[Number(el.dataset.aliasI)], field = el.dataset.alias;
+    var value = field === 'signature' ? el.value : el.value.trim();
+    if (field === 'address') value = value.toLowerCase();
+    // The default follows its address through an edit.
+    if (field === 'address' && a.default_from && a.default_from === alias.address) a.default_from = value;
+    alias[field] = value;
+    saveMail();
+    refreshAliasState(card, a, i);
+  }
+
   function mailBody(a, i) {
     var id = 'mail-' + i;
     var st = mailState(a);
@@ -1735,6 +1830,7 @@ pub fn html() -> String {
         proxyRow('Login', id + '-login', '<input type="text" id="' + id + '-login" data-mail="login" placeholder="Same as the address" value="' + esc(a.login) + '" spellcheck="false">');
     }
     html += proxyRow('Signature', id + '-signature', '<textarea id="' + id + '-signature" data-mail="signature" rows="3" placeholder="Optional">' + esc(a.signature) + '</textarea>') +
+      aliasRows(a, i) +
       '<div class="row with-hint"><div class="row-label-stack"><span class="row-label" id="' + id + '-gk">Gatekeeper</span>' +
         '<span class="row-hint">Mail from senders you never wrote to or heard from waits in New senders until you accept or block them.</span></div>' +
         '<button class="toggle' + (a.gatekeeper ? ' on' : '') + '" data-mail-gk role="switch" aria-checked="' + a.gatekeeper + '" aria-labelledby="' + id + '-gk"></button></div>' +
@@ -1800,6 +1896,12 @@ pub fn html() -> String {
   }
   window.__setMailStatus = function(status) { mailStatus = status; renderMailKeepFocus(); };
   window.__mailVerified = function(key, error) { mailCheck[key] = error || 'ok'; renderMailKeepFocus(); };
+  window.__mailAliasesImported = function(key, message, now) {
+    mailAliasImport[key] = { message: message, ok: !!now };
+    var a = mailAccounts.find(function(x) { return mailHex(x) === key; });
+    if (a && now) Object.assign(a, now);
+    renderMailKeepFocus();
+  };
   function renderMailKeepFocus() {
     var active = document.activeElement;
     if (active && mailList.contains(active) && active.tagName !== 'BUTTON') return;
@@ -1866,6 +1968,28 @@ pub fn html() -> String {
     if (e.target.closest('[data-mail-cal]')) { a.calendar = a.calendar === false; saveMail(); renderMail('[data-mail-i="' + i + '"] [data-mail-cal]'); return; }
     if (e.target.closest('[data-cal-connect]')) { ipc({ type: 'calendar_connect', id: mailHex(a) }); return; }
     if (e.target.closest('[data-mail-gk]')) { a.gatekeeper = !a.gatekeeper; saveMail(); renderMail('[data-mail-i="' + i + '"] [data-mail-gk]'); return; }
+    var addAlias = e.target.closest('[data-alias-add]');
+    if (addAlias) {
+      a.aliases.push({ address: '', name: '', signature: '' });
+      saveMail();
+      renderMail('#mail-' + i + '-alias-' + (a.aliases.length - 1) + '-address');
+      return;
+    }
+    var removeAlias = e.target.closest('[data-alias-remove]');
+    if (removeAlias) {
+      var removed = a.aliases.splice(Number(removeAlias.dataset.aliasRemove), 1)[0];
+      if (a.default_from && a.default_from === removed.address) a.default_from = '';
+      saveMail();
+      renderMail('[data-mail-i="' + i + '"] [data-alias-add]');
+      return;
+    }
+    if (e.target.closest('[data-alias-import]')) {
+      var key = mailHex(a);
+      mailAliasImport[key] = { busy: true };
+      ipc({ type: 'mail_import_aliases', id: key });
+      renderMail();
+      return;
+    }
     if (e.target.closest('[data-mail-forget]')) { a.password = ''; a.has_password = false; saveMail(); renderMail(); return; }
     if (e.target.closest('[data-mail-check]')) { checkMail(a); renderMail(); return; }
     if (e.target.closest('[data-mail-scope-all]')) {
@@ -1886,9 +2010,12 @@ pub fn html() -> String {
   mailList.addEventListener('change', function(e) {
     var el = e.target;
     var card = el.closest('[data-mail-i]');
-    if (!card || !el.dataset.mail) return;
+    if (!card) return;
     var i = Number(card.dataset.mailI);
     var a = mailAccounts[i];
+    if (el.dataset.alias) { aliasEdited(card, a, i, el); return; }
+    if (el.dataset.mailFrom !== undefined) { a.default_from = el.value; saveMail(); return; }
+    if (!el.dataset.mail) return;
     var field = el.dataset.mail;
     var value = field === 'signature' ? el.value : el.value.trim();
     if (field === 'password') {
@@ -1932,7 +2059,8 @@ pub fn html() -> String {
       imap_host: '', imap_port: 993, smtp_host: '', smtp_port: 465, smtp_security: 'tls',
       login: '', archive_folder: '', has_password: false,
       auth: 'password', oauth_client_id: '', has_client_secret: false,
-      calendar: true, caldav_url: ''
+      calendar: true, caldav_url: '',
+      aliases: [], default_from: ''
     });
     openMail = mailAccounts.length - 1;
     renderMail('[data-mail-i="' + openMail + '"] [data-mail="address"]');
