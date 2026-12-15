@@ -380,6 +380,70 @@ pub fn open_external_url(url: &str) -> bool {
 	ok
 }
 
+/// What became of a link handed to another app.
+#[derive(PartialEq)]
+pub enum AppLink {
+	Opened,
+	Declined,
+	NoApp,
+}
+
+/// A link with this scheme starts a download in a torrent app, so the user
+/// confirms it first, as other browsers ask.
+const MAGNET_SCHEME: &str = "magnet";
+
+/// Hand a link the user followed (`magnet:`, `tg://`, `mailto:`) to the app
+/// macOS has registered for its scheme, asking first for a `magnet:` link.
+pub fn open_app_link(url: &str) -> AppLink {
+	use objc2_app_kit::NSWorkspace;
+	use objc2_foundation::{NSString, NSURL};
+
+	let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+		tracing::warn!(url, "open_app_link: invalid URL");
+		return AppLink::NoApp;
+	};
+	let workspace = NSWorkspace::sharedWorkspace();
+	let Some(app) = workspace.URLForApplicationToOpenURL(&ns_url) else {
+		return AppLink::NoApp;
+	};
+	let magnet = ns_url
+		.scheme()
+		.is_some_and(|s| s.to_string().eq_ignore_ascii_case(MAGNET_SCHEME));
+	if magnet && !confirm_magnet(&app) {
+		return AppLink::Declined;
+	}
+	let ok = workspace.openURL(&ns_url);
+	tracing::debug!(url, ok, "open_app_link");
+	if ok {
+		AppLink::Opened
+	} else {
+		AppLink::NoApp
+	}
+}
+
+/// "Open “qBittorrent”?" before a magnet link starts a download.
+fn confirm_magnet(app: &objc2_foundation::NSURL) -> bool {
+	use objc2::MainThreadMarker;
+	use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
+	use objc2_foundation::NSString;
+
+	let Some(mtm) = MainThreadMarker::new() else {
+		return false;
+	};
+	let name = app
+		.URLByDeletingPathExtension()
+		.and_then(|u| u.lastPathComponent())
+		.map_or_else(|| "the torrent app".to_string(), |n| n.to_string());
+	let alert = NSAlert::new(mtm);
+	alert.setMessageText(&NSString::from_str(&format!("Open “{name}”?")));
+	alert.setInformativeText(&NSString::from_str(&format!(
+		"This magnet link starts a download in {name}."
+	)));
+	alert.addButtonWithTitle(&NSString::from_str("Open"));
+	alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+	alert.runModal() == NSAlertFirstButtonReturn
+}
+
 /// Bounce the Dock icon until the app is activated (a meeting is starting).
 pub fn request_attention() {
 	use objc2::runtime::AnyObject;

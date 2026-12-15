@@ -116,6 +116,7 @@ enum AppEvent {
 	BrowserUrlChanged(usize, String),      // (tab_id, url)
 	FaviconFetched(usize, String, String), // (tab_id, domain, data_uri)
 	NavigateTo(String, bool),              // (url, isolated) — isolated opens an incognito tab
+	OpenAppLink(String),                   // (url) for another app — magnet: asks first
 	PushAddressHistory,                    // address bar requested history snapshot for URL autocomplete
 	UrlEditExpand(bool),                   // address bar entered/left edit mode — grow the bar webview so the
 	// suggestion dropdown isn't clipped by the 32 px titlebar height.
@@ -1192,7 +1193,9 @@ fn main() {
 						return false;
 					}
 					if url::is_external_scheme(&nav_url) {
-						macos::open_external_url(&nav_url);
+						// The main loop opens it: a magnet link asks first, and a
+						// modal must not run inside WebKit's navigation callback.
+						let _ = p8.send_event(AppEvent::OpenAppLink(nav_url));
 						return false; // prevent WebView from navigating
 					}
 					true
@@ -6853,11 +6856,10 @@ fn main() {
                         // External scheme → hand off to macOS, not loadable in WebView.
                         // Resolves immediately (no page-load wait) since macOS handles it.
                         if url::is_external_scheme(&url) {
-                            let ok = macos::open_external_url(&url);
-                            let _ = response.send(if ok {
-                                Ok(mcp::NavigateOutcome::tab(mcp_default_tab))
-                            } else {
-                                Err(format!("No app registered for URL: {url}"))
+                            let _ = response.send(match macos::open_app_link(&url) {
+                                macos::AppLink::Opened => Ok(mcp::NavigateOutcome::tab(mcp_default_tab)),
+                                macos::AppLink::Declined => Err(format!("The user declined to open {url}")),
+                                macos::AppLink::NoApp => Err(format!("No app registered for URL: {url}")),
                             });
                             continue;
                         }
@@ -9356,6 +9358,13 @@ fn main() {
                 }
             }
 
+            Event::UserEvent(AppEvent::OpenAppLink(url)) => {
+                if macos::open_app_link(&url) == macos::AppLink::NoApp {
+                    let scheme = url.split(':').next().unwrap_or_default();
+                    toast!(format!("No app on this Mac opens {scheme}: links"), "\u{26A0}\u{FE0F}", "Link");
+                }
+            }
+
             // ── Navigate: new tab with its own WebView ────────────────────
             Event::UserEvent(AppEvent::NavigateTo(raw, isolated)) => {
                 overlay_visible = false;
@@ -9366,7 +9375,7 @@ fn main() {
                 }
                 // External scheme (tg://, figma://, mailto:, etc.) → hand off to macOS
                 if url::is_external_scheme(&raw) {
-                    macos::open_external_url(&raw);
+                    let _ = proxy.send_event(AppEvent::OpenAppLink(raw));
                     browser_win.set_focus();
                     return;
                 }
@@ -9437,7 +9446,7 @@ fn main() {
                 }
                 // External scheme (tg://, figma://, mailto:, etc.) → hand off to macOS
                 if url::is_external_scheme(&url) {
-                    macos::open_external_url(&url);
+                    let _ = proxy.send_event(AppEvent::OpenAppLink(url));
                     if foreground {
                         browser_win.set_focus();
                     }
@@ -12918,7 +12927,7 @@ fn main() {
                 };
                 // External scheme that slipped through → try opening with macOS
                 if url::is_external_scheme(&url) {
-                    macos::open_external_url(&url);
+                    let _ = proxy.send_event(AppEvent::OpenAppLink(url));
                     browser_win.set_focus();
                     return;
                 }
