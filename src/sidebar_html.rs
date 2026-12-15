@@ -1381,6 +1381,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .msg.ui.resolved .a2ui-modal-close { opacity: 0.7; }
   .msg.ui.resolved .a2ui-field input,
   .msg.ui.resolved .a2ui-field textarea { opacity: 0.85; }
+  /* An open popup covers the whole sidebar, so it must close even when its card
+     locks under it. Only its content is locked. */
+  .msg.ui.resolved .a2ui-modal-overlay { pointer-events: auto; }
+  .msg.ui.resolved .a2ui-modal-panel > :not(.a2ui-modal-close) { pointer-events: none; }
   /* A surface that is holding the agent's turn open wears an accent edge; a
      surface that is only showing you something stays quiet. The edge is the
      whole status indicator, which is why there is no header strip. */
@@ -1647,6 +1651,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     padding: 24px;
     animation: a2ui-modal-fade 0.18s ease-out;
   }
+  /* An overlay's z-index counts only inside the layers around it. The dimmed
+     card would put later messages over the popup, and #messages the composer. */
+  .msg.ui.resolved .msg-bubble:has(.a2ui-modal-overlay) { opacity: 1; }
+  #messages:has(.a2ui-modal-overlay) { z-index: 2; }
   @keyframes a2ui-modal-fade { from { opacity: 0; } to { opacity: 1; } }
   .a2ui-modal-panel {
     position: relative;
@@ -7634,8 +7642,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           sid: block.sid,
           action: actionPayload,
         }));
-        // Optimistic lock on the bubble.
+        // Optimistic lock on the bubble. The answer is given, so a popup it was
+        // given in closes.
         block.resolved = true;
+        block.modalState = {};
         a2uiRerender(block);
         // Mark the SESSION busy too — the agent is about to process this click
         // and may take time. Without this the input box stays enabled, no
@@ -8468,6 +8478,89 @@ mod tests {
 			"specialist deltas failed:\n{}",
 			String::from_utf8_lossy(&out.stderr)
 		);
+	}
+
+	/// Answering in a popup closes it: it covers the sidebar, and the card under
+	/// it locks until the agent replies. A button that only opens a link is not
+	/// an answer and leaves it open.
+	#[test]
+	fn an_answer_given_in_a_popup_closes_it() {
+		let html = super::html(50, false);
+		let from = html.find("const A2UI_BUTTON_VARIANTS").unwrap();
+		let renderer = &html[from..from + html[from..].find("function captureA2uiFocus(").unwrap()];
+		let script = format!(
+			r##"
+			const assert = require('node:assert/strict');
+			class Element {{
+				constructor() {{
+					this.nodeType = 1; this.children = []; this.dataset = {{}}; this.style = {{}};
+					this.listeners = []; this.className = '';
+				}}
+				appendChild(child) {{ this.children.push(child); child.parent = this; }}
+				addEventListener(type, run, capture) {{ if (type === 'click') this.listeners.push({{ run, capture: !!capture }}); }}
+				setAttribute() {{}}
+				removeAttribute() {{}}
+				closest() {{ return this; }}
+				contains(el) {{ for (; el; el = el.parent) if (el === this) return true; return false; }}
+				all() {{ return [this, ...this.children.flatMap(child => child.all())]; }}
+				click() {{
+					const path = [];
+					for (let el = this; el; el = el.parent) path.push(el);
+					let stopped = false;
+					const event = {{ target: this, stopPropagation() {{ stopped = true; }} }};
+					const fire = (el, capture) => !stopped && el.listeners.forEach(l => l.capture === capture && l.run(event));
+					[...path].reverse().forEach(el => fire(el, true));
+					path.forEach(el => fire(el, false));
+				}}
+			}}
+			const sent = [], sessions = new Map();
+			const document = {{ createElement: () => new Element() }};
+			const window = {{ ipc: {{ postMessage: json => sent.push(JSON.parse(json)) }} }};
+			const requestAnimationFrame = () => {{}};
+			const renderMd = text => text;
+			{core}
+			{renderer}
+			let root;
+			function a2uiRerender(block) {{
+				root = new Element();
+				root.appendChild(a2uiRenderNode(block, block.componentsMap.get('root'), {{ root: {{}}, local: null, modelPath: null }}));
+			}}
+			const text = id => ({{ id, component: 'Text', text: id }});
+			const button = (id, action) => ({{ id, component: 'Button', child: 'label', action }});
+			const block = {{ sid: 1, fileId: 'f', surfaceId: 's', dataModel: {{}}, componentsMap: new Map([
+				{{ id: 'root', component: 'Modal', trigger: 'open', content: 'body' }},
+				button('open', {{ event: {{ name: 'open' }} }}),
+				{{ id: 'body', component: 'Column', children: ['link', 'draft'] }},
+				button('link', {{ functionCall: {{ '@call': 'openUrl', args: {{ url: 'https://example.com/' }} }} }}),
+				button('draft', {{ event: {{ name: 'draft' }} }}),
+				text('label'),
+			].map(def => [def.id, def])) }};
+			const click = id => root.all().find(el => el.dataset.a2uiId === id).click();
+			const isOpen = () => root.all().some(el => el.className === 'a2ui-modal-overlay');
+
+			a2uiRerender(block);
+			assert.equal(isOpen(), false);
+			click('open');
+			assert.equal(isOpen(), true);
+			click('link');
+			assert.equal(isOpen(), true, 'a link is not an answer');
+			click('draft');
+			assert.equal(isOpen(), false, 'the answer closes the popup');
+			assert.equal(block.resolved, true);
+			assert.deepEqual(sent.map(m => m.action ? m.action.name : m.type), ['a2ui_open_url', 'draft']);
+
+			// The agent replied: the card unlocks, and the popup opens only on a click.
+			block.resolved = false;
+			a2uiRerender(block);
+			assert.equal(isOpen(), false);
+			click('open');
+			assert.equal(isOpen(), true);
+		"##,
+			core = crate::a2ui_js::CORE,
+		);
+		if let Some(out) = crate::a2ui_js::run_node("a2ui-popup", &script, &[]) {
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		}
 	}
 
 	/// The A2UI core is spliced in by marker; a renamed marker would silently
