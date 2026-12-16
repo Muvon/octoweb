@@ -795,9 +795,10 @@ pub fn html(keybindings_json: &str) -> String {
     if (undated.length) sum.push(undated.length + ' without a date');
     sumEl.innerHTML = sum.length ? '· ' + sum.join(' · ') : '';
     const groups = [['Overdue', over, true], ['Today', now, false], ['Upcoming', later, false]];
-    if (showUndated) groups.push(['No date', undated, false]);
     shown = [];
     groups.forEach(function(g) { shown = shown.concat(g[1]); });
+    // Undated rows are drawn under their fold below, not as a group.
+    if (showUndated) shown = shown.concat(undated);
     if (!shown.some(function(t) { return t.idx === focusLine; })) focusLine = shown.length ? shown[0].idx : -1;
     let h = '';
     groups.forEach(function(g) {
