@@ -2325,6 +2325,10 @@ fn main() {
 		.build_as_child(&*chrome_win)
 		.expect("Failed to create sidebar WebView");
 	let _ = sidebar_wv.set_visible(false);
+	// The sidebar lives in its own overlay window, which macOS can report as covered.
+	// WebKit then drops the drawn chat and stops redrawing it, leaving only the
+	// compositor's frosted layer over the page.
+	agent_tabs::keep_rendering(&sidebar_wv, true);
 
 	// ── Address bar WebView (titlebar zone — URL + stats + 🐙 toggle) ─────
 	// Child of browser_win so macOS traffic lights render ON TOP natively.
