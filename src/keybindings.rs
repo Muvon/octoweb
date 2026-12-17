@@ -344,7 +344,7 @@ impl Action {
 	}
 }
 
-// ── Key token ⇄ macOS virtual keycode (kVK_ANSI_* from HIToolbox/Events.h) ───
+// ── Key token ⇄ macOS virtual keycode (kVK_* from HIToolbox/Events.h) ────────
 // Physical-position based, ANSI layout. Used to translate stored tokens into the
 // keycodes the NSEvent monitor sees. Also drives display-symbol rendering.
 const TOKEN_KEYCODES: &[(&str, u16)] = &[
@@ -403,6 +403,24 @@ const TOKEN_KEYCODES: &[(&str, u16)] = &[
 	("right", 124),
 	("down", 125),
 	("up", 126),
+	("f1", 122),
+	("f2", 120),
+	("f3", 99),
+	("f4", 118),
+	("f5", 96),
+	("f6", 97),
+	("f7", 98),
+	("f8", 100),
+	("f9", 101),
+	("f10", 109),
+	("f11", 103),
+	("f12", 111),
+	("home", 115),
+	("end", 119),
+	("pageup", 116),
+	("pagedown", 121),
+	("delete", 51),
+	("forwarddelete", 117),
 ];
 
 fn token_to_keycode(token: &str) -> Option<u16> {
@@ -420,6 +438,12 @@ fn key_symbol(token: &str) -> String {
 		"right" => "→".into(),
 		"up" => "↑".into(),
 		"down" => "↓".into(),
+		"home" => "↖".into(),
+		"end" => "↘".into(),
+		"pageup" => "⇞".into(),
+		"pagedown" => "⇟".into(),
+		"delete" => "⌫".into(),
+		"forwarddelete" => "⌦".into(),
 		"slash" => "/".into(),
 		"comma" => ",".into(),
 		"period" => ".".into(),
@@ -660,4 +684,61 @@ fn mod_prefix(mods: u8) -> String {
 
 fn path() -> PathBuf {
 	crate::config::base_dir().join("octoweb").join("keybindings.json")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn function_and_navigation_keys_parse() {
+		assert_eq!(Chord::parse("cmd+f5").unwrap().symbols(), ["⌘", "F5"]);
+		assert_eq!(Chord::parse("ctrl+pagedown").unwrap().symbols(), ["⌃", "⇟"]);
+		assert_eq!(Chord::parse("cmd+p").unwrap().symbols(), ["⌘", "P"]);
+	}
+
+	#[test]
+	fn new_keys_have_the_expected_keycodes_and_symbols() {
+		let expected: &[(&str, u16, &str)] = &[
+			("f1", 122, "F1"),
+			("f2", 120, "F2"),
+			("f3", 99, "F3"),
+			("f4", 118, "F4"),
+			("f5", 96, "F5"),
+			("f6", 97, "F6"),
+			("f7", 98, "F7"),
+			("f8", 100, "F8"),
+			("f9", 101, "F9"),
+			("f10", 109, "F10"),
+			("f11", 103, "F11"),
+			("f12", 111, "F12"),
+			("home", 115, "↖"),
+			("end", 119, "↘"),
+			("pageup", 116, "⇞"),
+			("pagedown", 121, "⇟"),
+			("delete", 51, "⌫"),
+			("forwarddelete", 117, "⌦"),
+		];
+		for (token, code, symbol) in expected {
+			assert_eq!(token_to_keycode(token), Some(*code), "{token}");
+			let chord = Chord::parse(&format!("cmd+{token}")).unwrap();
+			assert_eq!(chord.symbols(), ["⌘", symbol], "{token}");
+		}
+	}
+
+	#[test]
+	fn chord_still_needs_a_modifier() {
+		assert!(Chord::parse("f5").is_err());
+		assert!(Chord::parse("pagedown").is_err());
+	}
+
+	#[test]
+	fn token_table_has_no_duplicates() {
+		for (i, a) in TOKEN_KEYCODES.iter().enumerate() {
+			for b in &TOKEN_KEYCODES[i + 1..] {
+				assert_ne!(a.0, b.0, "duplicate token");
+				assert_ne!(a.1, b.1, "duplicate keycode for {} and {}", a.0, b.0);
+			}
+		}
+	}
 }
