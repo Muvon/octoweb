@@ -181,7 +181,7 @@ enum AppEvent {
 	// A `window.__mail.key` call for a key typed in a mail message.
 	MailCall(String),
 	PageLoadStarted(usize),                 // (tab_id) — show progress bar
-	PageLoadFinished(usize),                // (tab_id) — hide progress bar
+	PageLoadFinished(usize, String),        // (tab_id, url) — hide progress bar
 	NavigationError(usize, String, String), // (tab_id, url, error) — show error page
 	// An MCP action navigated tab `.0`: answer `.1` once the destination has
 	// settled, as `<.2 verb> → page navigated to …`.
@@ -1378,7 +1378,7 @@ fn main() {
 							let _ = p1.send_event(AppEvent::PageLoadStarted(tab_id));
 						}
 						PageLoadEvent::Finished => {
-							let _ = p1.send_event(AppEvent::PageLoadFinished(tab_id));
+							let _ = p1.send_event(AppEvent::PageLoadFinished(tab_id, url));
 						}
 					}
 				})
@@ -8229,6 +8229,28 @@ fn main() {
             }
         }
 
+        // Lower terminal links to the ordinary foreground-open event in this
+        // dispatch, keeping the terminal history policy attached to this click.
+        let (event, terminal_link) = match event {
+            Event::UserEvent(AppEvent::Terminal(terminal::Request::OpenUrl { url })) => {
+                let Some(target) = browser::parse_web_url(&url) else {
+                    return;
+                };
+                let host = target.host_str().expect("parsed web URL should have a host");
+                let visited = workspace_manager.list().iter().any(|ws| {
+                    ws.tabs.lock().unwrap().has_visited_host(host)
+                });
+                if !visited && !macos::confirm_terminal_link(&target) {
+                    return;
+                }
+                if terminal_visible && terminal_fullscreen {
+                    hide_terminal!();
+                }
+                browser_win.set_visible(true);
+                (Event::UserEvent(AppEvent::OpenInNewTab(target.to_string(), None)), true)
+            }
+            event => (event, false),
+        };
         match event {
             // ── Hide overlay (from JS Esc / backdrop click) ───────────────
             Event::UserEvent(AppEvent::HideOverlay) => {
@@ -9390,11 +9412,10 @@ fn main() {
                     workspace_manager.active().tabs.lock().unwrap().open(url.clone())
                 };
                 // Keep the currently *visible* tab on screen while new one loads.
-                // If a swap is already pending, the visible tab is the old one from that swap;
-                // the old new_id tab is now orphaned — clean it up.
+                // If a swap is already pending, keep its old tab visible and discard
+                // the superseded loading tab unless it is still opening a terminal link.
                 let visible_id = if let Some((old, orphan)) = pending_swap.take() {
-                    // Orphaned tab: was loading but superseded by this new navigation.
-                    if orphan != old {
+                    if workspace_manager.active().tabs.lock().unwrap().should_discard_superseded_tab(old, orphan) {
                         workspace_manager.active().tabs.lock().unwrap().close(orphan);
                         if let Some(wv) = workspace_manager.active().webviews.get(&orphan) {
                             let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
@@ -9465,15 +9486,20 @@ fn main() {
                 // Popups from an isolated tab stay isolated — a persistent
                 // cookie jar would leak the private session into history.
                 let isolated = source.is_some_and(|src| is_isolated_tab(&workspace_manager, src));
-                let tab_id = if isolated {
-                    workspace_manager.active().tabs.lock().unwrap().open_incognito(url.clone())
-                } else {
-                    workspace_manager.active().tabs.lock().unwrap().open(url.clone())
+                let tab_id = {
+                    let mut tabs = workspace_manager.active().tabs.lock().unwrap();
+                    if terminal_link {
+                        tabs.open_terminal_link(url.clone())
+                    } else if isolated {
+                        tabs.open_incognito(url.clone())
+                    } else {
+                        tabs.open(url.clone())
+                    }
                 };
                 // Keep the currently visible tab on screen while new one loads.
-                // Clean up orphaned tab if a swap was already pending.
+                // A superseded terminal link keeps loading in the background.
                 let visible_id = if let Some((old, orphan)) = pending_swap.take() {
-                    if orphan != old {
+                    if workspace_manager.active().tabs.lock().unwrap().should_discard_superseded_tab(old, orphan) {
                         workspace_manager.active().tabs.lock().unwrap().close(orphan);
                         if let Some(wv) = workspace_manager.active().webviews.get(&orphan) {
                             let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
@@ -9705,7 +9731,7 @@ fn main() {
 
             // ── Remove history entry (from overlay × button) ────────────────
             Event::UserEvent(AppEvent::RemoveHistory(url)) => {
-                if workspace_manager.active().tabs.lock().unwrap().remove_history(&url) {
+                if remove_history_from_workspaces(workspace_manager.list(), &url) {
                     history_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
                 }
                 // Refresh overlay so the removed entry disappears
@@ -11264,9 +11290,7 @@ fn main() {
                         webview_utils::copy_text_to_pasteboard(&text.0);
                     }
                 }
-                terminal::Request::OpenUrl { url } => {
-                    let _ = proxy.send_event(AppEvent::OpenInNewTab(url, None));
-                }
+                terminal::Request::OpenUrl { .. } => unreachable!("terminal link should be lowered before dispatch"),
                 terminal::Request::Hide => {
                     if terminal_visible {
                         hide_terminal!();
@@ -12832,7 +12856,7 @@ fn main() {
                     }
                 }
             }
-            Event::UserEvent(AppEvent::PageLoadFinished(tab_id)) => {
+            Event::UserEvent(AppEvent::PageLoadFinished(tab_id, url)) => {
                 // A completed load means the renderer is healthy again.
                 webcontent_crashes.remove(&tab_id);
                 tracing::debug!(tab_id, active_wv_id, ?pending_swap, "PageLoadFinished");
@@ -12844,6 +12868,13 @@ fn main() {
                     }
                     // Don't hide progress bar yet — the real page load will fire its own events.
                     return;
+                }
+                if !error_page_tabs.contains(&tab_id)
+                    && workspace_manager.index_of_tab(tab_id).is_some_and(|i| {
+                        workspace_manager.at(i).tabs.lock().unwrap().finish_terminal_link(tab_id, &url)
+                    })
+                {
+                    history_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
                 }
                 // Full-text history: ask the page for its visible text. Private
                 // tabs and error pages leave no trace.
@@ -14991,6 +15022,15 @@ fn session_snapshot(workspace_manager: &WorkspaceManager) -> Vec<config::Workspa
 		.collect()
 }
 
+fn remove_history_from_workspaces(workspaces: &[workspace::Workspace], url: &str) -> bool {
+	// Every workspace may contain a copy seeded from the same history file.
+	let mut removed = false;
+	for ws in workspaces {
+		removed |= ws.tabs.lock().unwrap().remove_history(url);
+	}
+	removed
+}
+
 /// Fold every workspace's history into one list for the shared history.json:
 /// dedupe on the trailing-slash-insensitive URL, keep the newest visit and the
 /// highest count, oldest first, capped. Counts are maxed rather than summed
@@ -15554,6 +15594,32 @@ mod persistence_and_paging_tests {
 			visited_at,
 			visit_count,
 		}
+	}
+
+	#[test]
+	fn remove_history_clears_all_workspace_copies_but_not_other_urls_on_the_host() {
+		let workspaces = ["a", "b"].map(|id| {
+			workspace::Workspace::new(id.into(), id.into(), String::new(), None, 10)
+		});
+		let removed_url = "https://example.com/forgotten";
+		let kept_url = "https://example.com/kept";
+		for ws in &workspaces {
+			ws.tabs.lock().unwrap().seed_history(vec![
+				entry(&format!("{removed_url}/"), 1, 1),
+				entry(kept_url, 2, 1),
+			]);
+		}
+		assert!(remove_history_from_workspaces(&workspaces, removed_url));
+		assert!(!remove_history_from_workspaces(&workspaces, removed_url));
+		for ws in &workspaces {
+			let mut tabs = ws.tabs.lock().unwrap();
+			tabs.ensure_contiguous();
+			assert_eq!(tabs.history().len(), 1);
+			assert_eq!(tabs.history()[0].url, kept_url);
+			assert!(tabs.has_visited_host("example.com"));
+		}
+		assert!(remove_history_from_workspaces(&workspaces, kept_url));
+		assert!(workspaces.iter().all(|ws| !ws.tabs.lock().unwrap().has_visited_host("example.com")));
 	}
 
 	#[test]

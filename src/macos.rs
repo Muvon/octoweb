@@ -421,6 +421,22 @@ pub fn open_app_link(url: &str) -> AppLink {
 	}
 }
 
+pub fn confirm_terminal_link(url: &ammonia::Url) -> bool {
+	use objc2::MainThreadMarker;
+	use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn};
+	use objc2_foundation::NSString;
+
+	let Some(mtm) = MainThreadMarker::new() else {
+		return false;
+	};
+	let alert = NSAlert::new(mtm);
+	alert.setMessageText(&NSString::from_str("Open unvisited site from Terminal?"));
+	alert.setInformativeText(&NSString::from_str(url.as_str()));
+	alert.addButtonWithTitle(&NSString::from_str("Open"));
+	alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+	alert.runModal() == NSAlertFirstButtonReturn
+}
+
 /// "Open “qBittorrent”?" before a magnet link starts a download.
 fn confirm_magnet(app: &objc2_foundation::NSURL) -> bool {
 	use objc2::MainThreadMarker;

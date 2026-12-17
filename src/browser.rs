@@ -1,3 +1,4 @@
+use ammonia::Url;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,6 +55,8 @@ pub struct TabManager {
 	active_id: Option<usize>,
 	history: VecDeque<HistoryEntry>,
 	max_history: usize,
+	// Terminal links become visits on a completed load, not on a navigation start.
+	pending_terminal_visits: HashSet<usize>,
 	/// Frames currently playing audible media, per tab. A tab plays while any
 	/// of its frames does — an embedded player (YouTube in Google results)
 	/// reports from its own iframe, separately from the top document.
@@ -67,6 +70,7 @@ impl TabManager {
 			active_id: None,
 			history: VecDeque::new(),
 			max_history,
+			pending_terminal_visits: HashSet::new(),
 			playing_frames: HashMap::new(),
 		}
 	}
@@ -87,6 +91,17 @@ impl TabManager {
 		});
 		self.active_id = Some(id);
 		id
+	}
+
+	pub fn open_terminal_link(&mut self, url: String) -> usize {
+		let id = self.open(url);
+		self.pending_terminal_visits.insert(id);
+		id
+	}
+
+	/// A superseded terminal tab keeps loading offscreen until its first visit.
+	pub fn should_discard_superseded_tab(&self, visible_id: usize, superseded_id: usize) -> bool {
+		visible_id != superseded_id && !self.pending_terminal_visits.contains(&superseded_id)
 	}
 
 	/// Register a new isolated (incognito) tab — its WebView gets its own
@@ -154,6 +169,7 @@ impl TabManager {
 		if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
 			self.tabs.remove(pos);
 			self.playing_frames.remove(&id);
+			self.pending_terminal_visits.remove(&id);
 			if self.active_id == Some(id) {
 				self.active_id = None;
 			}
@@ -202,51 +218,39 @@ impl TabManager {
 			if tab.url == url {
 				return false; // same URL re-fired (iframe, redirect) — skip
 			}
-			// Don't pollute history with blank/internal pages
-			if url == "about:blank" || url.is_empty() {
-				tab.url = url;
-				tab.title = String::new();
-				tab.page_bytes = 0;
-				tab.page_time_ms = 0;
-				return false;
-			}
-			// Isolated (incognito) tabs update their own URL but leave no
-			// trace in the shared history deque.
-			if tab.incognito {
-				tab.url = url;
-				tab.title = String::new();
-				tab.page_bytes = 0;
-				tab.page_time_ms = 0;
-				return false;
-			}
-			let now = unix_now();
-			let key = url.trim_end_matches('/');
-			if let Some(entry) = self.history.iter_mut().find(|e| e.url.trim_end_matches('/') == key) {
-				// URL already in history — update in place, move to back for recency
-				entry.visited_at = now;
-				entry.visit_count += 1;
-				// Move to back so newest-first iteration works correctly
-				let updated = entry.clone();
-				self.history.retain(|e| e.url.trim_end_matches('/') != key);
-				self.history.push_back(updated);
-			} else {
-				self.history.push_back(HistoryEntry {
-					title: tab.title.clone(),
-					url: url.clone(),
-					visited_at: now,
-					visit_count: 1,
-				});
-				if self.history.len() > self.max_history {
-					self.history.pop_front();
-				}
-			}
+			let record_visit = !tab.incognito
+				&& url != "about:blank"
+				&& !url.is_empty()
+				&& !self.pending_terminal_visits.contains(&id);
+			let title = std::mem::take(&mut tab.title);
 			tab.url = url;
-			tab.title = String::new();
 			tab.page_bytes = 0;
 			tab.page_time_ms = 0;
-			return true;
+			if record_visit {
+				upsert_visit(&mut self.history, self.max_history, &tab.url, title);
+			}
+			return record_visit;
 		}
 		false
+	}
+
+	/// Record the first completed HTTP(S) load, even when its URL was pre-seeded.
+	pub fn finish_terminal_link(&mut self, id: usize, url: &str) -> bool {
+		if !self.pending_terminal_visits.contains(&id) || parse_web_url(url).is_none() {
+			return false;
+		}
+		let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+			return false;
+		};
+		self.pending_terminal_visits.remove(&id);
+		upsert_visit(&mut self.history, self.max_history, url, tab.title.clone());
+		true
+	}
+
+	pub fn has_visited_host(&self, host: &str) -> bool {
+		self.history.iter().rev().any(|entry| {
+			parse_web_url(&entry.url).is_some_and(|url| url.host_str() == Some(host))
+		})
 	}
 
 	/// Points the tab at the URL that failed to load (a redirect target included),
@@ -391,6 +395,35 @@ impl TabManager {
 	}
 }
 
+/// Parse the web URLs used for terminal navigation and its visited-host check.
+pub fn parse_web_url(raw: &str) -> Option<Url> {
+	let url = Url::parse(raw).ok()?;
+	(matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
+}
+
+fn upsert_visit(history: &mut VecDeque<HistoryEntry>, max_history: usize, url: &str, title: String) {
+	let now = unix_now();
+	let key = url.trim_end_matches('/');
+	if let Some(entry) = history.iter_mut().find(|e| e.url.trim_end_matches('/') == key) {
+		entry.visited_at = now;
+		entry.visit_count += 1;
+		// Move to back so newest-first iteration works correctly.
+		let updated = entry.clone();
+		history.retain(|e| e.url.trim_end_matches('/') != key);
+		history.push_back(updated);
+	} else {
+		history.push_back(HistoryEntry {
+			title,
+			url: url.to_string(),
+			visited_at: now,
+			visit_count: 1,
+		});
+		if history.len() > max_history {
+			history.pop_front();
+		}
+	}
+}
+
 fn unix_now() -> u64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
@@ -401,6 +434,93 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn terminal_links_survive_a_superseding_foreground_open() {
+		let mut tm = TabManager::new(10);
+		let visible = tm.open("about:blank".into());
+		let url = "https://first.example/";
+		let first = tm.open_terminal_link(url.into());
+		let second = tm.open_terminal_link("https://second.example/".into());
+		let ordinary = tm.open("https://ordinary.example/".into());
+
+		assert!(!tm.should_discard_superseded_tab(visible, first));
+		assert!(!tm.should_discard_superseded_tab(visible, second));
+		assert!(!tm.should_discard_superseded_tab(visible, visible));
+		assert!(tm.should_discard_superseded_tab(visible, ordinary));
+		assert!(tm.finish_terminal_link(first, url));
+		assert!(tm.has_visited_host("first.example"));
+		assert!(!tm.has_visited_host("second.example"));
+	}
+
+	#[test]
+	fn terminal_links_accept_only_http_urls_with_hosts() {
+		for (raw, host) in [
+			("HTTPS://ExAmPlE.COM:8443/path", "example.com"),
+			("http://bücher.example/", "xn--bcher-kva.example"),
+			("http://[::1]/", "[::1]"),
+		] {
+			assert_eq!(parse_web_url(raw).as_ref().and_then(Url::host_str), Some(host));
+		}
+		for raw in [
+			"",
+			"https://",
+			"//example.com",
+			"file:///tmp/page",
+			"javascript:alert(1)",
+			"mailto:a@example.com",
+			"ftp://example.com/",
+		] {
+			assert!(parse_web_url(raw).is_none(), "{raw}");
+		}
+	}
+
+	#[test]
+	fn terminal_links_require_exact_normalized_history_host() {
+		let mut tm = TabManager::new(10);
+		let tab = tm.open("about:blank".into());
+		tm.update_url(tab, "http://EXAMPLE.com:8080/visited".into());
+		tm.update_url(tab, "ftp://ftp.example.org/".into());
+		for (raw, known) in [
+			("https://example.com/another", true),
+			("https://example.com:443/", true),
+			("https://www.example.com/", false),
+			("https://notexample.com/", false),
+			("https://example.com.evil.test/", false),
+			("https://example.com@evil.test/", false),
+			("https://ftp.example.org/", false),
+		] {
+			let url = parse_web_url(raw).unwrap();
+			assert_eq!(tm.has_visited_host(url.host_str().unwrap()), known, "{raw}");
+		}
+	}
+
+	#[test]
+	fn terminal_links_record_preseeded_url_only_once_after_finish() {
+		let mut tm = TabManager::new(10);
+		let url = "https://example.com/";
+		let tab = tm.open_terminal_link(url.into());
+		assert!(!tm.update_url(tab, url.into()));
+		assert!(!tm.has_visited_host("example.com"));
+		assert!(tm.finish_terminal_link(tab, url));
+		assert!(!tm.finish_terminal_link(tab, url));
+		assert!(tm.has_visited_host("example.com"));
+		assert_eq!(tm.history()[0].visit_count, 1);
+	}
+
+	#[test]
+	fn terminal_links_record_the_successful_landing_url_not_failed_starts() {
+		let mut tm = TabManager::new(10);
+		let tab = tm.open_terminal_link("https://example.com/".into());
+		let landing = "https://landing.example/";
+		assert!(!tm.update_url(tab, landing.into()));
+		tm.set_failed_url(tab, landing.into());
+		assert!(!tm.finish_terminal_link(tab, "about:blank"));
+		assert!(!tm.has_visited_host("example.com"));
+		assert!(!tm.has_visited_host("landing.example"));
+		assert!(tm.finish_terminal_link(tab, landing));
+		assert_eq!(tm.history()[0].url, landing);
+	}
 
 	/// Two independent `TabManager`s (one per workspace) must never hand out
 	/// the same tab id — several main.rs maps are still keyed by bare tab id

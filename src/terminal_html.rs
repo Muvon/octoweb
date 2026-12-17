@@ -277,6 +277,10 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     window.ipc.postMessage(JSON.stringify(msg));
   }
 
+  function openLink(_event, url) {
+    ipc({ type: 'open_url', url: url });
+  }
+
   function theme() {
     if (SHELL && SHELL.dark === dark.matches) return SHELL.theme;
     return dark.matches ? THEMES.dark : THEMES.light;
@@ -374,12 +378,10 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
       // `term.unicode` (Unicode 11 widths) is gated behind this flag.
       allowProposedApi: true,
       theme: theme(),
-    }, SHELL && SHELL.options));
+    }, SHELL && SHELL.options, { linkHandler: { activate: openLink } }));
     const fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
-    term.loadAddon(new WebLinksAddon.WebLinksAddon(function(_event, url) {
-      ipc({ type: 'open_url', url: url });
-    }));
+    term.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
     term.open(host);
     // FitAddon clamps a host without layout to 2×1. That resize discards
     // alternate-screen cells and tells the shell its terminal has shrunk.
