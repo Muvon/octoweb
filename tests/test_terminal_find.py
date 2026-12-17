@@ -14,7 +14,8 @@ def test_terminal_find():
         source = directory / "render.rs"
         source.write_text(f'''#[path = "{root}/src/theme.rs"] mod theme;
 #[path = "{root}/src/terminal_html.rs"] mod terminal_html;
-fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); }}''')
+fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); }}''',
+                          encoding="utf-8")
         subprocess.run(["rustc", source, "-o", directory / "render"], check=True)
         html = subprocess.check_output([directory / "render"], text=True)
         # Only the native IPC endpoint is absent. Use the shipped renderer, pane
@@ -91,9 +92,19 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
           const geometry = terms.map(t => [t.cols, t.rows]);
           window.__termSpace('other', null, 3);
           window.__termShow(false);
+          const settleResize = () => new Promise(done => setTimeout(done, 100));
+          await settleResize(); // Drain notifications from setup before checking the resize.
           const mark = messages.length;
           document.getElementById('panel').style.right = '80px';
-          window.dispatchEvent(new Event('resize'));
+          // Headless virtual time advances timers but does not guarantee a paint.
+          const requestFrame = window.requestAnimationFrame;
+          window.requestAnimationFrame = callback => setTimeout(callback, 0);
+          try {
+            window.dispatchEvent(new Event('resize'));
+          } finally {
+            window.requestAnimationFrame = requestFrame;
+          }
+          await settleResize();
           const resizes = messages.slice(mark).filter(m => m.type === 'resize');
           assert(resizes.some(m => m.id === 3), 'visible shell did not resize');
           assert(!resizes.some(m => [1, 2].includes(m.id)), 'resized a hidden shell');
@@ -105,11 +116,97 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
           }
           assert([left, right].every((t, i) => t.cols > 2 && t.cols < geometry[i][0] && t.rows === geometry[i][1]),
                  'wrong split geometry after return');
+
+          const pane = id => ({pane: id});
+          const split = (dir, ...children) => ({split: dir, children});
+          function showLayout(ws, focused, root) {
+            window.__termSpace(ws, {active: 0, tabs: [{focused, root}]}, 20);
+            window.__termShow(false);
+          }
+          const textarea = id => document.querySelector(`[data-pane="${id}"] textarea`);
+          function focused(id) {
+            assert(document.activeElement === textarea(id) &&
+                   textarea(id).closest('.pane').classList.contains('focused'), `expected focus on pane ${id}`);
+          }
+          const keyCodes = {BracketLeft: 219, BracketRight: 221, ArrowLeft: 37,
+                            ArrowUp: 38, ArrowRight: 39, ArrowDown: 40};
+          function terminalKey(code, key, modifiers) {
+            const event = new KeyboardEvent('keydown', {code, key, keyCode: keyCodes[code],
+                                                       bubbles: true, cancelable: true, ...modifiers});
+            const target = document.activeElement;
+            assert(target.matches('textarea.xterm-helper-textarea'), 'terminal textarea did not have focus');
+            target.dispatchEvent(event);
+            return event.defaultPrevented;
+          }
+          const ctrl = {ctrlKey: true};
+          const alt = {altKey: true};
+          function bracket(step) {
+            return step > 0 ? terminalKey('BracketRight', ']', ctrl) : terminalKey('BracketLeft', '[', ctrl);
+          }
+          function move(direction, id) {
+            const code = 'Arrow' + direction;
+            assert(terminalKey(code, code, alt), `Option+${direction} not consumed in split`);
+            focused(id);
+          }
+          function cycle(step, order) {
+            for (const id of order) {
+              assert(bracket(step), 'Ctrl+bracket not consumed in split');
+              focused(id);
+            }
+          }
+          showLayout('grid', 4, split('column', split('row', pane(4), pane(5)),
+                                              split('row', pane(6), pane(7))));
+          const navigationStart = messages.length;
+          focused(4);
+          cycle(1, [5, 7, 6, 4]);
+          cycle(-1, [6, 7, 5, 4]);
+          move('Left', 4);
+          move('Up', 4);
+          move('Right', 5);
+          move('Right', 5);
+          move('Down', 7);
+          move('Down', 7);
+          move('Left', 6);
+          move('Up', 4);
+          window.__termPane(1);
+          focused(5);
+          window.__termPane(1);
+          focused(6); // Cmd+] still follows DOM order, not clockwise order.
+
+          showLayout('column', 10, split('column', pane(8), pane(9), pane(10)));
+          cycle(-1, [9, 8, 10]);
+          cycle(1, [8, 9, 10]);
+          move('Up', 9);
+          move('Right', 9); // Diagonal panes do not count as neighbors.
+          showLayout('row', 11, split('row', pane(11), pane(12), pane(13)));
+          cycle(1, [12, 13, 11]);
+          cycle(-1, [13, 12, 11]);
+          showLayout('asymmetric', 15, split('row', pane(15), split('column', pane(16), pane(17))));
+          move('Right', 16); // Both panes on the right are equally close; DOM order breaks the tie.
+          move('Down', 17);
+          move('Left', 15);
+          assert(!messages.slice(navigationStart).some(m => m.type === 'input'), 'navigation reached a shell');
+          terminalKey('BracketRight', '}', {ctrlKey: true, shiftKey: true});
+          terminalKey('ArrowRight', 'ArrowRight', {altKey: true, shiftKey: true});
+          focused(15);
+
+          showLayout('single', 14, pane(14));
+          const singleStart = messages.length;
+          bracket(-1);
+          bracket(1);
+          terminalKey('ArrowLeft', 'ArrowLeft', alt);
+          terminalKey('ArrowRight', 'ArrowRight', alt);
+          terminalKey('ArrowUp', 'ArrowUp', alt);
+          focused(14);
+          const input = messages.slice(singleStart).filter(m => m.type === 'input');
+          assert(input.length === 5 && input.every(m => m.id === 14), 'single-pane keys did not reach xterm');
+          assert(input.slice(0, 4).map(m => m.data).join('') === '\x1b\x1d\x1bb\x1bf',
+                 'single-pane control keys or word jumps changed');
         })().then(() => document.body.textContent = 'PASS',
                   e => document.body.textContent = 'FAIL: ' + e.message);
         """
         page = directory / "find.html"
-        page.write_text(html.replace("</body>", f"<script>{script}</script></body>"))
+        page.write_text(html.replace("</body>", f"<script>{script}</script></body>"), encoding="utf-8")
         dom = subprocess.check_output([chrome or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                                       "--headless", "--disable-gpu", f"--user-data-dir={tmp}/profile",
                                       "--virtual-time-budget=10000", "--dump-dom", page.as_uri()],

@@ -599,20 +599,85 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     closePane(t);
   }
 
-  // ⌥← / ⌥→ jump words as in Terminal.app; xterm.js sends CSI 1;3D/C,
-  // which zsh and readline leave unbound.
+  function paneBounds(el) {
+    const rect = el.getBoundingClientRect();
+    return { el: el, rect: rect, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  }
+
+  function cyclePane(tab, order, current, step) {
+    const center = paneBounds(tab.el);
+    if (order.every(p => p.x === current.x)) order.sort((a, b) => a.y - b.y);
+    else if (order.every(p => p.y === current.y)) order.sort((a, b) => a.x - b.x);
+    else {
+      // Screen y increases downwards, so increasing angle goes clockwise.
+      const angle = p => Math.atan2(p.y - center.y, p.x - center.x);
+      order.sort((a, b) => angle(a) - angle(b));
+    }
+    return order[(order.indexOf(current) + step + order.length) % order.length];
+  }
+
+  const PANE_ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+
+  function neighborPane(order, current, code) {
+    const horizontal = code === 'ArrowLeft' || code === 'ArrowRight';
+    const forward = code === 'ArrowRight' || code === 'ArrowDown';
+    const [start, end, crossStart, crossEnd] = horizontal
+      ? ['left', 'right', 'top', 'bottom'] : ['top', 'bottom', 'left', 'right'];
+    const origin = current.rect;
+    let best, bestGap = Infinity, bestOffset = Infinity;
+    for (const pane of order) {
+      const r = pane.rect;
+      const gap = forward ? r[start] - origin[end] : origin[start] - r[end];
+      if (gap < 0 || r[crossStart] >= origin[crossEnd] || r[crossEnd] <= origin[crossStart]) continue;
+      // Prefer the closest facing edge, then the closest cross-axis center.
+      // Equal scores keep the first pane in DOM order.
+      const offset = Math.abs(horizontal ? pane.y - current.y : pane.x - current.x);
+      if (gap < bestGap || (gap === bestGap && offset < bestOffset)) {
+        best = pane;
+        bestGap = gap;
+        bestOffset = offset;
+      }
+    }
+    return best;
+  }
+
+  function navigateSplit(tab, code, step) {
+    const elements = tab.el.querySelectorAll('.pane');
+    if (elements.length < 2) return false;
+    const order = Array.from(elements, paneBounds);
+    const current = order.find(p => p.el === tab.focused.el);
+    const next = step ? cyclePane(tab, order, current, step) : neighborPane(order, current, code);
+    // The textarea's focusin updates focusPane (title, highlight, saved layout).
+    if (next) panes.get(Number(next.el.dataset.pane)).term.focus();
+    return true;
+  }
+
+  // In one pane, ⌥← / ⌥→ jump words as in Terminal.app; xterm.js sends CSI
+  // 1;3D/C, which zsh and readline leave unbound.
   const WORD_KEYS = { ArrowLeft: '\x1bb', ArrowRight: '\x1bf' };
 
   // Positional keys the keymap doesn't hold: ⌘1–⌘9 pick a tab (like the
   // quickslots), ⌘D / ⌘⇧D split the focused pane beside / below, and ⌘K
   // clears. New, close and cycling come from Rust's keymap.
   function shortcut(e) {
-    if (e.type === 'keydown' && e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && WORD_KEYS[e.code]) {
-      ipc({ type: 'input', id: space.active.focused.id, data: WORD_KEYS[e.code] });
-      e.preventDefault();
-      return false;
+    if (e.type !== 'keydown') return true;
+    if (!e.metaKey && !e.shiftKey) {
+      if (e.ctrlKey && !e.altKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
+        const step = e.code === 'BracketRight' ? 1 : -1;
+        if (!navigateSplit(space.active, e.code, step)) return true;
+        e.preventDefault();
+        return false;
+      }
+      if (e.altKey && !e.ctrlKey && PANE_ARROWS.includes(e.code)) {
+        if (!navigateSplit(space.active, e.code, 0)) {
+          if (!WORD_KEYS[e.code]) return true;
+          ipc({ type: 'input', id: space.active.focused.id, data: WORD_KEYS[e.code] });
+        }
+        e.preventDefault();
+        return false;
+      }
     }
-    if (e.type !== 'keydown' || !e.metaKey || e.ctrlKey || e.altKey) return true;
+    if (!e.metaKey || e.ctrlKey || e.altKey) return true;
     if (e.code === 'KeyD') {
       split(e.shiftKey ? 'column' : 'row');
     } else if (e.shiftKey) {
