@@ -7,6 +7,7 @@
 //! `folder` is where a message is on the server as far as octoweb knows:
 //! `inbox`, `sent`, or `archive` for anything that left the inbox.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -157,6 +158,8 @@ pub struct ThreadState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ServerRef {
 	pub uid: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub uid_validity: Option<u32>,
 	pub folder: String,
 	pub message_id: String,
 }
@@ -177,10 +180,41 @@ pub struct QueuedAction {
 	pub id: i64,
 	pub kind: String,
 	pub refs: Vec<ServerRef>,
+	pub copy: Option<CopyProgress>,
+}
+
+/// A COPY is not idempotent. Only a confirmed copy permits source deletion.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub enum CopyProgress {
+	Started,
+	Copied { mailbox: String, validity: u32, uids: Vec<u32> },
+}
+
+impl ServerRef {
+	/// IDs invented for messages without a Message-ID are never searchable headers.
+	pub fn synthetic_uid(&self, account: &str) -> Option<(u32, Option<u32>, &str)> {
+		let (id, owner) = self.message_id.rsplit_once('@')?;
+		if owner != account {
+			return None;
+		}
+		let (numbers, folder) = id.rsplit_once('.')?;
+		if !matches!(folder, INBOX | SENT | ARCHIVE | JUNK) {
+			return None;
+		}
+		let (uid, generation) = match numbers.split_once('.') {
+			Some((uid, validity)) => {
+				let validity = validity.split_once(':').map_or(validity, |(v, _)| v);
+				(uid, Some(validity.parse::<u32>().ok().filter(|v| *v != 0)?))
+			}
+			None => (numbers, None),
+		};
+		Some((uid.parse::<u32>().ok().filter(|u| *u != 0)?, generation, folder))
+	}
 }
 
 pub struct Store {
 	conn: Connection,
+	action_revision: Cell<u64>,
 }
 
 /// A thread's message, as much as its inbox row needs.
@@ -212,7 +246,7 @@ impl Store {
 		}
 		let conn = Connection::open(path)?;
 		conn.pragma_update(None, "journal_mode", "WAL")?;
-		let store = Self { conn };
+		let store = Self { conn, action_revision: Cell::default() };
 		store.migrate()?;
 		Ok(store)
 	}
@@ -221,6 +255,7 @@ impl Store {
 	pub fn in_memory() -> Self {
 		let store = Self {
 			conn: Connection::open_in_memory().unwrap(),
+			action_revision: Cell::default(),
 		};
 		store.migrate().unwrap();
 		store
@@ -328,6 +363,20 @@ impl Store {
 		if self.conn.prepare("SELECT draft FROM outbox LIMIT 0").is_err() {
 			self.conn.execute_batch("ALTER TABLE outbox ADD COLUMN draft TEXT")?;
 		}
+		if self.conn.prepare("SELECT sync_next FROM folders LIMIT 0").is_err() {
+			self.conn
+				.execute_batch("ALTER TABLE folders ADD COLUMN sync_next INTEGER")?;
+		}
+		if self.conn.prepare("SELECT sync_mailbox FROM folders LIMIT 0").is_err() {
+			self.conn
+				.execute_batch("ALTER TABLE folders ADD COLUMN sync_mailbox TEXT")?;
+		}
+		if self.conn.prepare("SELECT stale_uid FROM messages LIMIT 0").is_err() {
+			self.conn.execute_batch("ALTER TABLE messages ADD COLUMN stale_uid INTEGER NOT NULL DEFAULT 0")?;
+		}
+		if self.conn.prepare("SELECT copy_progress FROM actions LIMIT 0").is_err() {
+			self.conn.execute_batch("ALTER TABLE actions ADD COLUMN copy_progress TEXT")?;
+		}
 		Ok(())
 	}
 
@@ -344,49 +393,150 @@ impl Store {
 			.expect("folders query")
 	}
 
-	/// A new UIDVALIDITY makes every stored UID of the folder meaningless.
-	pub fn set_uidvalidity(&self, account: &str, folder: &str, value: u32) {
-		if self.uidvalidity(account, folder) != Some(value) {
-			self.conn
-				.execute(
-					"UPDATE messages SET uid = NULL WHERE account = ?1 AND folder = ?2",
-					params![account, folder],
-				)
-				.expect("reset uids");
+	/// Resolve an unversioned reference only while it still matches a cached message.
+	pub fn bound_uid_validity(&self, account: &str, r: &ServerRef) -> Option<u32> {
+		let uid = r.uid?;
+		if let Some((synthetic_uid, generation, folder)) = r.synthetic_uid(account) {
+			if synthetic_uid != uid || folder != r.folder {
+				return None;
+			}
+			if let Some(generation) = generation {
+				// Optimistic moves clear the cached UID. The generated identity still
+				// names that original UID, but only in the original generation.
+				return (self.uidvalidity(account, folder) == Some(generation)
+					&& self.thread_of(account, &r.message_id).is_some())
+					.then_some(generation);
+			}
 		}
 		self.conn
-			.execute(
-				"INSERT INTO folders(account, folder, uidvalidity) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(account, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity",
-				params![account, folder, value],
+			.query_row(
+				"SELECT f.uidvalidity FROM messages m JOIN folders f USING (account, folder)
+                 WHERE m.account = ?1 AND m.folder = ?2 AND m.uid = ?3 AND m.message_id = ?4",
+				params![account, r.folder, uid, r.message_id],
+				|row| row.get(0),
 			)
-			.expect("set uidvalidity");
+			.optional()
+			.expect("current UID binding")
 	}
 
-	/// UIDs of `folder` the store knows, with their message ids.
-	pub fn uids(&self, account: &str, folder: &str) -> HashMap<u32, String> {
-		let mut stmt = self
-			.conn
-			.prepare_cached(
-				"SELECT uid, message_id FROM messages
-                 WHERE account = ?1 AND folder = ?2 AND uid IS NOT NULL",
+	/// Reset UID bindings and the checkpoint together when the server reuses UIDs.
+	/// Keep the messages themselves so refetch by Message-ID preserves thread state.
+	pub fn sync_checkpoint(&self, account: &str, folder: &str, server: &str, validity: u32) -> (Option<u32>, bool) {
+		let tx = self.conn.unchecked_transaction().expect("begin UID validity update");
+		let old: Option<(u32, Option<String>, Option<u32>)> = tx
+			.query_row(
+				"SELECT uidvalidity, sync_mailbox, sync_next FROM folders WHERE account = ?1 AND folder = ?2",
+				params![account, folder],
+				|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
 			)
-			.expect("uids");
-		stmt.query_map(params![account, folder], |r| Ok((r.get(0)?, r.get(1)?)))
-			.expect("uids")
-			.map(|r| r.expect("uid row"))
+			.optional()
+			.expect("read sync checkpoint");
+		let reset = old
+			.as_ref()
+			.is_some_and(|(v, name, _)| *v != validity || name.as_deref().is_some_and(|n| n != server));
+		let checkpoint = match old {
+			Some((_, Some(_), checkpoint)) if !reset => checkpoint,
+			_ => {
+				if reset {
+					tx.execute(
+						"UPDATE messages SET stale_uid = 1, uid = NULL
+                         WHERE account = ?1 AND folder = ?2 AND uid IS NOT NULL",
+						params![account, folder],
+					)
+					.expect("reset UIDs");
+				}
+				tx.execute(
+					"INSERT INTO folders(account, folder, uidvalidity, sync_mailbox) VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(account, folder) DO UPDATE SET uidvalidity = excluded.uidvalidity,
+                         sync_mailbox = excluded.sync_mailbox, sync_next = NULL",
+					params![account, folder, validity, server],
+				)
+				.expect("set UID validity");
+				None
+			}
+		};
+		tx.commit().expect("commit UID validity update");
+		if reset {
+			self.bump_action_revision();
+		}
+		(checkpoint, reset)
+	}
+
+	pub fn sync_identity_matches(&self, account: &str, folder: &str, mailbox: &str, validity: u32) -> bool {
+		self.conn.query_row(
+			"SELECT EXISTS(SELECT 1 FROM folders WHERE account = ?1 AND folder = ?2
+                 AND sync_mailbox = ?3 AND uidvalidity = ?4)",
+			params![account, folder, mailbox, validity],
+			|row| row.get(0),
+		).expect("check selected mailbox identity")
+	}
+
+	pub fn stale_message_ids(&self, account: &str, folder: &str) -> Vec<String> {
+		let mut stmt = self.conn.prepare_cached(
+			"SELECT message_id FROM messages WHERE account = ?1 AND folder = ?2 AND uid IS NULL AND stale_uid = 1 ORDER BY id",
+		).expect("stale message IDs");
+		stmt.query_map(params![account, folder], |row| row.get(0))
+			.expect("query stale message IDs")
+			.map(|row| row.expect("stale message ID"))
 			.collect()
 	}
 
-	pub fn date_of_uid(&self, account: &str, folder: &str, uid: u32) -> Option<i64> {
+	/// Synthetic IDs identify an old UID binding, not searchable server content.
+	pub fn archive_stale_synthetic(&self, account: &str, folder: &str) -> bool {
+		let stale = self.stale_message_ids(account, folder);
+		if stale.is_empty() {
+			return false;
+		}
+		let pending = self.pending_ids(account);
+		let tx = self.conn.unchecked_transaction().expect("begin synthetic UID archival");
+		let mut changed = false;
+		for message_id in stale {
+			let reference = ServerRef { uid: None, uid_validity: None, folder: folder.into(), message_id };
+			if reference.synthetic_uid(account).is_some() && !pending.contains(&reference.message_id) {
+				changed |= self.repair_stale_uid(account, folder, &reference.message_id, None);
+			}
+		}
+		tx.commit().expect("commit synthetic UID archival");
+		changed
+	}
+
+	/// Finish a verified rebind (or absence) only if delivery has not rebound it already.
+	pub fn repair_stale_uid(&self, account: &str, folder: &str, id: &str, binding: Option<(u32, bool)>) -> bool {
+		let (target, uid, seen) = match binding {
+			Some((uid, seen)) => (folder, Some(uid), Some(seen)),
+			None => (ARCHIVE, None, None),
+		};
+		self.conn.execute(
+			"UPDATE messages SET stale_uid = 0, folder = ?4, uid = ?5, seen = COALESCE(?6, seen)
+             WHERE account = ?1 AND folder = ?2 AND message_id = ?3 AND stale_uid = 1 AND uid IS NULL",
+			params![account, folder, id, target, uid, seen],
+		).expect("repair stale UID") != 0
+	}
+
+	/// Only advance after the entire range below next was durably ingested.
+	pub fn advance_sync_checkpoint(&self, account: &str, folder: &str, validity: u32, next: u32) {
 		self.conn
-			.query_row(
-				"SELECT date FROM messages WHERE account = ?1 AND folder = ?2 AND uid = ?3",
-				params![account, folder, uid],
-				|r| r.get(0),
+			.execute(
+				"UPDATE folders SET sync_next = ?4 WHERE account = ?1 AND folder = ?2 AND uidvalidity = ?3
+             AND (sync_next IS NULL OR sync_next < ?4)",
+				params![account, folder, validity, next],
 			)
-			.optional()
-			.expect("date of uid")
+			.expect("advance sync checkpoint");
+	}
+
+	/// With no date filter, only load local UIDs in the requested new-mail range.
+	pub fn sync_uids(&self, account: &str, folder: &str, lower: u32, upper: u32, since: Option<i64>) -> Vec<u32> {
+		let mut stmt = self
+			.conn
+			.prepare_cached(
+				"SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND uid BETWEEN ?3 AND ?4
+             AND (?5 IS NULL OR date >= ?5) ORDER BY uid",
+			)
+			.expect("sync UIDs");
+		stmt.query_map(params![account, folder, lower, upper, since], |r| r.get(0))
+			.expect("sync UIDs")
+			.map(|row| row.expect("sync UID row"))
+			.collect()
 	}
 
 	/// Message ids an unfinished server action still has to move; sync must
@@ -394,8 +544,25 @@ impl Store {
 	pub fn pending_ids(&self, account: &str) -> HashSet<String> {
 		self.actions(account)
 			.into_iter()
+			.filter(|a| a.kind != "refresh_flags")
 			.flat_map(|a| a.refs.into_iter().map(|r| r.message_id))
 			.collect()
+	}
+
+	pub fn action_revision(&self) -> u64 {
+		self.action_revision.get()
+	}
+
+	fn bump_action_revision(&self) {
+		self.action_revision.set(self.action_revision.get().wrapping_add(1));
+	}
+
+	pub fn message_uid(&self, account: &str, folder: &str, id: &str) -> Option<u32> {
+		self.conn.query_row(
+			"SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND message_id = ?3 AND uid IS NOT NULL",
+			params![account, folder, id],
+			|row| row.get(0),
+		).optional().expect("find current message UID")
 	}
 
 	/// Store a synced message, or update where an already stored one is now.
@@ -422,6 +589,7 @@ impl Store {
 				.execute(
 					"UPDATE messages SET folder = ?2,
                         uid = CASE WHEN folder = ?2 THEN COALESCE(?3, uid) ELSE ?3 END, seen = ?4,
+                        stale_uid = CASE WHEN folder = ?2 AND ?3 IS NULL THEN stale_uid ELSE 0 END,
                         brand = COALESCE(brand, ?5)
                      WHERE id = ?1",
 					params![id, folder, uid, seen, p.brand],
@@ -621,14 +789,18 @@ impl Store {
 		}
 	}
 
-	pub fn set_seen_uids(&self, account: &str, folder: &str, seen: &[(u32, bool)]) {
+	pub fn set_seen_uids(&self, account: &str, folder: &str, seen: &[(u32, bool)]) -> bool {
 		let mut stmt = self
 			.conn
-			.prepare_cached("UPDATE messages SET seen = ?4 WHERE account = ?1 AND folder = ?2 AND uid = ?3")
+			.prepare_cached(
+				"UPDATE messages SET seen = ?4 WHERE account = ?1 AND folder = ?2 AND uid = ?3 AND seen != ?4",
+			)
 			.expect("seen");
+		let mut changed = false;
 		for (uid, s) in seen {
-			stmt.execute(params![account, folder, uid, s]).expect("seen row");
+			changed |= stmt.execute(params![account, folder, uid, s]).expect("seen row") != 0;
 		}
+		changed
 	}
 
 	// ── Views ───────────────────────────────────────────────────────────────
@@ -903,6 +1075,7 @@ impl Store {
 		stmt.query_map(params![account, thread], |r| {
 			Ok(ServerRef {
 				uid: r.get(0)?,
+				uid_validity: self.uidvalidity(account, &r.get::<_, String>(1)?),
 				folder: r.get(1)?,
 				message_id: r.get(2)?,
 			})
@@ -917,7 +1090,8 @@ impl Store {
 		let mut stmt = self
 			.conn
 			.prepare_cached(
-				"UPDATE messages SET folder = ?3, uid = CASE WHEN ?3 = folder THEN uid ELSE NULL END
+				"UPDATE messages SET folder = ?3, uid = CASE WHEN ?3 = folder THEN uid ELSE NULL END,
+                     stale_uid = CASE WHEN ?3 = folder THEN stale_uid ELSE 0 END
                  WHERE account = ?1 AND message_id = ?2",
 			)
 			.expect("move local");
@@ -1353,24 +1527,34 @@ impl Store {
 		if refs.is_empty() {
 			return;
 		}
+		let mut refs = refs.to_vec();
+		for r in &mut refs {
+			if r.uid.is_some() && r.uid_validity.is_none() {
+				r.uid_validity = self.bound_uid_validity(account, r);
+			}
+		}
 		self.conn
 			.execute(
 				"INSERT INTO actions(account, kind, refs) VALUES(?1, ?2, ?3)",
 				params![account, kind, json(&refs)],
 			)
 			.expect("queue action");
+		self.bump_action_revision();
 	}
 
 	pub fn actions(&self, account: &str) -> Vec<QueuedAction> {
 		let mut stmt = self
 			.conn
-			.prepare_cached("SELECT id, kind, refs FROM actions WHERE account = ?1 ORDER BY id")
+			.prepare_cached("SELECT id, kind, refs, copy_progress FROM actions WHERE account = ?1 ORDER BY id")
 			.expect("actions");
 		stmt.query_map(params![account], |r| {
 			Ok(QueuedAction {
 				id: r.get(0)?,
 				kind: r.get(1)?,
 				refs: from_json(&r.get::<_, String>(2)?),
+				copy: r.get::<_, Option<String>>(3)?.map(|progress| {
+					serde_json::from_str(&progress).expect("saved IMAP COPY progress")
+				}),
 			})
 		})
 		.expect("actions")
@@ -1382,6 +1566,67 @@ impl Store {
 		self.conn
 			.execute("DELETE FROM actions WHERE id = ?1", params![id])
 			.expect("action done");
+		self.bump_action_revision();
+	}
+
+	pub fn record_copy(&self, id: i64, progress: &CopyProgress) {
+		self.conn
+			.execute("UPDATE actions SET copy_progress = ?2 WHERE id = ?1", params![id, json(progress)])
+			.expect("record IMAP COPY progress");
+	}
+
+	pub fn reject_action(&self, account: &str, action: &QueuedAction) -> bool {
+		let tx = self.conn.unchecked_transaction().expect("begin rejected action repair");
+		let mut changed = false;
+		if matches!(action.kind.as_str(), "archive" | "spam") {
+			let validity = self.uidvalidity(account, INBOX);
+			let lower = action.refs.iter().map(|r| {
+				let bound = r.uid_validity.or_else(|| self.bound_uid_validity(account, r));
+				r.uid.filter(|_| validity.is_some() && bound == validity).unwrap_or(1)
+			}).min().unwrap_or(1);
+			// The pending move hid these messages locally. Rescan their server
+			// range even if delivery had already checkpointed past it.
+			tx.execute(
+				"UPDATE folders SET sync_next = MIN(COALESCE(sync_next, ?3), ?3),
+                                    sync_mailbox = COALESCE(sync_mailbox, 'INBOX')
+                 WHERE account = ?1 AND folder = ?2",
+				params![account, INBOX, lower],
+			)
+			.expect("rewind Inbox after rejected move");
+		} else if matches!(action.kind.as_str(), "restore" | "unspam") {
+			let source = if action.kind == "restore" { ARCHIVE } else { JUNK };
+			// A later move can leave the same UID-less Inbox row. Only undo the
+			// location while this action still owns it, not a newer move.
+			let later_moves: HashSet<_> = self
+				.actions(account)
+				.into_iter()
+				.filter(|a| a.id > action.id && matches!(a.kind.as_str(), "archive" | "spam" | "restore" | "unspam"))
+				.flat_map(|a| a.refs.into_iter().map(|r| r.message_id))
+				.collect();
+			let mut restore = tx
+				.prepare_cached(
+					"UPDATE messages SET folder = ?4
+                     WHERE account = ?1 AND message_id = ?2 AND folder = ?3 AND uid IS NULL",
+				)
+				.expect("prepare rejected return repair");
+			for r in &action.refs {
+				if !later_moves.contains(&r.message_id) {
+					changed |= restore
+						.execute(params![account, r.message_id, INBOX, source])
+						.expect("repair rejected return")
+						!= 0;
+				}
+			}
+		}
+		if matches!(action.kind.as_str(), "seen" | "unseen") {
+			tx.execute("UPDATE actions SET kind = 'refresh_flags' WHERE id = ?1", params![action.id])
+				.expect("queue rejected flag refresh");
+		} else {
+			tx.execute("DELETE FROM actions WHERE id = ?1", params![action.id]).expect("drop rejected action");
+		}
+		tx.commit().expect("commit rejected action repair");
+		self.bump_action_revision();
+		changed
 	}
 
 	pub fn meta(&self, key: &str) -> Option<String> {
@@ -1722,6 +1967,7 @@ mod tests {
 			refs,
 			vec![ServerRef {
 				uid: Some(1),
+				uid_validity: None,
 				folder: INBOX.into(),
 				message_id: "m1".into()
 			}]
@@ -1881,6 +2127,7 @@ mod tests {
 		assert!(s.send_draft(id).is_none());
 		let r = ServerRef {
 			uid: Some(1),
+			uid_validity: None,
 			folder: INBOX.into(),
 			message_id: "m".into(),
 		};

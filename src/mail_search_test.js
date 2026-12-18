@@ -23,6 +23,7 @@ function innerHtml(markup, open) {
 class Element {
     constructor() {
       this.value = ''; this.style = {}; this.dataset = {}; this.listeners = new Map(); this.children = [];
+      this.attributes = new Map();
       const classes = new Set();
       this.classList = {
         add: (...names) => names.forEach(name => classes.add(name)),
@@ -52,31 +53,45 @@ class Element {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(listener);
     }
-    fire(type) { this.listeners.get(type).forEach(listener => listener({ target: this })); }
+    fire(type, target = this) { this.listeners.get(type).forEach(listener => listener({ target })); }
     querySelector(selector) {
+      if (this === nodes.get('bar')) {
+        if (selector === '#close-btn') return nodes.get('close-btn');
+        if (selector === '.seg') return paneTabs;
+      }
       if (selector === '.ic-enter' || selector === '.ic-exit') return new Element();
       return null;
     }
     querySelectorAll() { return []; }
     matches() { return false; }
-    setAttribute() {}
+    contains(node) { return node === this || this.children.some(id => nodes.get(id)?.contains(node)); }
+    get ownerDocument() { return context.document; }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    // This harness has no layout; empty boxes still obey the geometry API.
+    getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 0 }; }
     scrollIntoView() {}
     focus() { context.document.activeElement = this; }
   }
   const start = html.indexOf('<script>') + '<script>'.length;
   for (const match of html.slice(0, start).matchAll(/\bid="([^"]+)"/g)) nodes.set(match[1], new Element());
+  const paneTabs = new Element();
   // A file reads as a timer: it finishes when the test runs the timers.
   class FileReader {
     readAsDataURL(file) { timers.set(++timerId, () => { this.result = 'data:' + file.type + ';base64,QUJD'; this.onload(); }); }
   }
+  const document = new Element();
+  Object.assign(document, { body: new Element(), activeElement: new Element(), getElementById: id => nodes.get(id) });
   const context = {
-    document: { body: new Element(), activeElement: new Element(), getElementById: id => nodes.get(id), querySelector: () => null, querySelectorAll: () => [], addEventListener() {} },
+    document,
     ResizeObserver: class { observe() {} },
     MutationObserver: class { observe() {} },
     FileReader,
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,
     matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ paddingRight: '0px' }),
     innerWidth: 1280, innerHeight: 800,
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: id => timers.delete(id),
@@ -84,7 +99,12 @@ class Element {
   vm.runInNewContext(html.slice(start, html.indexOf('</script>', start)), context);
   const search = nodes.get('search'), list = nodes.get('list');
   search.tagName = 'INPUT';
-  return { nodes, messages, timers, mail: context.window.__mail, search, list };
+  function keydown(keys) {
+    const event = { target: document.activeElement, ...keys, preventDefault() { this.defaultPrevented = true; } };
+    for (const listener of document.listeners.get('keydown')) listener(event);
+    return !!event.defaultPrevented;
+  }
+  return { nodes, messages, timers, mail: context.window.__mail, document, search, list, keydown };
 }
 
 // A workspace account as Rust hands it over, its own address first.
@@ -144,7 +164,208 @@ function checkAliases(html) {
   assert.match(idle.nodes.get('detail-pane').innerHTML, /Sender not allowed/);
 }
 
+function checkSelection(html) {
+  const accounts = [identity('acc', 'me@example.com'), identity('other', 'me@other.test')];
+  const thread = (account, id) => ({ account, thread: id, from_addr: 'sender@example.com', subject: id, key: 1 });
+  const first = thread('acc', 'same'), second = thread('acc', 'grouped'), third = thread('other', 'same');
+  const group = { addr: 'sender@example.com', threads: [second, third, first], unread: 0 };
+  const inbox = (important = [], other = []) => ({ view: { important, other, new_senders: [] } });
+  const cmdA = { key: 'a', metaKey: true };
+  function page(data) {
+    const p = boot(html);
+    p.mail.setup({ ws: 'work', accounts, ai: true });
+    p.mail.inbox(structuredClone(data));
+    p.list.focus();
+    return p;
+  }
+  const count = p => p.nodes.get('sel-count').textContent;
+  const actions = p => p.messages.filter(m => m.type === 'act');
+  function checkAction(p, key, verb, rows) {
+    const before = actions(p).length;
+    p.keydown({ key, shiftKey: key === 'E' || key === '!' });
+    assert.deepEqual(actions(p).slice(before), rows.length ? [{
+      ws: 'work', type: 'act', verb, items: rows.map(({ account, thread }) => ({ account, thread })), until: null,
+    }] : []);
+  }
+
+  const collapsed = page(inbox([], [group]));
+  assert.doesNotMatch(collapsed.list.innerHTML, /role="option"/);
+  assert.equal(collapsed.keydown(cmdA), true);
+  assert.equal(count(collapsed), '3 selected', 'Cmd+A includes collapsed conversations');
+  assert.match(collapsed.list.innerHTML, /class="row group selected\b/);
+  checkAction(collapsed, 'e', 'done', [second, third, first]);
+
+  const mixed = page({
+    ...inbox([first], [group]),
+    drafts: [{ key: 'new:1', account: 'acc', subject: 'Only a draft' }],
+    scheduled: [{ id: 1, account: 'acc', at: 1 }],
+  });
+  for (let i = 0; i < 3; i++) mixed.keydown({ key: 'ArrowDown' });
+  mixed.keydown({ key: 'Enter' }); // Expand the focused group.
+  assert.match(mixed.list.innerHTML, /class="row group open\b/);
+  mixed.keydown(cmdA);
+  mixed.keydown(cmdA);
+  assert.equal(count(mixed), '3 selected', 'Expanded copies are counted once per account and thread');
+  assert.equal([...mixed.list.innerHTML.matchAll(/class="row[^"]*\bselected\b/g)].length, 5);
+  checkAction(mixed, '!', 'spam', [first, second, third]);
+
+  const brief = page(inbox());
+  brief.mail.brief({ ws: 'work', groups: [{ title: 'First', items: [first] }, { title: 'Second', items: [second] }] });
+  brief.keydown(cmdA);
+  checkAction(brief, 'E', 'done', [first, second]);
+  const noSelection = page(inbox());
+  noSelection.mail.brief({ ws: 'work', groups: [{ title: 'First', items: [first] }, { title: 'Second', items: [second] }] });
+  checkAction(noSelection, 'E', 'done', [first]);
+
+  const results = page(inbox([first, second]));
+  results.keydown(cmdA);
+  results.search.focus();
+  assert.equal(results.keydown(cmdA), false, 'Cmd+A in search still selects text');
+  assert.equal(results.keydown({ key: 'e' }), false);
+  assert.equal(actions(results).length, 0);
+  results.search.value = 'invoice';
+  results.keydown({ key: 'Enter' });
+  assert.equal(count(results), '0 selected', 'Entering search drops inbox selection before results arrive');
+  results.mail.search({ query: 'invoice', hits: [third], searching: false });
+  results.keydown(cmdA);
+  assert.equal(count(results), '1 selected');
+  results.mail.search({ query: 'invoice', hits: [first], searching: false });
+  assert.equal(count(results), '0 selected', 'A refreshed list drops disappeared selections');
+  results.keydown(cmdA);
+  checkAction(results, 'e', 'done', [first]);
+  const pending = page(inbox([first]));
+  pending.search.value = 'invoice';
+  pending.search.focus();
+  pending.keydown({ key: 'Enter' });
+  pending.mail.search({ query: 'invoice', hits: [third], searching: false });
+  pending.keydown(cmdA);
+  pending.search.value = 'new query';
+  pending.search.fire('input');
+  for (const [id, fn] of pending.timers) { pending.timers.delete(id); fn(); }
+  pending.keydown(cmdA);
+  assert.equal(count(pending), '0 selected', 'Pending results cannot select a previous query');
+  checkAction(pending, 'e', 'done', []);
+  pending.mail.search({ query: 'new query', hits: [], searching: false });
+  pending.keydown(cmdA);
+  assert.equal(count(pending), '0 selected');
+  checkAction(pending, '!', 'spam', []);
+
+  const snoozed = page(inbox([first, second]));
+  snoozed.keydown(cmdA);
+  snoozed.keydown({ key: 'h' });
+  snoozed.mail.inbox(inbox([second]));
+  assert.equal(count(snoozed), '1 selected');
+  snoozed.keydown({ key: '1' });
+  assert.equal(actions(snoozed).length, 1);
+  assert.equal(actions(snoozed)[0].verb, 'snooze');
+  assert.deepEqual(actions(snoozed)[0].items, [{ account: 'acc', thread: 'grouped' }]);
+
+  // The reader owns its actions even if a bulk selection is still visible in split view.
+  for (const fullscreen of [false, true]) {
+    const reader = page(inbox([first, second]));
+    reader.mail.fullscreen(fullscreen);
+    reader.keydown(cmdA);
+    reader.keydown({ key: 'Enter' });
+    assert.equal(reader.document.activeElement, reader.nodes.get('detail-pane'));
+    checkAction(reader, '!', 'spam', [first]);
+
+    const toolbar = page(inbox([first, second]));
+    toolbar.mail.fullscreen(fullscreen);
+    toolbar.keydown(cmdA);
+    toolbar.keydown({ key: 'Enter' });
+    const detail = toolbar.nodes.get('detail-pane');
+    assert.match(detail.innerHTML, /data-act="snooze"/);
+    const snooze = { dataset: { act: 'snooze' }, closest: s => s === '[data-act]' ? snooze : null,
+      getBoundingClientRect: () => ({ left: 0, bottom: 0 }) };
+    detail.fire('click', snooze);
+    toolbar.keydown({ key: '1' });
+    assert.equal(actions(toolbar).length, 1);
+    assert.equal(actions(toolbar)[0].verb, 'snooze');
+    assert.deepEqual(actions(toolbar)[0].items, [{ account: 'acc', thread: 'same' }]);
+  }
+  const split = page(inbox([first, second]));
+  split.mail.fullscreen(true);
+  split.keydown(cmdA);
+  split.keydown({ key: 'Enter' });
+  split.list.focus();
+  checkAction(split, '!', 'spam', [first, second]);
+
+  for (const selected of [false, true]) {
+    const external = page(inbox([first, second]));
+    external.mail.fullscreen(true);
+    if (selected) external.keydown(cmdA);
+    external.mail.focus(); // show_mail focuses the list before invoking open.
+    external.mail.open(second.account, second.thread, false);
+    checkAction(external, '!', 'spam', [second]);
+
+    const readerBrief = page(inbox());
+    readerBrief.mail.fullscreen(true);
+    readerBrief.mail.brief({ ws: 'work', groups: [{ title: 'First', items: [first, second, third] }] });
+    if (selected) readerBrief.keydown(cmdA);
+    readerBrief.keydown({ key: 'Enter' });
+    checkAction(readerBrief, 'E', 'done', [first]);
+    checkAction(readerBrief, 'E', 'done', [second]);
+
+    const listBrief = page(inbox());
+    listBrief.mail.fullscreen(true);
+    listBrief.mail.brief({ ws: 'work', groups: [{ title: 'First', items: [first, second] }, { title: 'Next', items: [third] }] });
+    if (selected) listBrief.keydown(cmdA);
+    listBrief.keydown({ key: 'Enter' });
+    listBrief.list.focus();
+    checkAction(listBrief, 'E', 'done', selected ? [first, second, third] : [first, second]);
+  }
+
+  const debounce = page(inbox());
+  debounce.search.focus();
+  debounce.search.value = 'A';
+  debounce.keydown({ key: 'Enter' });
+  debounce.mail.search({ query: 'A', hits: [second], searching: false });
+  debounce.search.focus();
+  debounce.search.value = 'B';
+  debounce.search.fire('input');
+  debounce.mail.search({ query: 'A', hits: [second], searching: false });
+  assert.deepEqual(debounce.messages.filter(m => m.type === 'search').map(m => m.query), ['A']);
+  debounce.keydown({ key: 'ArrowDown' });
+  debounce.keydown(cmdA);
+  checkAction(debounce, '!', 'spam', []);
+  for (const [id, fn] of debounce.timers) { debounce.timers.delete(id); fn(); }
+  assert.deepEqual(debounce.messages.filter(m => m.type === 'search').map(m => m.query), ['A', 'B']);
+  debounce.mail.search({ query: 'B', hits: [third], searching: false });
+  checkAction(debounce, '!', 'spam', [third]); // Normal unselected shortcut.
+  debounce.search.value = 'C';
+  debounce.search.fire('input');
+  debounce.nodes.get('back-inbox').fire('click');
+  for (const [id, fn] of debounce.timers) { debounce.timers.delete(id); fn(); }
+  assert.deepEqual(debounce.messages.filter(m => m.type === 'search').map(m => m.query), ['A', 'B']);
+
+  const replaced = page(inbox([first]));
+  replaced.keydown(cmdA);
+  replaced.mail.inbox(inbox([second, third]));
+  checkAction(replaced, '!', 'spam', []);
+  checkAction(replaced, '!', 'spam', []); // Repeating the key is not navigation.
+  replaced.keydown({ key: 'ArrowDown' });
+  checkAction(replaced, '!', 'spam', [third]);
+
+  const refreshedBrief = page(inbox());
+  const showBrief = t => refreshedBrief.mail.brief({ ws: 'work', groups: [{ title: 'First', items: [t] }] });
+  showBrief(first);
+  refreshedBrief.keydown(cmdA);
+  showBrief(second);
+  checkAction(refreshedBrief, 'E', 'done', []);
+  refreshedBrief.keydown(cmdA);
+  checkAction(refreshedBrief, 'E', 'done', [second]);
+
+  const composer = page(inbox([first]));
+  composer.mail.openDraft({ key: 'new:typing', account: 'acc', to: 'a@x', body: 'Words' });
+  const body = composer.nodes.get('c-body');
+  body.isContentEditable = true;
+  body.focus();
+  assert.equal(composer.keydown(cmdA), false, 'Cmd+A in a composer still selects text');
+  assert.equal(count(composer), '0 selected');
+}
+
 function checkSearch(html) {
+  checkSelection(html);
   const page = boot(html);
   const { nodes, messages, timers, mail, search, list } = page;
   const last = () => messages[messages.length - 1];
@@ -407,6 +628,23 @@ function checkSearch(html) {
   const lastReply = () => fourth.messages.filter(m => m.type === 'save_draft' && m.draft.key === 'reply:acc:t9').pop();
   fourth.mail.key({ key: 'r' });
   write('Reply first');
+  // Sync can return the last stored draft while the next edit is still in flight.
+  const storedReply = lastReply().draft;
+  const bodyBeforeRefresh = fourth.nodes.get('c-body');
+  bodyBeforeRefresh.focus();
+  write('Latest <i>typing</i>');
+  assert.match(fourth.list.innerHTML, /Inbox zero/);
+  const beforeRefresh = fourth.messages.length;
+  fourth.mail.changed();
+  for (const [id, fn] of fourth.timers) { fourth.timers.delete(id); fn(); }
+  assert.deepEqual(fourth.messages.slice(beforeRefresh), [{ ws: 'work', type: 'inbox' }]);
+  fourth.mail.inbox({ view: { ...view, important: [{ account: 'acc', thread: 'new-mail',
+    from_addr: 'new@x', subject: 'New mail arrived', date: 2 }] }, drafts: [storedReply] });
+  assert.match(fourth.list.innerHTML, /New mail arrived/);
+  assert.doesNotMatch(fourth.list.innerHTML, /Inbox zero/);
+  assert.equal(fourth.nodes.get('c-body'), bodyBeforeRefresh);
+  assert.equal(fourth.document.activeElement, bodyBeforeRefresh);
+  assert.equal(bodyBeforeRefresh.innerHTML, 'Latest <i>typing</i>');
   // A file still reading when the reply is closed and opened again: it joins
   // the copy now open, and the words typed there are the ones kept.
   fourth.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { files: [{ name: 'late.pdf', type: 'application/pdf' }] } });

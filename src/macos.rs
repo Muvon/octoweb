@@ -718,6 +718,72 @@ pub unsafe fn install_app_active_observers(
 	tracing::debug!("installed app-resign and chrome-key observers");
 }
 
+/// Forward system wake and network availability changes for the lifetime of the app.
+pub fn install_mail_recovery_observers(proxy: tao::event_loop::EventLoopProxy<crate::AppEvent>) {
+	use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
+	use std::cell::Cell;
+	use std::ffi::{c_char, c_uint, c_void};
+	use std::ptr;
+
+	#[link(name = "Network", kind = "framework")]
+	extern "C" {
+		fn nw_path_monitor_create() -> *mut c_void;
+		fn nw_path_monitor_set_queue(monitor: *mut c_void, queue: *mut c_void);
+		fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: &block2::Block<dyn Fn(*mut c_void)>);
+		fn nw_path_monitor_start(monitor: *mut c_void);
+		fn nw_path_get_status(path: *mut c_void) -> c_uint;
+	}
+
+	extern "C" {
+		fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+		fn dispatch_release(queue: *mut c_void);
+	}
+
+	let wake_proxy = proxy.clone();
+	let wake_block = block2::RcBlock::new(move |_| {
+		let _ = wake_proxy.send_event(crate::AppEvent::MailSystemWake);
+	});
+	// SAFETY: The wake name belongs to the workspace's center. It copies the
+	// block, whose only capture is a thread-safe proxy, and retains the observer.
+	let _observer = unsafe {
+		NSWorkspace::sharedWorkspace()
+			.notificationCenter()
+			.addObserverForName_object_queue_usingBlock(Some(NSWorkspaceDidWakeNotification), None, None, &wake_block)
+	};
+
+	// SAFETY: The label is a C string; a null attribute creates a serial queue.
+	let queue = unsafe { dispatch_queue_create(c"octoweb.mail-path".as_ptr(), ptr::null()) };
+	if queue.is_null() {
+		tracing::warn!("could not create the mail path monitor queue");
+		return;
+	}
+	// SAFETY: The default monitor takes no arguments and returns an owned reference or null.
+	let monitor = unsafe { nw_path_monitor_create() };
+	if monitor.is_null() {
+		// SAFETY: This is the owned queue reference from dispatch_queue_create.
+		unsafe { dispatch_release(queue) };
+		tracing::warn!("could not create the mail path monitor");
+		return;
+	}
+	const NW_PATH_STATUS_SATISFIED: c_uint = 1;
+	let previous = Cell::new(None);
+	let path_block = block2::RcBlock::new(move |path| {
+		// SAFETY: Network.framework supplies a path valid for this callback.
+		let available = unsafe { nw_path_get_status(path) } == NW_PATH_STATUS_SATISFIED;
+		if previous.replace(Some(available)).is_some_and(|was| was != available) {
+			let _ = proxy.send_event(crate::AppEvent::MailNetworkAvailability(available));
+		}
+	});
+	// SAFETY: Both handles are live. The monitor copies the block and uses the
+	// serial queue, which ensures exclusive access to its captured Cell.
+	// Keep the monitor and queue alive until process exit, like the wake observer.
+	unsafe {
+		nw_path_monitor_set_queue(monitor, queue);
+		nw_path_monitor_set_update_handler(monitor, &path_block);
+		nw_path_monitor_start(monitor);
+	}
+}
+
 /// Query actual keyboard ownership, including nonactivating external panels.
 ///
 /// # Safety

@@ -29,7 +29,7 @@ use std::cell::{OnceCell, RefCell};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use objc2::runtime::{AnyClass, AnyObject, Sel};
+use objc2::runtime::{AnyClass, AnyObject, Bool, Sel};
 use objc2::{class, msg_send, sel};
 use objc2_foundation::{NSPoint, NSRect};
 
@@ -301,9 +301,11 @@ pub fn frame_key(event: *mut AnyObject, keycode: u16, shift: bool) -> Option<Str
 		126 => "ArrowUp".to_string(),
 		_ => unsafe { ns_string(msg_send![&*event, characters]) }.filter(|c| !c.is_empty())?,
 	};
+	// SAFETY: the caller passes the live NSEvent for this key-down.
+	let repeat: Bool = unsafe { msg_send![&*event, isARepeat] };
 	Some(format!(
 		"window.__mail && window.__mail.key({})",
-		serde_json::json!({ "key": key, "shift": shift })
+		serde_json::json!({ "key": key, "shift": shift, "repeat": repeat.as_bool() })
 	))
 }
 

@@ -15,8 +15,8 @@
 //!   changed()                      — mail changed: refresh what is shown
 //!   open(account, thread, fromNotes), openDraft(draft), show({title, items})
 //!   files(key, files), unread(n), due(n), fullscreen(on), focus()
-//!   key({key, shift}), swipe(phase, …), mailto(href) — native input (mail_patch.rs)
-//!   draftStream({key, text, done}), draftFailed({key, message}) — the reply writer (AI-3)
+//!   key({key, shift, repeat}), swipe(phase, …), mailto(href) — native input (mail_patch.rs)
+//!   draftStream({key, request_id, text, html, done}), draftFailed({key, request_id, message}) — the reply writer (AI-3)
 //!   summaryStream({item, text, done}), summaryFailed({item, message}) — Summarise (AI-2)
 //!   searchReady({ws, id, query}), searchFailed({ws, id, message}) — Ask AI (AI-6)
 //!   window.__setShortcuts(data)
@@ -338,12 +338,13 @@ pub fn html(keybindings_json: &str) -> String {
     transform: translateX(-100%); animation: write-sweep 1.1s var(--ease) 0.35s 1;
   }
   .writer-draft {
-    min-height: 160px; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere;
+    height: 160px; overflow-y: auto; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere;
     font: 13px/1.55 var(--font-text); color: var(--label);
     background: color-mix(in srgb, var(--accent) 6%, transparent);
   }
   /* Lighter while it streams, like any suggestion not yet kept. */
   .writer-draft.writing { color: var(--label-2); }
+  #w-content { display: contents; }
   .writer-draft .caret, .thread-summary .caret {
     display: inline-block; width: 7px; height: 1.1em; margin-left: 1px; vertical-align: text-bottom;
     border-radius: 2px; background: var(--accent); animation: writer-blink 1s steps(1) infinite;
@@ -363,8 +364,10 @@ pub fn html(keybindings_json: &str) -> String {
   .btn.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
   .btn.primary:hover { filter: brightness(1.06); }
   .btn.set { color: var(--accent); }
+  .actions .btn:disabled { opacity: .5; cursor: default; filter: none; }
   .error { color: var(--err); padding: 6px 14px; font-size: 12px; }
   .error:empty { display: none; }
+  .error.send-hint { color: var(--label-2); }
   .btn .kbd { min-width: 0; min-height: 0; padding: 0; margin-left: 5px; background: none; box-shadow: none; color: var(--label-3); }
   .btn.primary .kbd { color: var(--on-accent); opacity: .7; }
 
@@ -482,7 +485,7 @@ pub fn html(keybindings_json: &str) -> String {
       <div id="list" tabindex="0" role="listbox" aria-label="Conversations" aria-multiselectable="true"></div>
       <div id="selbar" role="toolbar" aria-label="Selected conversations"></div>
     </div>
-    <div id="detail-pane"></div>
+    <div id="detail-pane" tabindex="-1"></div>
   </div>
 </div>
 <div id="popover" role="menu"></div>
@@ -522,7 +525,7 @@ pub fn html(keybindings_json: &str) -> String {
     view: null, scheduled: [], drafts: [],
     mode: 'inbox', query: '', hits: [], searching: false, searchError: null, aiSearch: null,
     showTitle: '', showGroups: [], showEmpty: '', briefing: null,
-    rows: [], focus: 0, selected: new Set(), expanded: new Set(),
+    rows: [], focus: 0, selected: new Set(), selectionLost: false, expanded: new Set(),
     thread: null, fromNotes: false, composer: null, composerError: '', writers: new Map(),
     undo: null, sending: new Map(), fullscreen: false, chords: {},
     gone: new Map(), enter: '', focusKey: null,
@@ -671,12 +674,14 @@ pub fn html(keybindings_json: &str) -> String {
     keys.forEach(function(k) { S.gone.set(k, Date.now() + GONE_MS); });
     const thread = S.thread && keys.has(key(S.thread));
     const next = thread && !S.fromNotes ? nextAfter(keys) : null;
+    const keepReaderFocus = next && inReader();
     dropRows(keys);
     S.selected.clear();
     if (thread) closeThread(true);
     if (next) {
       S.focusKey = 't' + key(next.t);
       openThread(next.t.account, next.t.thread, false, next.dir);
+      if (keepReaderFocus) detail.focus({ preventScroll: true });
     }
     render();
   }
@@ -736,21 +741,29 @@ pub fn html(keybindings_json: &str) -> String {
     S.gone.forEach(function(until, k) { if (until > t) keys.add(k); else S.gone.delete(k); });
     if (keys.size) dropRows(keys);
   }
-  // Selected rows, else the focused one (a sender group: all its
-  // conversations, as its swipe), else the open thread.
-  function targets() {
+  function inReader() {
+    const active = document.activeElement;
+    return S.thread && panel.classList.contains('detail') &&
+      (!S.fullscreen || (!list.contains(active) && !selbar.contains(active)));
+  }
+  // Reader actions never fall through to a list selection, or vice versa.
+  function targets(reader = inReader()) {
+    if (reader) return [{ account: S.thread.account, thread: S.thread.thread }];
     if (S.selected.size) return Array.from(S.selected).map(function(k) { const p = k.split('\u0000'); return { account: p[0], thread: p[1] }; });
-    if (S.thread && panel.classList.contains('detail') && !S.fullscreen) return [{ account: S.thread.account, thread: S.thread.thread }];
+    if (S.selectionLost) return [];
     const r = S.rows[S.focus];
     if (r && r.thread) return [{ account: r.thread.account, thread: r.thread.thread }];
     if (r && r.group) return r.group.threads.map(function(t) { return { account: t.account, thread: t.thread }; });
-    if (S.thread) return [{ account: S.thread.account, thread: S.thread.thread }];
     return [];
   }
-  function snooze(anchor) {
-    const items = targets();
+  function snooze(anchor, reader = inReader()) {
+    const items = targets(reader);
     if (!items.length) return;
-    openPopover(anchor, 'Snooze until', laterOptions(), function(o) { act('snooze', items, o.at); }, true);
+    const selection = !reader && S.selected.size ? S.selected : null;
+    openPopover(anchor, 'Snooze until', laterOptions(), function(o) {
+      const current = selection ? items.filter(function(t) { return selection === S.selected && selection.has(key(t)); }) : items;
+      act('snooze', current, o.at);
+    }, true);
   }
 
   // ── List (INB) ──────────────────────────────────────────────────────────────
@@ -781,6 +794,7 @@ pub fn html(keybindings_json: &str) -> String {
     const shape = [S.ws, S.mode, S.query, S.showTitle].join('\u0001');
     const same = shape === listShape;
     listShape = shape;
+    if (!same) { S.selected.clear(); S.selectionLost = false; }
     const want = S.focusKey || (same ? rowKey(S.rows[S.focus]) : '');
     S.focusKey = null;
     const before = same ? measureRows() : null;
@@ -790,6 +804,8 @@ pub fn html(keybindings_json: &str) -> String {
     const attrs = function(i) { return '" data-i="' + i + '" data-k="' + rowAttr(rowKey(S.rows[i])) + '">'; };
     if (!S.accounts.length) {
       listShape = '';
+      S.selected.clear();
+      renderSelbar();
       list.innerHTML = '<div class="empty"><div class="big">No mail accounts in this workspace</div>' +
         'Add Gmail, iCloud, Private Email or any IMAP account.<br><br>' +
         '<button class="pill primary" type="button" id="add-account">Add account</button></div>';
@@ -861,7 +877,8 @@ pub fn html(keybindings_json: &str) -> String {
         v.other.forEach(function(g) {
           const open = S.expanded.has(g.addr);
           const i = push({ group: g });
-          html += '<div class="row group' + (open ? ' open' : '') + (g.unread ? ' unread' : '') + (i === S.focus ? ' focused' : '') + attrs(i) +
+          const selected = S.selected.size && g.threads.every(function(t) { return S.selected.has(key(t)); });
+          html += '<div class="row group' + (open ? ' open' : '') + (g.unread ? ' unread' : '') + (selected ? ' selected' : '') + (i === S.focus ? ' focused' : '') + attrs(i) +
             '<span class="chev">›</span>' + avatar(g, g.threads[0].brand) + '<div class="main"><div class="line1"><span class="from">' + esc(g.name || g.addr) + '</span>' +
             '<span class="count">' + g.threads.length + '</span><span class="time">' + esc(fmtTime(g.threads[0].key)) + '</span></div>' +
             '<div class="preview">' + esc(g.threads[0].subject) + '</div></div></div>';
@@ -870,6 +887,12 @@ pub fn html(keybindings_json: &str) -> String {
       }
     } else {
       html = '<div class="empty">Loading…</div>';
+    }
+    if (S.selected.size) {
+      const listed = listedKeys();
+      for (const k of S.selected) if (!listed.has(k)) S.selected.delete(k);
+      // An automatic focus change must not turn a lost selection into a new target.
+      if (!S.selected.size) S.selectionLost = true;
     }
     const built = S.focus;
     const found = want ? S.rows.findIndex(function(r) { return rowKey(r) === want; }) : -1;
@@ -951,12 +974,14 @@ pub fn html(keybindings_json: &str) -> String {
   function toggleSelect() {
     const r = S.rows[S.focus];
     if (!r || !r.thread) return;
+    S.selectionLost = false;
     const k = key(r.thread);
     if (S.selected.has(k)) S.selected.delete(k); else S.selected.add(k);
     render();
   }
   function moveFocus(step) {
     if (!S.rows.length) return;
+    S.selectionLost = false;
     S.focus = Math.max(0, Math.min(S.rows.length - 1, S.focus + step));
     render();
     const r = S.rows[S.focus];
@@ -967,11 +992,13 @@ pub fn html(keybindings_json: &str) -> String {
   function openFocused() {
     const r = S.rows[S.focus];
     if (!r) return;
+    S.selectionLost = false;
     if (r.group) {
       if (S.expanded.has(r.group.addr)) S.expanded.delete(r.group.addr); else S.expanded.add(r.group.addr);
       render();
     } else if (r.thread) {
       openThread(r.thread.account, r.thread.thread, false);
+      detail.focus({ preventScroll: true });
     } else if (r.draft) {
       openComposer(r.draft);
     }
@@ -1421,6 +1448,9 @@ pub fn html(keybindings_json: &str) -> String {
     // Redrawn in place it keeps its scroll and its frames' heights; another
     // conversation starts at the top.
     const top = same ? detail.scrollTop : 0;
+    const slot = same && S.composer && $('composer') ? $('reply-slot') : null;
+    const replyTop = slot?.getBoundingClientRect().top;
+    const anchorReply = slot && replyTop < detail.getBoundingClientRect().bottom;
     const heights = {};
     if (same) detail.querySelectorAll('iframe.mail').forEach(function(f) { heights[f.dataset.i] = f.style.height; });
     detail.dataset.enter = same ? (detail._pending ? 'fill' : '') : S.enter;
@@ -1430,8 +1460,13 @@ pub fn html(keybindings_json: &str) -> String {
       '<div class="summary" id="t-line"' + (row.summary ? '' : ' hidden') + '><span style="color:var(--accent)">✦</span> <span class="tl-text">' + esc(row.summary || '') + '</span></div>' +
       '<div id="t-summary" hidden></div>';
     t.messages.forEach(function(m, i) { html += messageHtml(t, m, i); });
-    html += '<div id="reply-slot"></div>';
-    detail.innerHTML = html;
+    if (slot) {
+      // Replacing the reply during a refresh drops focus and an in-flight click.
+      while (slot.previousSibling) slot.previousSibling.remove();
+      slot.insertAdjacentHTML('beforebegin', html);
+    } else {
+      detail.innerHTML = html + '<div id="reply-slot"></div>';
+    }
     detail._k = k;
     detail._pending = false;
     t.headSig = headSig(t);
@@ -1439,8 +1474,9 @@ pub fn html(keybindings_json: &str) -> String {
     renderSummary();
     syncFrameFocus();
     wireMessages(detail, heights);
-    detail.scrollTop = top;
-    if (S.composer) renderComposer();
+    if (anchorReply) detail.scrollTop += slot.getBoundingClientRect().top - replyTop;
+    else detail.scrollTop = top;
+    if (S.composer && !slot) renderComposer();
     prefetchAround(k);
   }
   // The toolbar and the inbox line alone, when only they changed.
@@ -1868,8 +1904,8 @@ pub fn html(keybindings_json: &str) -> String {
     if (!b) return;
     const verb = b.dataset.sel;
     if (verb === 'clear') { S.selected.clear(); render(); }
-    else if (verb === 'snooze') snooze(b);
-    else act(verb, targets());
+    else if (verb === 'snooze') snooze(b, false);
+    else act(verb, targets(false));
     list.focus();
   });
   function renderSelbar() {
@@ -1878,8 +1914,17 @@ pub fn html(keybindings_json: &str) -> String {
     document.body.classList.toggle('selecting', n > 0);
     $('sel-count').textContent = n + ' selected';
   }
+  function listedKeys() {
+    const keys = new Set();
+    for (const r of S.rows) {
+      if (r.group) for (const t of r.group.threads) keys.add(key(t));
+      if (r.thread) keys.add(key(r.thread));
+    }
+    return keys;
+  }
   function selectAll() {
-    S.rows.forEach(function(r) { if (r.thread) S.selected.add(key(r.thread)); });
+    S.selected = listedKeys();
+    if (S.selected.size) S.selectionLost = false;
     render();
   }
 
@@ -1889,7 +1934,7 @@ pub fn html(keybindings_json: &str) -> String {
     const item = [{ account: t.account, thread: t.thread }];
     switch (id) {
       case 'back': closeThread(); break;
-      case 'snooze': snooze(anchor); break;
+      case 'snooze': snooze(anchor, true); break;
       case 'reply': case 'all': case 'forward': reply(id); break;
       case 'summarise':
         S.tsum = { account: t.account, thread: t.thread, text: '', phase: 'writing' };
@@ -1972,13 +2017,22 @@ pub fn html(keybindings_json: &str) -> String {
     }).join('');
     const showCc = d.cc || d.bcc || d._cc;
     const w = S.writers.get(d.key) || null;
-    const drafted = w && (w.phase === 'writing' || w.phase === 'review');
+    // A full redraw removes the pressed button, so there is no click to await.
+    if (stopPress && stopPress.w === w) {
+      stopPress = null;
+      if (w.result) w.phase = w.result;
+    }
+    const drafted = hasWriterPreview(w);
+    const sendDisabled = drafted ? ' disabled aria-describedby="c-error"' : '';
     // The button's light sweeps once per composer, not on every redraw.
     const intro = canWrite(d) && !d._writeSeen;
     if (intro) d._writeSeen = true;
     // It rises in when it opens, not on every redraw.
     const enter = !slot.querySelector('#composer');
-    slot.innerHTML = '<div class="composer' + (d.thread ? '' : ' standalone') + (enter ? ' enter' : '') + '" id="composer">' +
+    const prompt = $('w-input'), active = document.activeElement;
+    const promptValue = prompt?.value;
+    const selection = prompt && active === prompt ? [prompt.selectionStart, prompt.selectionEnd] : null;
+    slot.innerHTML = '<div class="composer' + (d.thread ? '' : ' standalone') + (enter ? ' enter' : '') + '" id="composer" tabindex="-1">' +
       '<div class="title">' + esc(title) + (d._saved ? '<span class="draft">Draft saved</span>' : '') + '</div>' +
       '<div class="field"><label>From</label><select id="c-from">' + from + '</select></div>' +
       '<div class="field"><label>To</label><input id="c-to" value="' + esc(d.to) + '" placeholder="name@example.com, …" autocomplete="off" spellcheck="false">' +
@@ -1986,18 +2040,16 @@ pub fn html(keybindings_json: &str) -> String {
       (showCc ? '<div class="field"><label>Cc</label><input id="c-cc" value="' + esc(d.cc) + '" autocomplete="off" spellcheck="false"></div>' +
         '<div class="field"><label>Bcc</label><input id="c-bcc" value="' + esc(d.bcc) + '" autocomplete="off" spellcheck="false"></div>' : '') +
       '<div class="field"><label>Subject</label><input id="c-subject" value="' + esc(d.subject) + '"></div>' +
-      // While it streams the reply shows as text; ready, as it will be kept.
       (drafted ? '<div class="writer-draft' + (w.phase === 'writing' ? ' writing' : '') + '" id="w-draft">' +
-          (w.phase === 'writing' ? esc(w.text) + '<span class="caret"></span>' : w.html) + '</div>' :
+          (w.phase === 'writing' ? '<div id="w-content">' + writerHtml(w) + '</div><span class="caret"></span>' : writerHtml(w)) + '</div>' :
         formatBar() + '<div class="c-body" id="c-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="' +
           (canWrite(d) ? 'Write — or ⌘J to draft it with AI' : 'Write…') + '">' + d.body + '</div>') +
       (w ? writerBar(d, w) : '') +
-      '<div class="files" id="c-files">' + (d.attachments || []).map(function(f, i) {
-        return '<span class="file">' + esc(f.name) + ' <span class="size">' + fmtSize(Math.floor(f.data.length * 3 / 4)) + '</span><button type="button" data-rm="' + i + '" aria-label="Remove">✕</button></span>';
-      }).join('') + '</div>' +
-      '<div class="error" id="c-error">' + esc(S.composerError) + '</div>' +
-      '<div class="actions"><button class="btn primary" type="button" id="c-send">Send<span class="kbd">⌘↩</span></button>' +
-      '<button class="btn" type="button" id="c-later">Send later</button>' +
+      '<div class="files" id="c-files">' + filesHtml(d) + '</div>' +
+      (drafted ? '<div class="error send-hint" id="c-error" role="status">Keep the AI draft or return to your original before sending.</div>' :
+        '<div class="error" id="c-error">' + esc(S.composerError) + '</div>') +
+      '<div class="actions"><button class="btn primary" type="button" id="c-send"' + sendDisabled + '>Send<span class="kbd">⌘↩</span></button>' +
+      '<button class="btn" type="button" id="c-later"' + sendDisabled + '>Send later</button>' +
       '<button class="btn' + (d._remind ? ' set' : '') + '" type="button" id="c-remind">' + (d._remind ? 'Remind: ' + esc(d._remindLabel) : 'Remind me') + '</button>' +
       (canWrite(d) && !w ? '<button class="btn write' + (intro ? ' intro' : '') + '" type="button" id="c-write" title="Draft the reply, or refine what you wrote, from this conversation">✦ <span class="label">' + writeLabel(d) + '</span><span class="kbd">⌘J</span></button>' : '') +
       '<span class="spacer"></span>' +
@@ -2026,7 +2078,7 @@ pub fn html(keybindings_json: &str) -> String {
     $('c-discard').addEventListener('click', discard);
     $('c-files').addEventListener('click', function(e) {
       const rm = e.target.closest('[data-rm]');
-      if (rm) { d.attachments.splice(Number(rm.dataset.rm), 1); d._attDirty = true; saveDraft(); renderComposer(); }
+      if (rm) { d.attachments.splice(Number(rm.dataset.rm), 1); filesChanged(d, S.ws); }
     });
     const box = $('composer');
     box.addEventListener('dragover', function(e) { e.preventDefault(); box.classList.add('dragging'); });
@@ -2044,17 +2096,30 @@ pub fn html(keybindings_json: &str) -> String {
           // of this draft: the file is that one's, and its words are kept.
           const live = !d._gone && S.ws === ws && S.composer && S.composer.key === d.key ? S.composer : d;
           live.attachments.push({ name: file.name, mime: file.type || 'application/octet-stream', data: data });
-          fileAdded(live, ws);
+          filesChanged(live, ws);
         };
         reader.readAsDataURL(file);
       });
     });
-    wireWriter(d, w, box);
-    if (!w) {
-      const focusField = !d.to ? 'c-to' : 'c-body';
-      setTimeout(function() { const el = $(focusField); if (el && document.activeElement.tagName !== 'INPUT') el.focus(); }, 0);
+    wireWriter(d, box);
+    if (w) {
+      wireWriterBar(d, w);
+      const input = $('w-input');
+      if (input && promptValue !== undefined) input.value = promptValue;
+      if (input && selection) {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(...selection);
+      } else if (!document.activeElement.closest('input, textarea, select, [contenteditable]')) {
+        (w.phase === 'ask' ? input : box).focus({ preventScroll: true });
+      }
+    } else {
+      const field = $(!d.to ? 'c-to' : 'c-body');
+      const current = document.activeElement;
+      setTimeout(function() {
+        if (field.isConnected && document.activeElement === current) field.focus({ preventScroll: true });
+      }, 0);
     }
-    if (d.thread) box.scrollIntoView({ block: 'nearest', behavior: enter && !REDUCED.matches ? 'smooth' : 'auto' });
+    if (d.thread && enter) box.scrollIntoView({ block: 'nearest', behavior: !w && !REDUCED.matches ? 'smooth' : 'auto' });
   }
 
   // ── Body formatting (WRT-2) ───────────────────────────────────────────────
@@ -2283,17 +2348,26 @@ pub fn html(keybindings_json: &str) -> String {
     const kept = threads.get(key(t));
     if (kept) kept.draft = null;
   }
-  // A file whose read finished after its composer was left or closed. Sent
-  // or discarded meanwhile, it is not brought back.
-  function fileAdded(d, ws) {
+  function filesHtml(d) {
+    return (d.attachments || []).map(function(f, i) {
+      return '<span class="file">' + esc(f.name) + ' <span class="size">' + fmtSize(Math.floor(f.data.length * 3 / 4)) + '</span><button type="button" data-rm="' + i + '" aria-label="Remove">✕</button></span>';
+    }).join('');
+  }
+  function filesChanged(d, ws) {
+    // A late file read must not bring back a sent or discarded draft.
     if (d._gone) return;
     d._attDirty = true;
-    if (S.composer === d) { saveDraft(); renderComposer(); }
-    else window.ipc.postMessage(JSON.stringify(Object.assign({ ws: ws }, saveRequest(d))));
+    if (S.composer === d) {
+      saveDraft();
+      // Leave a pressed Stop or Keep button in the composer alone.
+      const row = $('c-files');
+      if (row) row.innerHTML = filesHtml(d);
+    } else window.ipc.postMessage(JSON.stringify(Object.assign({ ws: ws }, saveRequest(d))));
   }
   function send(sendAt) {
     const d = S.composer;
-    if (!d) return;
+    // The preview is not the saved body until Keep; this also gates send shortcuts.
+    if (!d || hasWriterPreview(S.writers.get(d.key))) return;
     // Kept as typed already: the draft stays open, and saved.
     if (!d.to.trim() && !(d.cc || '').trim() && !(d.bcc || '').trim()) { S.composerError = 'Add a recipient.'; renderComposer(); return; }
     // A cancelled send puts the whole draft back, attachments included.
@@ -2320,7 +2394,11 @@ pub fn html(keybindings_json: &str) -> String {
     S.composer = null;
     if (!d) return;
     const w = S.writers.get(d.key);
-    if (w && (w.phase === 'writing' || w.phase === 'review')) w.draft = d;
+    if (stopPress && stopPress.w === w) {
+      stopPress = null;
+      if (w.result) w.phase = w.result;
+    }
+    if (hasWriterPreview(w)) w.draft = d;
     else stopWriter(d.key);
   }
   // The composer a backgrounded writer keeps for the thread now open.
@@ -2344,6 +2422,9 @@ pub fn html(keybindings_json: &str) -> String {
   const TIMES_ASK = 'Propose two or three times that suit us both';
   const TIMES_PILL = '<button class="pill" type="button" data-w="times">Propose times</button>';
   function canWrite(d) { return S.ai && d.thread && d.mode !== 'forward'; }
+  function hasWriterPreview(w) { return w && (w.phase === 'writing' || w.phase === 'review'); }
+  // The backend supplies safe HTML, including for partial Markdown.
+  function writerHtml(w) { return w.html || esc(w.text).replace(/\r\n?|\n/g, '<br>'); }
   // With words in the body the writer refines them; with none it drafts.
   function writeLabel(d) { return d.body.trim() ? 'Refine with AI' : 'Write with AI'; }
   function writerBar(d, w) {
@@ -2371,22 +2452,43 @@ pub fn html(keybindings_json: &str) -> String {
       '<button class="pill" type="button" data-w="retry" title="Write it again" aria-label="Write it again">↻</button>' +
       '<label class="ask"><input id="w-input" autocomplete="off" placeholder="Change something…"></label>' + close('Discard') + '</div>';
   }
-  function wireWriter(d, w, box) {
-    // Ahead of the page's keys: Esc here closes the writer, not the composer.
+  function wireWriter(d, box) {
     box.addEventListener('keydown', function(e) {
-      const mine = S.writers.has(d.key);
-      if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && e.key.toLowerCase() === 'j' && canWrite(d)) {
-        e.preventDefault(); e.stopPropagation();
-        if (mine) closeWriter(d); else openWriter(d);
-      } else if (e.key === 'Escape' && mine) {
-        e.preventDefault(); e.stopPropagation();
-        closeWriter(d);
-      }
+      if (e.isComposing || !e.metaKey || e.shiftKey || e.altKey || e.ctrlKey || e.key.toLowerCase() !== 'j' || !canWrite(d)) return;
+      e.preventDefault(); e.stopPropagation();
+      if (e.repeat) return;
+      if (S.writers.has(d.key)) closeWriter(d); else openWriter(d);
     });
     const button = $('c-write');
     if (button) button.addEventListener('click', function() { openWriter(d); });
-    if (!w) return;
+  }
+  function plainKey(e) {
+    return !e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey;
+  }
+  let stopPress = null;
+  function releaseStop(e) {
+    const press = stopPress;
+    if (!press || (e.type !== 'blur' && e.pointerId !== press.id)) return;
+    stopPress = null;
+    const { d, w, button } = press;
+    if (!w.result || S.writers.get(w.key) !== w) return;
+    // If completion arrived during the press, finish its Stop action before
+    // replacing the button. A drag off the button or cancellation shows review.
+    if (e.type === 'pointerup' && S.composer === d &&
+        button.contains(document.elementFromPoint(e.clientX, e.clientY))) closeWriter(d);
+    else finishWriter(w);
+  }
+  document.addEventListener('pointerup', releaseStop, true);
+  document.addEventListener('pointercancel', releaseStop, true);
+  window.addEventListener('blur', releaseStop);
+  function wireWriterBar(d, w) {
     const bar = $('writer');
+    if (w.phase === 'writing') {
+      const button = bar.querySelector('[data-w="close"]');
+      button.addEventListener('pointerdown', function(e) {
+        if (e.isPrimary && e.button === 0) stopPress = { d, w, button, id: e.pointerId };
+      });
+    }
     bar.addEventListener('click', function(e) {
       const b = e.target.closest('[data-w], [data-tune]');
       if (!b) return;
@@ -2398,54 +2500,62 @@ pub fn html(keybindings_json: &str) -> String {
       else if (b.dataset.w === 'times') write(d, TIMES_ASK, w.phase === 'ask' ? bodyText() : w.text, true);
       else closeWriter(d);
     });
-    const input = $('w-input');
-    if (input) {
-      // In review an empty ↩ keeps the reply; words ask for a change.
-      input.addEventListener('keydown', function(e) {
-        if (e.key !== 'Enter' || e.isComposing) return;
-        e.preventDefault();
-        const said = input.value.trim();
-        if (w.phase === 'ask') write(d, said, bodyText());
-        else if (said) write(d, said, w.text);
-        else keepWriting(d);
-      });
-      input.focus();
-    } else {
-      // Focus stays in the composer, so Esc stops the writer rather than
-      // reaching the page and closing the whole composer.
-      bar.querySelector('button').focus();
-    }
-    bar.scrollIntoView({ block: 'nearest' });
   }
   function openWriter(d) {
     stopWriter(d.key);
     S.writers.set(d.key, { key: d.key, phase: 'ask' });
     renderComposer();
+    $('writer').scrollIntoView({ block: 'nearest' });
   }
   function write(d, instruction, text, times) {
     stopWriter(d.key);
     // The conversation's account, not From: the reply belongs to the thread.
     const item = { account: S.thread.account, thread: d.thread };
-    S.writers.set(d.key, { key: d.key, item: item, phase: 'writing', text: '', request: { instruction: instruction, text: text, times: !!times } });
-    const req = { type: 'ai', kind: 'draft', item: item, text: instruction, body: text, from_account: d.account, from: d.from };
+    const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
+    S.writers.set(d.key, { key: d.key, request_id, item: item, phase: 'writing', text: '', request: { instruction: instruction, text: text, times: !!times } });
+    const req = { type: 'ai', kind: 'draft', request_id, item: item, text: instruction, body: text, from_account: d.account, from: d.from };
     if (times) req.times = true;
     ipc(req);
     renderComposer();
+    $('writer').scrollIntoView({ block: 'nearest' });
   }
   function closeWriter(d) {
     stopWriter(d.key);
     renderComposer();
     const body = $('c-body');
-    if (body) body.focus();
+    if (body) body.focus({ preventScroll: true });
   }
-  // What the writer reads of the body: its words, as the reader sees them.
-  function bodyText() { const b = $('c-body'); return b ? b.innerText.trim() : ''; }
+  function bodyText() {
+    const body = $('c-body');
+    // Plain text loses hrefs; keep the link markup without adding a second copy of the links.
+    return body ? (body.querySelector('a[href]') ? body.innerHTML : body.innerText).trim() : '';
+  }
+  function finishWriter(w) {
+    if (stopPress && stopPress.w === w && stopPress.button.isConnected) return;
+    w.phase = w.result;
+    if (S.composer?.key !== w.key) return;
+    if (w.phase === 'error') { renderComposer(); return; }
+    const preview = $('w-draft'), bar = $('writer');
+    if (!preview || !bar) return;
+    const focused = bar.contains(document.activeElement);
+    const top = preview.scrollTop;
+    preview.classList.remove('writing');
+    preview.innerHTML = writerHtml(w);
+    preview.scrollTop = top;
+    bar.outerHTML = writerBar(S.composer, w);
+    wireWriterBar(S.composer, w);
+    if (focused) $('composer').focus({ preventScroll: true });
+  }
+  function liveWriter(data) {
+    const w = S.writers.get(data.key);
+    return w?.phase === 'writing' && !w.result && w.request_id === data.request_id ? w : null;
+  }
   function keepWriting(d) {
-    const html = S.writers.get(d.key).html;
+    const html = writerHtml(S.writers.get(d.key));
     S.writers.delete(d.key);
     renderComposer();
     // One native edit: the body's own ⌘Z brings back what it held.
-    $('c-body').focus();
+    $('c-body').focus({ preventScroll: true });
     document.execCommand('selectAll');
     document.execCommand('insertHTML', false, html);
     // Input event or not from the edit, the words are the draft's, and kept.
@@ -2453,7 +2563,8 @@ pub fn html(keybindings_json: &str) -> String {
   }
   function stopWriter(k) {
     const w = S.writers.get(k);
-    if (w && w.phase === 'writing') ipc({ type: 'draft_stop', key: k });
+    if (stopPress && stopPress.w === w) stopPress = null;
+    if (w?.phase === 'writing' && !w.result) ipc({ type: 'draft_stop', key: k, request_id: w.request_id });
     S.writers.delete(k);
   }
   function discard() {
@@ -2474,7 +2585,9 @@ pub fn html(keybindings_json: &str) -> String {
     return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
   }
   function onKey(e) {
-    if (e.isComposing) return;
+    if (e.defaultPrevented || e.isComposing) return;
+    // A held Escape must not dismiss the next layer after the first keydown.
+    if (e.key === 'Escape' && e.repeat) { e.preventDefault(); return; }
     if (PV.m) {
       const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
       if (e.key === 'Escape' || e.key === ' ') { e.preventDefault(); closePreview(); }
@@ -2497,8 +2610,43 @@ pub fn html(keybindings_json: &str) -> String {
       ipc({ type: 'tab', tab: e.shiftKey ? 'notes' : 'calendar' });
       return;
     }
+    const d = S.composer, w = d && S.writers.get(d.key);
+    const box = w && $('composer');
+    if (box && e.target !== search && (e.key === 'Enter' || e.key === 'Escape')) {
+      // A message iframe forwards these keys to the pane, unlike a button.
+      const control = e.target.closest?.('button, a[href], [role="button"], summary');
+      if (e.key === 'Escape' && plainKey(e)) {
+        if (box.contains(e.target) || (!control && !typing(e))) {
+          e.preventDefault(); closeWriter(d);
+        }
+        return;
+      }
+      const prompt = $('w-input');
+      if (e.key === 'Enter' && e.target === prompt) {
+        e.preventDefault();
+        if (!plainKey(e) || e.repeat) return;
+        // In review an empty ↩ keeps the reply; words ask for a change.
+        const said = prompt.value.trim();
+        if (w.phase === 'ask') write(d, said, bodyText());
+        else if (said) write(d, said, w.text);
+        else keepWriting(d);
+        return;
+      }
+      if (e.key === 'Enter' && !e.metaKey && !e.altKey && !e.ctrlKey) {
+        if (control || typing(e)) return; // Keep native activation and editing.
+        if (w.phase === 'review' && plainKey(e)) {
+          e.preventDefault();
+          if (!e.repeat) keepWriting(d);
+        }
+        return; // Do not open the selected conversation under the reply.
+      }
+    }
     // ⌘↩ sends, and ⇧⌘D as in Apple Mail.
-    if (e.metaKey && S.composer && (e.key === 'Enter' || (e.shiftKey && e.key.toLowerCase() === 'd'))) { e.preventDefault(); send(null); return; }
+    if (e.metaKey && d && (e.key === 'Enter' || (e.shiftKey && e.key.toLowerCase() === 'd'))) {
+      e.preventDefault();
+      if (!e.repeat) send(null);
+      return;
+    }
     if (e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey && (e.key === 'z' || e.key === 'Z') && !typing(e) && undoKey()) { e.preventDefault(); return; }
     if (typing(e)) {
       if (e.key === 'Escape') {
@@ -2550,12 +2698,14 @@ pub fn html(keybindings_json: &str) -> String {
         copyMail(k === 'Y' ? 'thread' : card ? card.dataset.i : S.thread.messages.length - 1);
         break;
       }
-      case 'e': act('done', targets()); break;
-      case 'E': doneAll(); break;
+      case 'e': case 'E':
+        if (inReader() || k !== 'E' || S.selected.size) act('done', targets());
+        else if (!S.selectionLost) doneAll();
+        break;
       case 'h': snooze(null); break;
       case 'p': {
         const items = targets();
-        const pinned = inThread ? S.thread.row && S.thread.row.pinned : S.rows[S.focus] && S.rows[S.focus].thread && S.rows[S.focus].thread.pinned;
+        const pinned = inReader() ? S.thread.row && S.thread.row.pinned : S.rows[S.focus] && S.rows[S.focus].thread && S.rows[S.focus].thread.pinned;
         act(pinned ? 'unpin' : 'pin', items);
         break;
       }
@@ -2615,7 +2765,8 @@ pub fn html(keybindings_json: &str) -> String {
     const q = search.value.trim();
     if (!q) return;
     clearTimeout(searchTimer);
-    S.mode = 'search'; S.query = q; S.focus = 0;
+    setSearchList(q);
+    S.focus = 0;
     S.searching = false; S.searchError = null;
     S.aiSearch = { id: ++searchRequest, phase: 'writing', error: '' };
     ipc({ type: 'search_ai', id: S.aiSearch.id, query: q });
@@ -2640,20 +2791,34 @@ pub fn html(keybindings_json: &str) -> String {
   }
 
   // ── Search (SRCH) ───────────────────────────────────────────────────────────
+  function setSearchList(q) {
+    if (S.mode === 'search' && S.query === q) return false;
+    S.mode = 'search'; S.query = q; S.hits = []; S.focus = 0;
+    return true;
+  }
+  function showSearch(q) {
+    const changed = setSearchList(q), wasAI = S.aiSearch;
+    S.aiSearch = null;
+    if (changed) { S.searching = true; S.searchError = null; }
+    if (changed || wasAI) render();
+  }
+  function requestSearch(q) { ipc({ type: 'search', query: q, server: true }); }
   function runSearch() {
     clearTimeout(searchTimer);
-    S.aiSearch = null;
     const q = search.value.trim();
     if (!q) { backToInbox(); return; }
-    S.mode = 'search'; S.query = q; S.focus = 0;
-    ipc({ type: 'search', query: q, server: true });
+    S.focus = 0;
+    showSearch(q);
+    requestSearch(q);
     list.focus();
   }
   let searchTimer = 0;
   search.addEventListener('input', function() {
     clearTimeout(searchTimer);
-    if (S.aiSearch) { S.aiSearch = null; render(); }
-    searchTimer = setTimeout(function() { if (search.value.trim()) { S.mode = 'search'; S.query = search.value.trim(); ipc({ type: 'search', query: S.query, server: true }); } else backToInbox(); }, 220);
+    const q = search.value.trim();
+    if (!q) { backToInbox(); return; }
+    showSearch(q);
+    searchTimer = setTimeout(function() { if (S.mode === 'search' && S.query === q) requestSearch(q); }, 220);
   });
 
   // ── Bar, pane and resize ────────────────────────────────────────────────────
@@ -2761,10 +2926,8 @@ pub fn html(keybindings_json: &str) -> String {
           ipc({ type: 'thread', account: S.thread.account, thread: S.thread.thread, peek: !S.thread.loading });
         } else if (S.composer) renderComposer();
         list.scrollTop = S.listTop || 0; detail.scrollTop = S.detailTop || 0;
-        if (search.value.trim() && S.mode !== 'show') {
-          S.mode = 'search'; S.query = search.value.trim();
-          ipc({ type: 'search', query: S.query, server: true });
-        }
+        const q = search.value.trim();
+        if (q && S.mode !== 'show') { showSearch(q); requestSearch(q); }
       } else if (images) renderThread();
       if (S.accounts.length) ipc({ type: 'inbox' });
     },
@@ -2819,7 +2982,8 @@ pub fn html(keybindings_json: &str) -> String {
     acted: function() { refresh(); },
     images: function() {},
     key: function(k) {
-      onKey({ key: k.key, shiftKey: k.shift, metaKey: false, ctrlKey: false, altKey: false, isComposing: false,
+      // Rust already consumed the frame's event; only pane shortcuts run here.
+      onKey({ key: k.key, shiftKey: k.shift, repeat: k.repeat, metaKey: false, ctrlKey: false, altKey: false, isComposing: false,
         target: document.activeElement, preventDefault: function() {} });
     },
     // ⌘Z typed while the message frame has focus (see `mail_patch`).
@@ -2869,7 +3033,11 @@ pub fn html(keybindings_json: &str) -> String {
       if (d) { S.composer = d; S.composerError = data.error; openComposer(d); keepThreadDraft(d); S.composerError = data.error; renderComposer(); }
     },
     changed: refresh,
-    open: function(acc, thread, fromNotes) { S.mode = 'inbox'; openThread(acc, thread, fromNotes); },
+    open: function(acc, thread, fromNotes) {
+      if (S.mode !== 'inbox') { S.mode = 'inbox'; render(); }
+      openThread(acc, thread, fromNotes);
+      detail.focus({ preventScroll: true });
+    },
     invite: function(d) {
       INVITES[d.message] = d.card || { error: d.error || 'This invitation could not be read.' };
       document.querySelectorAll('[data-inv="' + d.message + '"]').forEach(function(el) {
@@ -2893,16 +3061,20 @@ pub fn html(keybindings_json: &str) -> String {
     openDraft: function(draft) { draft.attachments = draft.attachments || []; openComposer(draft); keepThreadDraft(draft); showUndo('Draft ready — review and send', null, 4000); },
     // The writer's reply so far for the composer with draft key `key`.
     draftStream: function(data) {
-      const w = S.writers.get(data.key);
-      if (!w || w.phase !== 'writing') return;
+      const w = liveWriter(data);
+      if (!w) return;
       w.text = data.text;
       w.html = data.html;
-      // Off screen it only keeps the text, for when its thread opens again.
-      const shown = S.composer && S.composer.key === w.key;
-      if (data.done) { w.phase = 'review'; if (shown) renderComposer(); return; }
-      if (!shown) return;
-      const el = $('w-draft');
-      if (el) el.innerHTML = esc(data.text) + '<span class="caret"></span>';
+      if (data.done) {
+        w.result = 'review';
+        finishWriter(w);
+        return;
+      }
+      const preview = S.composer?.key === w.key && $('w-draft');
+      if (!preview) return;
+      const follow = preview.scrollHeight - preview.clientHeight - preview.scrollTop <= 1;
+      $('w-content').innerHTML = writerHtml(w);
+      if (follow) preview.scrollTop = preview.scrollHeight;
     },
     // The summary of conversation `item` so far (AI-2).
     summaryStream: function(data) {
@@ -2920,11 +3092,11 @@ pub fn html(keybindings_json: &str) -> String {
       renderSummary();
     },
     draftFailed: function(data) {
-      const w = S.writers.get(data.key);
-      if (!w || w.phase !== 'writing') return;
-      w.phase = 'error';
+      const w = liveWriter(data);
+      if (!w) return;
       w.error = data.message;
-      if (S.composer && S.composer.key === w.key) renderComposer();
+      w.result = 'error';
+      finishWriter(w);
     },
     show: function(data) { S.mode = 'show'; S.showTitle = data.title; S.showGroups = [{ title: data.title, items: data.items }]; S.showEmpty = ''; S.briefing = null; S.focus = 0; closeThread(true); render(); },
     brief: function(data) {
@@ -2944,9 +3116,7 @@ pub fn html(keybindings_json: &str) -> String {
       const d = S.composer;
       if (!d || d.key !== k) return;
       d.attachments = (d.attachments || []).concat(files);
-      d._attDirty = true;
-      saveDraft();
-      renderComposer();
+      filesChanged(d, S.ws);
     },
     unread: function(n) { $('unread').textContent = n ? String(n) : ''; },
     due: function(n) { $('due').textContent = n ? String(n) : ''; },
@@ -2960,7 +3130,13 @@ pub fn html(keybindings_json: &str) -> String {
       b.title = (S.fullscreen ? 'Exit fullscreen' : 'Toggle fullscreen') + (S.chords.fullscreen ? ' (' + S.chords.fullscreen + ')' : '');
     },
     focus: function() {
-      if (S.composer) { const b = $('c-body'); if (b) { b.focus(); return; } }
+      const box = S.composer && $('composer');
+      if (box) {
+        const w = S.writers.get(S.composer.key);
+        if (box.contains(document.activeElement) || (w && document.activeElement === search)) return;
+        (w ? box : $('c-body')).focus({ preventScroll: true });
+        return;
+      }
       list.focus();
     },
   };
@@ -2997,6 +3173,11 @@ mod tests {
 		check_reader("tests/mail_reply_visibility.swift");
 	}
 
+	#[test]
+	#[ignore = "requires a macOS GUI session and Swift"]
+	fn mail_writer_interaction() {
+		check_reader("tests/mail_writer.swift");
+	}
 	#[test]
 	#[ignore = "requires a macOS GUI session and Swift"]
 	fn mail_copy_reader() {

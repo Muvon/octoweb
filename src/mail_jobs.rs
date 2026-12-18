@@ -7,6 +7,8 @@
 //! the main thread and reports its text as it grows. One run per kind (per
 //! reply for drafts): a new one replaces a run still going.
 
+use std::collections::HashMap;
+
 use crate::agent::{AgentEvent, AgentHandle, AgentSpec};
 use crate::mail::{self, Job};
 
@@ -27,9 +29,31 @@ pub struct Progress {
 #[derive(Default)]
 pub struct Jobs {
 	runs: Vec<Run>,
+	pending_drafts: HashMap<String, String>,
 }
 
 impl Jobs {
+	/// Register before dispatching prompt preparation; supersede the old run now.
+	pub fn begin_draft(&mut self, key: String, request_id: String) {
+		self.stop(|job| matches!(job, Job::Draft { key: active, .. } if *active == key));
+		self.pending_drafts.insert(key, request_id);
+	}
+
+	/// A preparation result may start a writer (or report failure) only once.
+	pub fn take_pending_draft(&mut self, key: &str, request_id: &str) -> bool {
+		if self.pending_drafts.get(key).is_some_and(|id| id == request_id) {
+			self.pending_drafts.remove(key);
+			true
+		} else {
+			false
+		}
+	}
+
+	pub fn stop_draft(&mut self, key: &str, request_id: &str) {
+		self.take_pending_draft(key, request_id);
+		self.stop(|job| matches!(job, Job::Draft { key: active, request_id: id } if active == key && id == request_id));
+	}
+
 	/// Start `job` on its agent with `prompt`, in place of any run in its slot.
 	pub fn start(&mut self, job: Job, prompt: String, wake: impl Fn() + Send + Sync + 'static) -> Result<(), String> {
 		self.stop(|j| j.same_slot(&job));
@@ -152,7 +176,10 @@ pub fn failed(job: &Job, message: String) -> Outcome {
 		..Default::default()
 	};
 	match job {
-		Job::Draft { key } => script("draftFailed", serde_json::json!({ "key": key, "message": message })),
+		Job::Draft { key, request_id } => script(
+			"draftFailed",
+			serde_json::json!({ "key": key, "request_id": request_id, "message": message }),
+		),
 		Job::Summary { item } => script("summaryFailed", serde_json::json!({ "item": item, "message": message })),
 		Job::Search { ws, id } => script(
 			"searchFailed",
@@ -221,10 +248,9 @@ pub fn outcome(p: Progress) -> Outcome {
 		..Default::default()
 	};
 	match (p.job, block) {
-		(Job::Draft { key }, Some((text, _))) => script(
+		(Job::Draft { key, request_id }, Some((text, _))) => script(
 			"draftStream",
-			// Only the finished reply is kept, so only it is turned into HTML.
-			serde_json::json!({ "key": key, "text": text, "html": if ended { mail::markdown_html(text) } else { String::new() }, "done": ended }),
+			serde_json::json!({ "key": key, "request_id": request_id, "text": text, "html": mail::markdown_html(text), "done": ended }),
 		),
 		(Job::Summary { item }, Some((text, _))) => script(
 			"summaryStream",
@@ -350,9 +376,12 @@ mod tests {
 
 	#[test]
 	fn drafts_for_different_replies_run_side_by_side() {
-		let draft = |k: &str| Job::Draft { key: k.into() };
-		assert!(draft("reply:a:1").same_slot(&draft("reply:a:1")));
-		assert!(!draft("reply:a:1").same_slot(&draft("reply:a:2")));
+		let draft = |k: &str, id: &str| Job::Draft {
+			key: k.into(),
+			request_id: id.into(),
+		};
+		assert!(draft("reply:a:1", "old").same_slot(&draft("reply:a:1", "new")));
+		assert!(!draft("reply:a:1", "old").same_slot(&draft("reply:a:2", "new")));
 		let summary = |t: &str| Job::Summary {
 			item: Item {
 				account: "a".into(),
@@ -360,12 +389,64 @@ mod tests {
 			},
 		};
 		assert!(summary("1").same_slot(&summary("2")));
-		assert!(!draft("reply:a:1").same_slot(&summary("1")));
+		assert!(!draft("reply:a:1", "old").same_slot(&summary("1")));
+	}
+
+	#[test]
+	fn stop_invalidates_only_the_matching_pending_draft() {
+		let mut jobs = Jobs::default();
+		assert!(!jobs.take_pending_draft("reply:a:1", "first"));
+		jobs.begin_draft("reply:a:1".into(), "first".into());
+		jobs.begin_draft("reply:a:2".into(), "other".into());
+
+		jobs.stop_draft("reply:a:1", "first");
+
+		assert!(!jobs.take_pending_draft("reply:a:1", "first"));
+		assert!(jobs.take_pending_draft("reply:a:2", "other"));
+	}
+
+	#[test]
+	fn replaced_draft_rejects_out_of_order_results_and_stops() {
+		let mut jobs = Jobs::default();
+		jobs.begin_draft("reply:a:1".into(), "old".into());
+		jobs.begin_draft("reply:a:1".into(), "new".into());
+
+		jobs.stop_draft("reply:a:1", "old");
+		assert!(!jobs.take_pending_draft("reply:a:1", "old"));
+		assert!(jobs.take_pending_draft("reply:a:1", "new"));
+		assert!(!jobs.take_pending_draft("reply:a:1", "new"));
+	}
+
+	#[test]
+	fn draft_failure_carries_its_writer_generation() {
+		let job = Job::Draft {
+			key: "reply:a:1".into(),
+			request_id: "request-1".into(),
+		};
+		let o = failed(&job, "Choose another From".into());
+		let script = o.script.unwrap();
+		let json = script
+			.strip_prefix("window.__mail && window.__mail.draftFailed(")
+			.unwrap()
+			.strip_suffix(')')
+			.unwrap();
+		let data: serde_json::Value = serde_json::from_str(json).unwrap();
+		assert_eq!(
+			data,
+			serde_json::json!({
+				"key": "reply:a:1",
+				"request_id": "request-1",
+				"message": "Choose another From",
+			})
+		);
 	}
 
 	#[test]
 	fn replies_and_summaries_stream_to_the_page() {
-		let draft = || Job::Draft { key: "k".into() };
+		let draft = || Job::Draft {
+			key: "k".into(),
+			request_id: "request-1".into(),
+		};
 		let o = run(draft(), "<text>\nHi Ann", None);
 		assert!(o.script.unwrap().contains("draftStream") && !o.ready);
 		let o = run(draft(), "<text>\nHi Ann\n</text>", Some(Ok(())));
@@ -378,6 +459,38 @@ mod tests {
 		let o = run(Job::Summary { item: item() }, "", Some(Err("gone".into())));
 		assert!(o.script.unwrap().contains("summaryFailed"));
 		assert!(run(draft(), "thinking", None).script.is_none());
+	}
+
+	#[test]
+	fn drafts_stream_safe_markdown_before_the_reply_is_ready() {
+		let draft = || Job::Draft {
+			key: "k".into(),
+			request_id: "request-1".into(),
+		};
+		let body = "**[guide](example.org/a_(b)?x=1&y=2)** <img>";
+		let rendered = "<p><b><a href=\"https://example.org/a_(b)?x=1&amp;y=2\">guide</a></b> &lt;img&gt;</p>";
+		for (response, done, html) in [
+			(
+				"<text>\n[guide](https://example.org/a_(".into(),
+				false,
+				"<p>[guide](https://example.org/a_(</p>",
+			),
+			(format!("<text>\n{body}"), false, rendered),
+			(format!("<text>\n{body}\n</text>"), true, rendered),
+		] {
+			let o = run(draft(), &response, done.then_some(Ok(())));
+			assert_eq!(o.ready, done);
+			let script = o.script.unwrap();
+			let json = script
+				.strip_prefix("window.__mail && window.__mail.draftStream(")
+				.unwrap()
+				.strip_suffix(')')
+				.unwrap();
+			let data: serde_json::Value = serde_json::from_str(json).unwrap();
+			assert_eq!(data["request_id"], "request-1");
+			assert_eq!(data["html"], html);
+			assert_eq!(data["done"], done);
+		}
 	}
 
 	#[test]

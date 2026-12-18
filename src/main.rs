@@ -281,25 +281,27 @@ enum AppEvent {
 	/// A control on an A2UI surface failed to render: (call_id, reason).
 	/// Fails the `render_ui` call blocked on that surface, if any.
 	A2uiFailed(String, String),
-	KeybindRecord(String, String),    // (action_id, chord) — remap a global shortcut
-	KeybindReset(String),             // (action_id) — restore one action to its default
-	KeybindResetAll,                  // restore every keybinding to default
-	KeybindCapture(bool),             // settings panel started/stopped recording a chord
-	ToggleTerminal,                   // ⌘` — show/hide the terminal panel
-	ToggleTerminalFullscreen,         // ⌘⇧Return in the terminal / header icon — fill the page area
-	TerminalScript(&'static str),     // keymap action run in the terminal page (new/close/cycle tab)
-	Terminal(terminal::Request),      // message from the terminal panel page
-	TerminalOutput(u32),              // (terminal_id) — shell output or exit: answer the panel's read
-	TerminalPageCrashed,              // the terminal panel's WebContent process died
-	ToggleNotes,                      // ⌘⇧J — show/hide the notes column
-	ToggleTasks,                      // ⌥⌘T — show/hide the notes column on its Tasks view
-	ShowTasks(Option<String>),        // the notes column on its Tasks view, focusing the task line given
-	TogglePaneFullscreen,             // ⌘⇧Return in the notes / header icon — fill the window
-	NoteCaptureRequest,               // ⌥⌘J — add the page, or quote the selection, to notes
-	Notes(notes::Request),            // message from the notes panel page
-	ToggleInbox,                      // ⌘⇧I — show/hide the pane on Mail
-	ShowInbox,                        // the pane on Mail, if not already (a new-mail toast)
-	Mail(mail::Event),                // from the mail engine
+	KeybindRecord(String, String), // (action_id, chord) — remap a global shortcut
+	KeybindReset(String),          // (action_id) — restore one action to its default
+	KeybindResetAll,               // restore every keybinding to default
+	KeybindCapture(bool),          // settings panel started/stopped recording a chord
+	ToggleTerminal,                // ⌘` — show/hide the terminal panel
+	ToggleTerminalFullscreen,      // ⌘⇧Return in the terminal / header icon — fill the page area
+	TerminalScript(&'static str),  // keymap action run in the terminal page (new/close/cycle tab)
+	Terminal(terminal::Request),   // message from the terminal panel page
+	TerminalOutput(u32),           // (terminal_id) — shell output or exit: answer the panel's read
+	TerminalPageCrashed,           // the terminal panel's WebContent process died
+	ToggleNotes,                   // ⌘⇧J — show/hide the notes column
+	ToggleTasks,                   // ⌥⌘T — show/hide the notes column on its Tasks view
+	ShowTasks(Option<String>),     // the notes column on its Tasks view, focusing the task line given
+	TogglePaneFullscreen,          // ⌘⇧Return in the notes / header icon — fill the window
+	NoteCaptureRequest,            // ⌥⌘J — add the page, or quote the selection, to notes
+	Notes(notes::Request),         // message from the notes panel page
+	ToggleInbox,                   // ⌘⇧I — show/hide the pane on Mail
+	ShowInbox,                     // the pane on Mail, if not already (a new-mail toast)
+	Mail(mail::Event),             // from the mail engine
+	MailSystemWake,
+	MailNetworkAvailability(bool),
 	MailPage(mail::Message),          // message from the mail page
 	OpenMailThread(mail::Item, bool), // open a conversation in the mail tab; true when from notes
 	MailVerify(String),               // Settings → Mail "Check connection" for this account key
@@ -3286,7 +3288,9 @@ fn main() {
 		}
 		let configured = cfg.mail_accounts.iter().map(|a| mail::hex(&a.id)).collect();
 		engine.send(mail::Command::SetAccounts { ready, configured });
+		macos::install_mail_recovery_observers(proxy.clone());
 	}
+	let mut mail_network_reconnect_at = None;
 	// The new-mail toast on screen: a click opens its mail in its workspace.
 	let mut mail_toast: Option<mail::Burst> = None;
 	// Calendar: the pane's third tab (spec 002-calendar), and the engine that
@@ -5481,6 +5485,12 @@ fn main() {
         }
         if matches!(event, Event::MainEventsCleared) {
             extensions::sync(&workspace_manager);
+            if mail_network_reconnect_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                mail_network_reconnect_at = None;
+                if let Some(engine) = &mail_engine {
+                    engine.send(mail::Command::ReconnectAll);
+                }
+            }
         }
         let mut next_wake = if let Some(hide_at) = progress_hide_at {
             sys_stats_next_at.min(hide_at)
@@ -5504,6 +5514,9 @@ fn main() {
         }
         if let Some(earliest) = mcp_nav_pending.values().map(|(t, _)| *t).min() {
             next_wake = next_wake.min(earliest + std::time::Duration::from_secs(15));
+        }
+        if let Some(reconnect_at) = mail_network_reconnect_at {
+            next_wake = next_wake.min(reconnect_at);
         }
         *control_flow = ControlFlow::WaitUntil(
             next_wake.min(std::time::Instant::now() + std::time::Duration::from_millis(16)),
@@ -6894,6 +6907,7 @@ fn main() {
                     cfg.save();
                     let req = mail::PageRequest::Ai {
                         kind: "brief".into(),
+                        request_id: None,
                         item: None,
                         text: String::new(),
                         body: String::new(),
@@ -10760,9 +10774,10 @@ fn main() {
                     && !settings_visible
                     && !shortcuts_visible
                     && !workspace_switcher_visible.load(Ordering::Relaxed)
-                    // chrome_win also turns key when the terminal or notes take focus.
+                    // chrome_win also turns key when the terminal, Notes, or Mail takes focus.
                     && !key_focus_in(terminal_view)
                     && !key_focus_in_shown(notes_view)
+                    && !key_focus_in_shown(mail_view)
                     && is_app_active()
                     && unsafe { macos::window_is_key(chrome_win.ns_window()) } =>
             {
@@ -12369,7 +12384,7 @@ fn main() {
                     }
                     mail::Pane::FrameFocus { focused } => mail_patch::set_frame_focused(focused),
                     mail::Pane::SwipeMiss => mail_patch::swipe_missed(),
-                    mail::Pane::DraftStop { key } => mail_jobs.stop(|j| matches!(j, mail::Job::Draft { key: k } if *k == key)),
+                    mail::Pane::DraftStop { key, request_id } => mail_jobs.stop_draft(&key, &request_id),
                     mail::Pane::PickFiles { key } => {
                         let files: Vec<serde_json::Value> = macos::pick_files()
                             .into_iter()
@@ -12453,9 +12468,27 @@ fn main() {
                     let Some(engine) = &mail_engine else {
                         return;
                     };
+                    let draft = match &req {
+                        mail::PageRequest::Ai { kind, item, request_id, .. } if kind == "draft" => {
+                            let (Some(item), Some(request_id)) = (item, request_id.as_ref().filter(|id| !id.is_empty())) else {
+                                return;
+                            };
+                            Some((item.reply_key(), request_id.clone()))
+                        }
+                        _ => None,
+                    };
+                    if let Some((key, request_id)) = &draft {
+                        mail_jobs.begin_draft(key.clone(), request_id.clone());
+                    }
                     // Mail reaches the AI only once the user turned it on (AI-8).
                     if matches!(req, mail::PageRequest::Ai { .. } | mail::PageRequest::SearchAi { .. }) && !cfg.mail_ai {
-                        if let mail::PageRequest::SearchAi { id, .. } = &req {
+                        if let Some((key, request_id)) = draft {
+                            mail_jobs.stop_draft(&key, &request_id);
+                            show_job_outcome!(mail_jobs::failed(
+                                &mail::Job::Draft { key, request_id },
+                                "Turn on mail AI in Settings → Mail first.".into(),
+                            ));
+                        } else if let mail::PageRequest::SearchAi { id, .. } = &req {
                             let o = mail_jobs::failed(
                                 &mail::Job::Search { ws: workspace_manager.active().id.clone(), id: *id },
                                 "Turn on mail AI in Settings → Mail first.".into(),
@@ -12506,6 +12539,17 @@ fn main() {
                 }
             },
 
+            Event::UserEvent(AppEvent::MailSystemWake) => {
+                if let Some(engine) = &mail_engine {
+                    engine.send(mail::Command::ReconnectAll);
+                }
+            }
+            Event::UserEvent(AppEvent::MailNetworkAvailability(available)) => {
+                // Don't tear down working mail connections repeatedly while the path flaps.
+                mail_network_reconnect_at = available.then(|| {
+                    std::time::Instant::now() + std::time::Duration::from_secs(2)
+                });
+            }
             // ── Mail engine events ─────────────────────────────────────────────
             Event::UserEvent(AppEvent::Mail(event)) => match event {
                 mail::Event::ToPage { ws, script } => {
@@ -12520,6 +12564,15 @@ fn main() {
                         // New mail may need summaries; wait for a quiet moment.
                         if cfg.mail_ai && cfg.mail_ai_summaries && !mail_jobs.running(|j| matches!(j, mail::Job::Summaries { .. })) {
                             mail_ai_due.get_or_insert(std::time::Instant::now() + MAIL_SUMMARY_DELAY);
+                        }
+                    }
+                }
+                mail::Event::DraftPrepared { key, request_id, prompt } => {
+                    if mail_jobs.take_pending_draft(&key, &request_id) {
+                        let job = mail::Job::Draft { key, request_id };
+                        match prompt {
+                            Ok(prompt) => start_job!(job, prompt),
+                            Err(message) => show_job_outcome!(mail_jobs::failed(&job, message)),
                         }
                     }
                 }
