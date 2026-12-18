@@ -116,7 +116,7 @@ enum AppEvent {
 	BrowserUrlChanged(usize, String),      // (tab_id, url)
 	FaviconFetched(usize, String, String), // (tab_id, domain, data_uri)
 	NavigateTo(String, bool),              // (url, isolated) — isolated opens an incognito tab
-	NavigateAddressBar(String),           // URL or search query for the selected tab
+	NavigateAddressBar(String),            // URL or search query for the selected tab
 	OpenAppLink(String),                   // (url) for another app — magnet: asks first
 	PushAddressHistory,                    // address bar requested history snapshot for URL autocomplete
 	UrlEditExpand(bool),                   // address bar entered/left edit mode — grow the bar webview so the
@@ -15643,16 +15643,14 @@ mod persistence_and_paging_tests {
 
 	#[test]
 	fn remove_history_clears_all_workspace_copies_but_not_other_urls_on_the_host() {
-		let workspaces = ["a", "b"].map(|id| {
-			workspace::Workspace::new(id.into(), id.into(), String::new(), None, 10)
-		});
+		let workspaces = ["a", "b"].map(|id| workspace::Workspace::new(id.into(), id.into(), String::new(), None, 10));
 		let removed_url = "https://example.com/forgotten";
 		let kept_url = "https://example.com/kept";
 		for ws in &workspaces {
-			ws.tabs.lock().unwrap().seed_history(vec![
-				entry(&format!("{removed_url}/"), 1, 1),
-				entry(kept_url, 2, 1),
-			]);
+			ws.tabs
+				.lock()
+				.unwrap()
+				.seed_history(vec![entry(&format!("{removed_url}/"), 1, 1), entry(kept_url, 2, 1)]);
 		}
 		assert!(remove_history_from_workspaces(&workspaces, removed_url));
 		assert!(!remove_history_from_workspaces(&workspaces, removed_url));
@@ -15664,7 +15662,9 @@ mod persistence_and_paging_tests {
 			assert!(tabs.has_visited_host("example.com"));
 		}
 		assert!(remove_history_from_workspaces(&workspaces, kept_url));
-		assert!(workspaces.iter().all(|ws| !ws.tabs.lock().unwrap().has_visited_host("example.com")));
+		assert!(workspaces
+			.iter()
+			.all(|ws| !ws.tabs.lock().unwrap().has_visited_host("example.com")));
 	}
 
 	#[test]

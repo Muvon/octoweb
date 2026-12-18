@@ -248,9 +248,10 @@ impl TabManager {
 	}
 
 	pub fn has_visited_host(&self, host: &str) -> bool {
-		self.history.iter().rev().any(|entry| {
-			parse_web_url(&entry.url).is_some_and(|url| url.host_str() == Some(host))
-		})
+		self.history
+			.iter()
+			.rev()
+			.any(|entry| parse_web_url(&entry.url).is_some_and(|url| url.host_str() == Some(host)))
 	}
 
 	/// Points the tab at the URL that failed to load (a redirect target included),

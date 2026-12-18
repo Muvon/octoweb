@@ -810,8 +810,8 @@ def type_textarea():
 def type_is_paced_like_a_person():
     """Short text arrives as trusted keystrokes, unevenly spaced, at 500-700 a minute; several lines do not."""
     with fixture_tab("textarea.html") as tab:
-        exec_js(tab, "window.__k = []; document.getElementById('ta').addEventListener('keydown', "
-                     "function (e) { window.__k.push([e.isTrusted, performance.now()]); }); 1")
+        exec_js(tab, "(() => { window.__k = []; document.getElementById('ta').addEventListener('keydown', "
+                     "function (e) { window.__k.push([e.isTrusted, performance.now()]); }); return 1; })()")
         words = "Typed at a person's own pace."
         text = tool_text("browser_type", {"tab_id": tab, "selector": "#ta", "text": words}, timeout=30)
         expect("DID NOT" not in text and "stopped" not in text, f"paced typing failed: {text!r}")
@@ -832,12 +832,12 @@ def type_is_paced_like_a_person():
 def paced_typing_follows_code_boxes_and_stops_when_focus_leaves():
     """One-character code boxes hand over to the next; a focus jump elsewhere stops the typing and says so."""
     with fixture_tab("textarea.html") as tab:
-        exec_js(tab, "document.body.innerHTML = '<input id=a maxlength=1><input id=b maxlength=1><input id=c maxlength=1>"
-                     "<input id=name><input id=other>'; ['a', 'b'].forEach(function (id, i) { "
+        exec_js(tab, "(() => { document.body.innerHTML = '<input id=a maxlength=1><input id=b maxlength=1>"
+                     "<input id=c maxlength=1><input id=name><input id=other>'; ['a', 'b'].forEach(function (id, i) { "
                      "document.getElementById(id).addEventListener('input', function () { "
                      "document.getElementById('bc'[i]).focus(); }); }); "
                      "document.getElementById('name').addEventListener('input', function (e) { "
-                     "if (e.target.value.length === 5) document.getElementById('other').focus(); }); 1")
+                     "if (e.target.value.length === 5) document.getElementById('other').focus(); }); return 1; })()")
         text = tool_text("browser_type", {"tab_id": tab, "selector": "#a", "text": "123"})
         code = exec_js(tab, "['a', 'b', 'c'].map(function (id) { return document.getElementById(id).value; }).join('')")
         expect("123" in code and "DID NOT" not in text, f"code boxes hold {code!r}: {text!r}")
