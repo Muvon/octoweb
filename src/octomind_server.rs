@@ -101,6 +101,31 @@ pub fn shutdown() {
 	}
 }
 
+/// Ask the managed server to reload in place. Like restart, take the lock
+/// off the event loop; never start a server just to signal it.
+pub fn reload() -> anyhow::Result<()> {
+	let mut server = SERVER.lock().unwrap_or_else(|p| p.into_inner());
+	if QUITTING.load(Ordering::SeqCst) {
+		anyhow::bail!("Octoweb is quitting.");
+	}
+	signal_reload(server.as_mut())
+}
+
+fn signal_reload(server: Option<&mut Running>) -> anyhow::Result<()> {
+	let Some(running) = server else {
+		anyhow::bail!("The assistant server is not running.");
+	};
+	if running.child.try_wait()?.is_some() {
+		anyhow::bail!("The assistant server has exited.");
+	}
+	// The lock prevents another caller from reaping the child and freeing
+	// its PID between the liveness check and the signal.
+	if unsafe { libc::kill(running.child.id() as libc::pid_t, libc::SIGHUP) } != 0 {
+		return Err(std::io::Error::last_os_error().into());
+	}
+	Ok(())
+}
+
 /// Replace the running server with a fresh one — the way to pick up an
 /// updated `octomind` binary without restarting octoweb. Blocking: call it
 /// off the main thread.
@@ -450,6 +475,18 @@ mod tests {
 	/// Whether a pid still names a process. A child `terminate` reaped is gone.
 	fn alive(pid: u32) -> bool {
 		unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+	}
+
+	#[test]
+	fn reload_signals_only_a_running_child() {
+		use std::os::unix::process::ExitStatusExt;
+
+		assert!(super::signal_reload(None).is_err());
+		let mut server = running("reload");
+		super::signal_reload(Some(&mut server)).expect("signal sent");
+		let status = server.child.wait().expect("sleep exited");
+		assert_eq!(status.signal(), Some(libc::SIGHUP));
+		assert!(super::signal_reload(Some(&mut server)).is_err());
 	}
 
 	#[test]

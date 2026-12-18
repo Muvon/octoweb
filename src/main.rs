@@ -222,8 +222,9 @@ enum AppEvent {
 	UpdateConfig(String, String),                                // (key, value) — config field changed in settings UI
 	ImportHistory(String), // settings "Import" — id of the browser to read history from
 	HistoryImported(Result<Vec<browser::HistoryEntry>, String>), // that browser's pages, read off the event loop
+	ReloadAssistantServer,
 	RestartAssistantServer, // settings "Restart server" — replace the octomind server process
-	AssistantServerRestarted(Result<String, String>), // its outcome (endpoint url, or the failure), from off the event loop
+	AssistantServerActionFinished(String), // status message from the worker thread
 	OpenExternalLink(String), // a link another app opened — may belong to a workspace (link routes)
 	ToggleAgentPause,         // address bar's agent chip — pause or resume every MCP agent
 	ProxyStatus([u8; 16], ssh_tunnel::Status), // SSH tunnel proxy changed state
@@ -1974,6 +1975,9 @@ fn main() {
 							if let Some(source) = v["source"].as_str() {
 								let _ = p.send_event(AppEvent::ImportHistory(source.to_string()));
 							}
+						}
+						Some("reload_assistant_server") => {
+							let _ = p.send_event(AppEvent::ReloadAssistantServer);
 						}
 						Some("restart_assistant_server") => {
 							let _ = p.send_event(AppEvent::RestartAssistantServer);
@@ -9092,30 +9096,30 @@ fn main() {
                 ));
             }
 
-            // ── Settings → Restart the assistant server ──────────────────────
-            Event::UserEvent(AppEvent::RestartAssistantServer) => {
-                // Stopping the old server and starting the new one takes
-                // seconds: keep it off the event loop. Sessions are left
-                // alone — their sockets close, and the reconnect path brings
-                // each one back on the replacement with its session id.
+            // Both actions can wait for the server lock; keep them off the event loop.
+            Event::UserEvent(action @ (AppEvent::ReloadAssistantServer | AppEvent::RestartAssistantServer)) => {
+                let reload = matches!(action, AppEvent::ReloadAssistantServer);
                 let p = proxy.clone();
                 std::thread::spawn(move || {
-                    let outcome = octomind_server::restart()
-                        .map(|endpoint| format!("Assistant server restarted at {}.", endpoint.url))
-                        .map_err(|e| e.to_string());
-                    let _ = p.send_event(AppEvent::AssistantServerRestarted(outcome));
+                    let message = if reload {
+                        match octomind_server::reload() {
+                            Ok(()) => "Reload signal sent to the assistant server.".to_string(),
+                            Err(e) => format!("Reload failed: {e}"),
+                        }
+                    } else {
+                        match octomind_server::restart() {
+                            Ok(endpoint) => format!("Assistant server restarted at {}.", endpoint.url),
+                            Err(e) => format!("Restart failed: {e}"),
+                        }
+                    };
+                    let _ = p.send_event(AppEvent::AssistantServerActionFinished(message));
                 });
             }
-            Event::UserEvent(AppEvent::AssistantServerRestarted(outcome)) => {
-                let (ok, message) = match outcome {
-                    Ok(message) => (true, message),
-                    Err(message) => (false, format!("Restart failed: {message}")),
-                };
-                // JSON-encoded, and the settings JS sets it as text: the
-                // failure text can carry octomind's own stderr.
+            Event::UserEvent(AppEvent::AssistantServerActionFinished(message)) => {
+                // Failure text can carry octomind's stderr. Encode it and render as text.
                 let _ = settings_wv.evaluate_script(&format!(
-                    "window.__serverRestart && window.__serverRestart({})",
-                    serde_json::json!({ "ok": ok, "message": message })
+                    "window.__serverActionFinished && window.__serverActionFinished({})",
+                    serde_json::json!(message)
                 ));
             }
 

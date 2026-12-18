@@ -652,9 +652,10 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <span class="row-label" id="assistant-restart-label">Assistant server</span>
-          <span class="row-hint" id="assistant-restart-hint" aria-live="polite">Starts a fresh octomind server, so an updated octomind binary takes effect without restarting Octoweb. Chats reconnect on their own, but a job that is running now is interrupted.</span>
+          <span class="row-hint" id="assistant-server-hint" aria-live="polite">Reload sends SIGHUP to the running server. Restart loads an updated octomind binary and interrupts active jobs. Chats reconnect automatically.</span>
         </div>
-        <button type="button" class="kb-reset-all" id="assistant-restart" aria-describedby="assistant-restart-hint">Restart server</button>
+        <button type="button" class="kb-reset-all" id="assistant-reload" aria-describedby="assistant-server-hint">Reload server</button>
+        <button type="button" class="kb-reset-all" id="assistant-restart" aria-describedby="assistant-server-hint">Restart server</button>
       </div>
     </div>
 
@@ -1025,7 +1026,7 @@ pub fn html() -> String {
     syncSearchEngine();
     showAppearance('appearance-seg', cfg.appearance);
     showAppearance('terminal-appearance-seg', cfg.terminal_appearance);
-    resetServerRestart();
+    resetServerHint();
     requestAnimationFrame(function() { document.getElementById('close-btn').focus(); });
   };
 
@@ -1122,29 +1123,28 @@ pub fn html() -> String {
     importHint.textContent = outcome;
   };
 
-  // ── Assistant server restart ───────────────────────────────────────────
-  // A one-shot action, not a setting: Rust replaces the octomind server
-  // process and answers with { ok, message }.
+  // Assistant server actions share a status line and cannot run together.
+  var serverReload = document.getElementById('assistant-reload');
   var serverRestart = document.getElementById('assistant-restart');
-  var serverRestartHint = document.getElementById('assistant-restart-hint');
-  var serverRestartHintText = serverRestartHint.textContent;
-  var serverRestarting = false;
-  function resetServerRestart() {
-    if (serverRestarting) return; // a restart is still running: keep its state
-    serverRestart.disabled = false;
-    serverRestartHint.textContent = serverRestartHintText;
+  var serverHint = document.getElementById('assistant-server-hint');
+  var serverHintText = serverHint.textContent;
+  function resetServerHint() {
+    if (!serverRestart.disabled) serverHint.textContent = serverHintText;
   }
-  serverRestart.addEventListener('click', function() {
-    serverRestarting = true;
-    serverRestart.disabled = true;
-    serverRestartHint.textContent = 'Restarting the assistant server…';
-    ipc({ type: 'restart_assistant_server' });
+  function serverAction(type, message) {
+    serverReload.disabled = serverRestart.disabled = true;
+    serverHint.textContent = message;
+    ipc({ type: type });
+  }
+  serverReload.addEventListener('click', function() {
+    serverAction('reload_assistant_server', 'Sending reload signal…');
   });
-  window.__serverRestart = function(outcome) {
-    serverRestarting = false;
-    serverRestart.disabled = false;
-    // textContent: the failure text can carry octomind's own output.
-    serverRestartHint.textContent = outcome.message;
+  serverRestart.addEventListener('click', function() {
+    serverAction('restart_assistant_server', 'Restarting the assistant server…');
+  });
+  window.__serverActionFinished = function(message) {
+    serverReload.disabled = serverRestart.disabled = false;
+    serverHint.textContent = message;
   };
 
   // ── Links from other apps ────────────────────────────────────────────────
