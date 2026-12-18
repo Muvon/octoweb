@@ -390,6 +390,7 @@ fn mail_e2e() {
 		..Default::default()
 	};
 	h.page(PageRequest::Send {
+		mail_footer: true,
 		draft: reply,
 		send_at: Some(now()),
 		remind_after: Some(3600),
@@ -422,6 +423,7 @@ fn mail_e2e() {
 		..Default::default()
 	};
 	h.page(PageRequest::Send {
+		mail_footer: true,
 		draft: undone,
 		send_at: None,
 		remind_after: None,
@@ -568,6 +570,7 @@ fn mail_e2e() {
 		..Default::default()
 	};
 	h.page(PageRequest::Send {
+		mail_footer: true,
 		draft: with_attachment,
 		send_at: Some(now()),
 		remind_after: None,

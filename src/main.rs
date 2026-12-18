@@ -226,35 +226,35 @@ enum AppEvent {
 	RestartAssistantServer, // settings "Restart server" — replace the octomind server process
 	AssistantServerActionFinished(String), // status message from the worker thread
 	OpenExternalLink(String), // a link another app opened — may belong to a workspace (link routes)
-	ToggleAgentPause,         // address bar's agent chip — pause or resume every MCP agent
+	ToggleAgentPause,       // address bar's agent chip — pause or resume every MCP agent
 	ProxyStatus([u8; 16], ssh_tunnel::Status), // SSH tunnel proxy changed state
-	ToggleWorkspaces,         // ⌘⇧O — toggle workspace switcher popover
-	HideWorkspaces,           // JS Esc / backdrop click in workspace switcher
-	SwitchWorkspace(String),  // (workspace_id) — switch active workspace
+	ToggleWorkspaces,       // ⌘⇧O — toggle workspace switcher popover
+	HideWorkspaces,         // JS Esc / backdrop click in workspace switcher
+	SwitchWorkspace(String), // (workspace_id) — switch active workspace
 	SwitchWorkspaceByIndex(usize), // ⌘1–⌘0 while the popover is open
-	JumpToTab(usize),         // switcher "live" row — activate a tab in whichever workspace owns it
-	CreateWorkspace,          // "+ New Workspace" row
+	JumpToTab(usize),       // switcher "live" row — activate a tab in whichever workspace owns it
+	CreateWorkspace,        // "+ New Workspace" row
 	RenameWorkspace(String, String), // (workspace_id, name)
 	ReorderWorkspace(String, String, bool), // source id, target id, insert after
-	DeleteWorkspace(String),  // (workspace_id)
-	MoveTabPicker,            // ⌘⇧M — open the switcher in "move current tab" mode
+	DeleteWorkspace(String), // (workspace_id)
+	MoveTabPicker,          // ⌘⇧M — open the switcher in "move current tab" mode
 	MoveTabToWorkspace(String), // (workspace_id) — move the active tab there and reload it
-	ToggleShortcuts,          // ⌘/ — toggle keyboard shortcuts overlay
-	HideShortcuts,            // JS Esc / backdrop click in shortcuts overlay
-	ToggleFindBar,            // ⌘F — toggle find-in-page bar
-	HideFindBar,              // Esc / close button in find bar
-	SidebarFind,              // ⌘F while the sidebar has key — search the chats
-	FindInPage(String),       // search query from find bar input
-	FindNext,                 // next match (Enter in find bar)
-	FindPrev,                 // previous match (⇧Enter in find bar)
-	FindCount(usize, usize),  // (current, total) — match count from tab WebView
+	ToggleShortcuts,        // ⌘/ — toggle keyboard shortcuts overlay
+	HideShortcuts,          // JS Esc / backdrop click in shortcuts overlay
+	ToggleFindBar,          // ⌘F — toggle find-in-page bar
+	HideFindBar,            // Esc / close button in find bar
+	SidebarFind,            // ⌘F while the sidebar has key — search the chats
+	FindInPage(String),     // search query from find bar input
+	FindNext,               // next match (Enter in find bar)
+	FindPrev,               // previous match (⇧Enter in find bar)
+	FindCount(usize, usize), // (current, total) — match count from tab WebView
 	WebContentTerminated(usize), // (tab_id) — WebContent XPC process killed by OS
-	ScrollDown,               // ⌃D — scroll down one full screen
-	ScrollUp,                 // ⌃U — scroll up one full screen
-	ScrollTop,                // ⌃T — scroll to top of page
-	ScrollBottom,             // ⌃B — scroll to bottom of page
-	Screenshot,               // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
-	ScreenshotFullPage,       // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
+	ScrollDown,             // ⌃D — scroll down one full screen
+	ScrollUp,               // ⌃U — scroll up one full screen
+	ScrollTop,              // ⌃T — scroll to top of page
+	ScrollBottom,           // ⌃B — scroll to bottom of page
+	Screenshot,             // ⌘S — screenshot visible viewport → NSSavePanel + clipboard
+	ScreenshotFullPage,     // ⌘⇧S — full page screenshot → NSSavePanel + clipboard
 	SnapshotCaptured(usize, String, String), // (tab_id, page_url, base64_data_uri) — frozen tab snapshot for instant restore
 	FaviconCacheLoaded(HashMap<String, String>), // background-loaded favicon cache from disk
 	InlineEditRequest,                       // ⌘⇧E — capture selection, show modal
@@ -732,7 +732,10 @@ impl OAuthStatus {
 	}
 
 	fn terminal(self) -> bool {
-		matches!(self, Self::Connected | Self::Failed | Self::Cancelled | Self::Expired | Self::LocalExpired)
+		matches!(
+			self,
+			Self::Connected | Self::Failed | Self::Cancelled | Self::Expired | Self::LocalExpired
+		)
 	}
 
 	fn actionable(self) -> bool {
@@ -9298,6 +9301,7 @@ fn main() {
                             mount_calendar!();
                         }
                     }
+                    "mail_footer" => cfg.mail_footer = val == "true",
                     "mail_ai_summaries" => cfg.mail_ai_summaries = val == "true",
                     "sounds" => cfg.sounds = val == "true",
                     "mail_brief_morning" => cfg.mail_brief_morning = val == "true",
@@ -12493,6 +12497,9 @@ fn main() {
                                 format!("\n\nOffer only times from my free times below, written as the reply needs them.\n{free}")
                             });
                         }
+                    }
+                    if let mail::PageRequest::Send { mail_footer, .. } = &mut req {
+                        *mail_footer = cfg.mail_footer;
                     }
                     let accounts = mail::accounts_in(&cfg.mail_accounts, &ws);
                     engine.send(mail::Command::Page { ws, accounts, req });

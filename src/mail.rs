@@ -567,6 +567,9 @@ pub enum PageRequest {
 		send_at: Option<i64>,
 		#[serde(default)]
 		remind_after: Option<i64>,
+		// Set by Rust at queue time, not by the mail pane.
+		#[serde(skip)]
+		mail_footer: bool,
 	},
 	CancelSend {
 		id: i64,
@@ -2225,11 +2228,12 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 			draft,
 			send_at,
 			remind_after,
+			mail_footer,
 		} => {
 			if !accounts.contains(&draft.account) {
 				return;
 			}
-			match queue_send(shared, &draft, send_at, remind_after).await {
+			match queue_send(shared, &draft, send_at, remind_after, mail_footer).await {
 				Ok((id, at)) => {
 					shared.store().delete_draft(&draft.key);
 					to_page(script(
@@ -2708,6 +2712,7 @@ async fn queue_send(
 	draft: &Draft,
 	send_at: Option<i64>,
 	remind_after: Option<i64>,
+	mail_footer: bool,
 ) -> Result<(i64, i64), String> {
 	let account = shared.account(&draft.account).ok_or("Unknown account")?;
 	let original = draft.message.and_then(|id| {
@@ -2731,7 +2736,7 @@ async fn queue_send(
 		}
 		_ => Vec::new(),
 	};
-	let built = build_message(&account, draft, original.as_ref(), forwarded)?;
+	let built = build_message(&account, draft, original.as_ref(), forwarded, mail_footer)?;
 	let at = send_at.unwrap_or_else(|| now() + UNDO_SEND_SECS);
 	let id = shared.store().queue_send(
 		&account.key,
@@ -2759,6 +2764,7 @@ fn build_message(
 	draft: &Draft,
 	original: Option<&MessageView>,
 	forwarded: Vec<(String, String, Vec<u8>)>,
+	mail_footer: bool,
 ) -> Result<Built, String> {
 	use lettre::message::header::ContentType;
 	use lettre::message::{Attachment, Mailbox, Mailboxes, MultiPart, SinglePart};
@@ -2808,7 +2814,7 @@ fn build_message(
 		refs.push(m.message_id.clone());
 		builder = builder.references(refs.iter().map(|r| format!("<{r}>")).collect::<Vec<_>>().join(" "));
 	}
-	let (text, html) = compose_bodies(&draft.body, &me.signature, original, &draft.mode);
+	let (text, html) = compose_bodies(&draft.body, &me.signature, original, &draft.mode, mail_footer);
 	let alternative = MultiPart::alternative_plain_html(text, html);
 	let mut files: Vec<(String, String, Vec<u8>)> = forwarded;
 	for f in &draft.attachments {
@@ -2847,8 +2853,14 @@ fn random_hex() -> String {
 }
 
 /// Plain text and HTML bodies: the composer's HTML (WRT-2), the signature,
-/// then the quoted original for replies or the forwarded message.
-pub fn compose_bodies(body: &str, signature: &str, original: Option<&MessageView>, mode: &str) -> (String, String) {
+/// the optional Octoweb footer, then the quoted or forwarded message.
+fn compose_bodies(
+	body: &str,
+	signature: &str,
+	original: Option<&MessageView>,
+	mode: &str,
+	mail_footer: bool,
+) -> (String, String) {
 	let mut html = clean_body(body).replace("<blockquote>", &format!("<blockquote style=\"{QUOTE_STYLE}\">"));
 	let mut text = body_text(&html);
 	if !signature.trim().is_empty() {
@@ -2857,6 +2869,13 @@ pub fn compose_bodies(body: &str, signature: &str, original: Option<&MessageView
 		html.push_str("<br><div class=\"signature\">-- <br>");
 		html.push_str(&escape(signature.trim_end()).replace('\n', "<br>"));
 		html.push_str("</div>");
+	}
+	if mail_footer {
+		const FOOTER: &str = "Sent via octoweb.xyz";
+		text.push_str("\n\n");
+		text.push_str(FOOTER);
+		html.push_str("<br><br>");
+		html.push_str(FOOTER);
 	}
 	if let Some(m) = original {
 		let who = if m.from.name.is_empty() {
@@ -5032,6 +5051,17 @@ mod tests {
 	}
 
 	#[test]
+	fn mail_footer_is_plain_text_in_both_alternatives_without_a_signature() {
+		let (text, html) = compose_bodies("Hello", "", None, "new", false);
+		assert_eq!(text, "Hello");
+		assert!(html.ends_with(">Hello</div>"), "{html}");
+
+		let (text, html) = compose_bodies("Hello", "", None, "new", true);
+		assert_eq!(text, "Hello\n\nSent via octoweb.xyz");
+		assert!(html.ends_with(">Hello<br><br>Sent via octoweb.xyz</div>"), "{html}");
+	}
+
+	#[test]
 	fn replies_quote_and_thread() {
 		let account = Account::resolve(
 			&MailAccount {
@@ -5099,7 +5129,7 @@ mod tests {
 			body: "Yes <b>please</b><div><br></div><ul><li>one</li></ul><blockquote>said</blockquote>".into(),
 			..Default::default()
 		};
-		let built = build_message(&account, &draft, Some(&original), Vec::new()).unwrap();
+		let built = build_message(&account, &draft, Some(&original), Vec::new(), true).unwrap();
 		let p = mail_parse::parse(&built.raw, "x").unwrap();
 		assert_eq!(p.parents, vec!["orig@x", "root@x"]);
 		assert_eq!(p.message_id, built.message_id);
@@ -5107,9 +5137,14 @@ mod tests {
 		let text = p.text.unwrap().replace("\r\n", "\n");
 		assert!(text.starts_with("Yes please\n\n- one\n> said\n\n--"), "{text}");
 		assert!(text.contains("\nMe\nCEO\n"), "{text}");
+		assert!(text.contains("\nMe\nCEO\n\nSent via octoweb.xyz\n\nOn "), "{text}");
 		assert!(text.contains("Anna <anna@x.com> wrote:\n> Tuesday?"), "{text}");
 		let html = p.html.unwrap();
 		assert!(html.contains("<b>please</b>"), "{html}");
+		assert!(
+			html.contains("<br>CEO</div><br><br>Sent via octoweb.xyz<br><br><div>On "),
+			"{html}"
+		);
 		assert!(
 			html.contains(&format!("<blockquote style=\"{QUOTE_STYLE}\">said")),
 			"{html}"
@@ -5127,7 +5162,7 @@ mod tests {
 			from: from.into(),
 			..draft.clone()
 		};
-		let built = build_message(&account, &from("sales@brand.com"), None, Vec::new()).unwrap();
+		let built = build_message(&account, &from("sales@brand.com"), None, Vec::new(), false).unwrap();
 		assert!(built.message_id.ends_with("@brand.com"));
 		let p = mail_parse::parse(&built.raw, "x").unwrap();
 		assert_eq!(
@@ -5136,7 +5171,7 @@ mod tests {
 		);
 		let text = p.text.unwrap();
 		assert!(text.contains("The shop") && !text.contains("CEO"), "{text}");
-		assert!(build_message(&account, &from("gone@brand.com"), None, Vec::new()).is_err());
+		assert!(build_message(&account, &from("gone@brand.com"), None, Vec::new(), false).is_err());
 		assert!(build_message(
 			&account,
 			&Draft {
@@ -5144,7 +5179,8 @@ mod tests {
 				..draft
 			},
 			None,
-			Vec::new()
+			Vec::new(),
+			false,
 		)
 		.is_err());
 	}

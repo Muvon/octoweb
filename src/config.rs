@@ -712,6 +712,9 @@ pub struct Config {
 	/// Off by default: mail renders as its sender designed it.
 	#[serde(default)]
 	pub mail_block_images: bool,
+	/// Add the Octoweb footer when an outgoing message is queued.
+	#[serde(default = "default_true")]
+	pub mail_footer: bool,
 	/// The few sounds the app makes: mail sent, done, AI draft ready, new
 	/// Important mail. Off is silent mode.
 	#[serde(default = "default_sounds")]
@@ -1062,6 +1065,7 @@ impl Default for Config {
 			mail_ai: false,
 			mail_ai_summaries: false,
 			mail_block_images: false,
+			mail_footer: true,
 			sounds: true,
 			mail_brief_morning: false,
 			mail_brief_last: String::new(),
@@ -1133,6 +1137,23 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mail_footer_defaults_on_and_preserves_opt_out() {
+		let defaults = Config::default();
+		let mut legacy = toml::Value::try_from(&defaults).unwrap();
+		legacy.as_table_mut().unwrap().remove("mail_footer");
+		let loaded: Config = legacy.try_into().unwrap();
+		assert!(loaded.mail_footer, "existing profiles should default on");
+		assert!(defaults.mail_footer, "new profiles should default on");
+
+		let opted_out = Config {
+			mail_footer: false,
+			..defaults
+		};
+		let saved = toml::to_string_pretty(&opted_out).unwrap();
+		assert!(!toml::from_str::<Config>(&saved).unwrap().mail_footer);
+	}
 
 	#[test]
 	fn closed_chats_get_ids_of_their_own() {

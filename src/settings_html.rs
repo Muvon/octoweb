@@ -800,6 +800,16 @@ pub fn html() -> String {
         <button class="kb-reset-all" id="mail-add">Add account</button>
       </div>
       <div class="section">
+        <div class="section-title">Sending</div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mail_footer_label" for="mail_footer">Include Octoweb footer</label>
+            <span class="row-hint">Adds “Sent via octoweb.xyz” to outgoing email.</span>
+          </div>
+          <button class="toggle" id="mail_footer" data-key="mail_footer" role="switch" aria-checked="true" aria-labelledby="mail_footer_label"></button>
+        </div>
+      </div>
+      <div class="section">
         <div class="section-title">Privacy</div>
         <div class="row with-hint">
           <div class="row-label-stack">
