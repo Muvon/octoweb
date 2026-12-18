@@ -17,6 +17,8 @@
 //! Turns the agent starts by itself — a specialist's reply, a schedule —
 //! stream on the same connection between client turns and end with `Done`.
 
+mod oauth;
+
 use crate::specialist;
 use anyhow::Context;
 use futures::{SinkExt, StreamExt};
@@ -27,6 +29,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
 
 /// Running totals of a session's spend, straight from a `cost` frame (field
 /// names match it). Octomind counts per session, not per turn.
@@ -123,7 +126,11 @@ pub enum AgentEvent {
 	/// The connection failed or closed: the handle is dead, reconnect.
 	/// `resume` is the last stream position seen on it, to pass as
 	/// `AgentSpec::resume`; `None` if the bind never produced a stream.
-	Error { message: String, resume: Option<StreamPos> },
+	Error {
+		message: String,
+		resume: Option<StreamPos>,
+		retryable: bool,
+	},
 	/// Slash commands the session accepts, for the sidebar's autocomplete.
 	AvailableCommands(Vec<CommandInfo>),
 	/// Tap workflows the agent can run, as the JSON array from a `/workflow`
@@ -171,6 +178,14 @@ pub enum AgentEvent {
 	},
 	/// The session's current model, after a `/model` probe or a typed `/model x`.
 	Model(String),
+	/// Private browser sign-in state: provider URLs and credentials stay in the transport.
+	OAuth {
+		id: String,
+		server: String,
+		host: String,
+		via: Option<String>,
+		status: String,
+	},
 	/// The session's current reasoning effort, after `/effort`.
 	Effort(String),
 }
@@ -264,6 +279,10 @@ enum Request {
 		id: String,
 		result: serde_json::Value,
 	},
+	OAuthAction {
+		id: String,
+		open: bool,
+	},
 	/// Unload the session from the server, then disconnect.
 	Close,
 }
@@ -306,6 +325,7 @@ impl AgentHandle {
 				events.send(AgentEvent::Error {
 					message: e.to_string(),
 					resume: position,
+					retryable: !e.is::<LateBindError>(),
 				});
 			}
 		});
@@ -350,6 +370,10 @@ impl AgentHandle {
 	/// Returns false if the session task has exited.
 	pub fn answer_elicitation(&self, id: String, result: serde_json::Value) -> bool {
 		self.tx.send(Request::AnswerElicitation { id, result }).is_ok()
+	}
+
+	pub fn oauth_action(&self, id: String, open: bool) -> bool {
+		self.tx.send(Request::OAuthAction { id, open }).is_ok()
 	}
 
 	/// End the session for good: unload it from the server (its log stays on
@@ -499,6 +523,13 @@ const USAGE_REFRESH: Duration = Duration::from_secs(60);
 const COMMAND_CAPABILITIES: [&str; 1] = ["commands_v1"];
 const CHAT_CAPABILITIES: [&str; 2] = ["elicitation_v1", "commands_v1"];
 
+// Tungstenite's TRACE logs include raw frames and handshake headers.
+fn private_ws<T>(future: impl std::future::Future<Output = T>) -> impl std::future::Future<Output = T> {
+	static SILENT: LazyLock<tracing::Dispatch> =
+		LazyLock::new(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+	future.with_subscriber(SILENT.clone())
+}
+
 type WsStream = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// One session's connection state.
@@ -537,6 +568,7 @@ struct Session<'a, S> {
 	/// them when the turn's `cost` arrives, so an answer after that is stale.
 	open_elicitations: HashSet<String>,
 	one_shot: bool,
+	oauth: Option<oauth::Client>,
 	/// `spec.resume_turn`: the dropped connection had a turn on screen.
 	resume_turn: bool,
 	/// The server still runs a turn the dropped connection started. This
@@ -589,10 +621,24 @@ async fn serve_session(
 	request
 		.headers_mut()
 		.insert("Authorization", format!("Bearer {}", endpoint.token).parse()?);
-	let (ws, _) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(request))
-		.await
-		.map_err(|_| anyhow::anyhow!("timed out connecting to the octomind server"))??;
+	let (ws, _) = tokio::time::timeout(
+		Duration::from_secs(10),
+		private_ws(tokio_tungstenite::connect_async(request)),
+	)
+	.await
+	.map_err(|_| anyhow::anyhow!("timed out connecting to the octomind server"))??;
 	let (sink, mut stream) = ws.split();
+	let oauth = if spec.one_shot {
+		None
+	} else {
+		match oauth::Client::new(&session_id) {
+			Ok(client) => Some(client),
+			Err(error) => {
+				tracing::warn!(%error, "assistant browser OAuth unavailable");
+				None
+			}
+		}
+	};
 
 	let mut session = Session {
 		events,
@@ -618,6 +664,7 @@ async fn serve_session(
 		position: None,
 		open_elicitations: HashSet::new(),
 		one_shot: spec.one_shot,
+		oauth,
 		resume_turn: spec.resume_turn,
 		adopted_turn: false,
 	};
@@ -646,16 +693,28 @@ async fn serve_session(
 		*position = Some(reached);
 	}
 
-	// Leaving mid-turn: stop the turn rather than leave it holding the session
-	// against the next connection (a reconnect would only hear "busy").
+	// An ordinary dropped turn would make a reconnect hear "busy", but an
+	// OAuth attempt deliberately survives disconnect. Explicit Close must also
+	// cancel startup OAuth: the server defers Close while initializing.
 	let turn_running = session.current.as_ref().is_some_and(Sent::is_turn)
 		|| session.pending.values().any(Sent::is_turn)
 		|| session.injected_open;
-	if result.is_ok() && turn_running {
+	let oauth_pending = session.oauth.as_ref().is_some_and(oauth::Client::has_pending);
+	let cancel = match &result {
+		Ok(Ending::Closed) => turn_running || oauth_pending,
+		Ok(Ending::Dropped) => turn_running && !oauth_pending,
+		Err(_) => false,
+	};
+	if cancel {
 		let _ = session.send_cancel().await;
 	}
 	if spec.one_shot {
 		crate::mcp::unroute_agent_session(&session_id);
+	}
+	if matches!(result, Ok(Ending::Closed)) {
+		if let Some(oauth) = &session.oauth {
+			oauth.close();
+		}
 	}
 	if spec.one_shot || matches!(result, Ok(Ending::Closed)) {
 		let _ = session
@@ -665,7 +724,7 @@ async fn serve_session(
 			.await;
 		// Let the close land before the socket goes.
 		let _ = tokio::time::timeout(Duration::from_secs(2), async {
-			while let Some(Ok(frame)) = stream.next().await {
+			while let Some(Ok(frame)) = private_ws(stream.next()).await {
 				if let Message::Text(text) = frame {
 					if text.contains("\"command_type\":\"close\"") {
 						break;
@@ -675,9 +734,20 @@ async fn serve_session(
 		})
 		.await;
 	}
-	let _ = session.sink.close().await;
+	let _ = private_ws(session.sink.close()).await;
 	result.map(|_| ())
 }
+
+#[derive(Debug)]
+struct LateBindError(String);
+
+impl std::fmt::Display for LateBindError {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for LateBindError {}
 
 enum Ending {
 	/// The handle was dropped.
@@ -696,7 +766,7 @@ where
 	}
 
 	async fn send_frame(&mut self, frame: serde_json::Value) -> anyhow::Result<()> {
-		self.sink.send(Message::text(frame.to_string())).await?;
+		private_ws(self.sink.send(Message::text(frame.to_string()))).await?;
 		Ok(())
 	}
 
@@ -716,6 +786,10 @@ where
 		} else {
 			&CHAT_CAPABILITIES
 		};
+		let mut capabilities = capabilities.to_vec();
+		if self.oauth.is_some() {
+			capabilities.push("oauth_v1");
+		}
 		let mut bind = serde_json::json!({
 			"type": "session",
 			"request_id": "bind",
@@ -724,6 +798,9 @@ where
 			"role": role,
 			"capabilities": capabilities,
 		});
+		if let Some(oauth) = &self.oauth {
+			bind["oauth_redirect_uri"] = serde_json::json!(oauth.redirect());
+		}
 		if let Some(resume) = &self.resume {
 			bind["resume"] = serde_json::json!({"stream": resume.stream, "after": resume.seq});
 		}
@@ -732,7 +809,7 @@ where
 		// Resolving a role the server has not loaded yet may fetch its tap.
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 		loop {
-			let frame = tokio::time::timeout_at(deadline, stream.next())
+			let frame = tokio::time::timeout_at(deadline, private_ws(stream.next()))
 				.await
 				.map_err(|_| anyhow::anyhow!("timed out starting the agent session"))?
 				.ok_or_else(|| anyhow::anyhow!("the octomind server closed the connection"))??;
@@ -741,6 +818,9 @@ where
 			// Replayed frames carry a `stream_seq`; the ones that answer the
 			// bind itself (ack, ready status, a refusal) never do.
 			let replayed = value.get("stream_seq").is_some();
+			if self.on_oauth_frame(&value) {
+				continue;
+			}
 			match value["type"].as_str() {
 				Some("ack") if value["request_id"] == "bind" => commands = self.on_bind_ack(&value),
 				Some("status")
@@ -748,6 +828,8 @@ where
 						&& value.get("data").is_none()
 						&& !replayed =>
 				{
+					// For an OAuth bind this greeting comes before server initialization,
+					// so the normal loop must already be taking Open/Skip and callbacks.
 					return Ok(commands);
 				}
 				Some("error") if !replayed => {
@@ -825,11 +907,17 @@ where
 					Some(Request::Command(command)) => self.send_probe(&command).await?,
 					Some(Request::RecoverRuns(runs)) => self.recover_runs(runs).await?,
 					Some(Request::AnswerElicitation { id, result }) => self.answer_elicitation(id, result).await?,
+					Some(Request::OAuthAction { id, open }) => {
+						if let Some(oauth) = &self.oauth {
+							oauth.action(&id, open, self.events);
+							self.flush_oauth().await?;
+						}
+					}
 					Some(Request::Cancel) => self.cancel().await?,
 					Some(Request::Close) => return Ok(Ending::Closed),
 					None => return Ok(Ending::Dropped),
 				},
-				frame = stream.next() => match frame {
+				frame = private_ws(stream.next()) => match frame {
 					Some(Ok(Message::Text(text))) => {
 						match serde_json::from_str::<serde_json::Value>(&text) {
 							Ok(value) => self.on_frame(value).await?,
@@ -850,6 +938,7 @@ where
 
 	/// Timers: busy retry, cancel grace, stuck-turn detection.
 	async fn on_tick(&mut self) -> anyhow::Result<()> {
+		self.flush_oauth().await?;
 		let now = Instant::now();
 		if self.busy_retry_at.is_some_and(|at| now >= at) {
 			self.busy_retry_at = None;
@@ -1037,7 +1126,30 @@ where
 		Ok(())
 	}
 
+	async fn flush_oauth(&mut self) -> anyhow::Result<()> {
+		if let Some(oauth) = &mut self.oauth {
+			for response in oauth.poll(self.events) {
+				self.send_frame(response).await?;
+			}
+		}
+		Ok(())
+	}
+
+	fn on_oauth_frame(&mut self, value: &serde_json::Value) -> bool {
+		let private = matches!(value["type"].as_str(), Some("oauth_request" | "oauth_result"))
+			|| value["type"] == "error" && value["code"] == "oauth_gone";
+		if private {
+			if let Some(oauth) = &mut self.oauth {
+				oauth.on_frame(value, self.events);
+			}
+		}
+		private
+	}
+
 	async fn on_frame(&mut self, value: serde_json::Value) -> anyhow::Result<()> {
+		if self.on_oauth_frame(&value) {
+			return Ok(());
+		}
 		if let (Some(position), Some(seq)) = (&mut self.position, value["stream_seq"].as_u64()) {
 			position.seq = position.seq.max(seq);
 		}
@@ -1154,6 +1266,17 @@ where
 			"status" => self.on_status(&value).await?,
 			"cost" => self.on_cost(&value).await?,
 			"error" => {
+				if value["request_id"] == "bind" && value.get("stream_seq").is_none() {
+					// The OAuth greeting lets the user act before initialization completes.
+					// If that bind fails, retrying from another early greeting loops.
+					return Err(LateBindError(
+						value["message"]
+							.as_str()
+							.unwrap_or("the agent session failed to start")
+							.into(),
+					)
+					.into());
+				}
 				if value["code"].as_str() == Some("elicitation_gone") {
 					// The answer to a question that already ended; no turn is affected.
 					tracing::debug!(message = ?value["message"], "elicitation already gone");
@@ -1597,6 +1720,304 @@ mod tests {
 		bind
 	}
 
+	/// Use the real HTTP listener, including its host, path and method checks.
+	async fn loopback_oauth(redirect: &str, method: &str, query: &str, host: Option<&str>) -> String {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		let redirect = ammonia::Url::parse(redirect).unwrap();
+		let addr = format!("127.0.0.1:{}", redirect.port().unwrap());
+		let mut tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+		let request = format!(
+			"{method} {}?{query} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+			redirect.path(),
+			host.unwrap_or(&addr)
+		);
+		tcp.write_all(request.as_bytes()).await.unwrap();
+		let mut response = String::new();
+		tokio::time::timeout(Duration::from_secs(5), tcp.read_to_string(&mut response))
+			.await
+			.unwrap()
+			.unwrap();
+		response
+	}
+
+	fn oauth_request(bind: &serde_json::Value, id: &str, state: &str) -> serde_json::Value {
+		let mut url = ammonia::Url::parse("https://auth.example/authorize").unwrap();
+		url.query_pairs_mut()
+			.append_pair("redirect_uri", bind["oauth_redirect_uri"].as_str().unwrap())
+			.append_pair("state", state);
+		serde_json::json!({
+			"type": "oauth_request", "session_id": bind["session_id"], "id": id, "server": "calendar",
+			"via": "tap-123", "url": url.as_str()
+		})
+	}
+
+	async fn expect_oauth(client: &mut Client, expected_id: &str, expected_status: &str) {
+		let AgentEvent::OAuth {
+			id,
+			server,
+			host,
+			via,
+			status,
+		} = client.next().await
+		else {
+			panic!("expected OAuth {expected_id} {expected_status}");
+		};
+		assert_eq!(
+			(
+				id.as_str(),
+				server.as_str(),
+				host.as_str(),
+				via.as_deref(),
+				status.as_str()
+			),
+			(
+				expected_id,
+				"calendar",
+				"auth.example",
+				Some("tap-123"),
+				expected_status
+			)
+		);
+	}
+
+	#[tokio::test]
+	async fn oauth_startup_callback_survives_disconnect_and_rebind() {
+		let sid = "oauth-rebind";
+		let spec = || AgentSpec::chat("octoweb", Some(sid.into()), "default", None);
+		let (route_tx, route_rx) = tokio::sync::oneshot::channel();
+		let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+		let endpoint = mock_server(move |mut ws| async move {
+			// Octomind delivers the session greeting before initialization can request OAuth.
+			send(&mut ws, serde_json::json!({"type": "status", "message": "Connected"})).await;
+			let bind = recv(&mut ws).await;
+			assert!(bind["capabilities"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|cap| cap == "oauth_v1"));
+			ack(&mut ws, &bind).await;
+			send(&mut ws, serde_json::json!({"type": "status", "session_id": sid})).await;
+			let request = oauth_request(&bind, "startup", "startup%+ state");
+			send(&mut ws, request.clone()).await;
+			route_tx.send((bind, request)).unwrap();
+			disconnect_rx.await.unwrap();
+			ws.close(None).await.unwrap();
+		})
+		.await;
+		let mut client = start(endpoint, spec());
+		assert!(matches!(client.next().await, AgentEvent::Connected(_)));
+		expect_oauth(&mut client, "startup", "pending").await;
+		let (bind, request) = route_rx.await.unwrap();
+		let redirect = bind["oauth_redirect_uri"].as_str().unwrap().to_owned();
+		let callback = "state=startup%25%2B+state&code=token%2Btest";
+		assert!(loopback_oauth(&redirect, "GET", callback, None)
+			.await
+			.starts_with("HTTP/1.1 400"));
+		oauth::tests::test_open(sid, &request);
+		disconnect_tx.send(()).unwrap();
+		assert!(client.done.await.unwrap().is_err());
+
+		for (method, query, host) in [
+			("GET", "state=wrong&code=x", None),
+			("GET", "state=startup%25%2B+state&code=x&error=access_denied", None),
+			("GET", "state=startup%25%2B+state&state=dup&code=x", None),
+			("GET", callback, Some("wrong.example")),
+			("HEAD", callback, None),
+		] {
+			assert!(loopback_oauth(&redirect, method, query, host)
+				.await
+				.starts_with("HTTP/1.1 400"));
+		}
+		let accepted = loopback_oauth(&redirect, "GET", callback, None).await;
+		assert!(accepted.starts_with("HTTP/1.1 303"));
+		assert!(accepted.contains("location: /oauth/done"));
+		assert!(!accepted.contains("token") && !accepted.contains("startup"));
+		assert!(loopback_oauth(&redirect, "GET", callback, None)
+			.await
+			.starts_with("HTTP/1.1 400"));
+
+		let endpoint = mock_server(move |mut ws| async move {
+			let rebound = accept_session(&mut ws).await;
+			assert_eq!(rebound["oauth_redirect_uri"], bind["oauth_redirect_uri"]);
+			send(&mut ws, request.clone()).await;
+			send(&mut ws, request).await;
+			assert_eq!(
+				recv(&mut ws).await,
+				serde_json::json!({
+					"type": "oauth_response", "session_id": sid, "id": "startup",
+					"state": "startup%+ state", "code": "token+test"
+				})
+			);
+			let result =
+				serde_json::json!({"type": "oauth_result", "session_id": sid, "id": "startup", "status": "connected"});
+			send(&mut ws, result.clone()).await;
+			send(&mut ws, result).await;
+			let close = recv(&mut ws).await;
+			assert_eq!(close["type"], "close");
+			send(
+				&mut ws,
+				serde_json::json!({"type":"status", "data":{"command_type":"close"}}),
+			)
+			.await;
+		})
+		.await;
+		let mut client = start(endpoint, spec());
+		assert!(matches!(client.next().await, AgentEvent::Connected(_)));
+		expect_oauth(&mut client, "startup", "finishing").await;
+		expect_oauth(&mut client, "startup", "connected").await;
+		client.quiet().await;
+		client.requests.send(Request::Close).unwrap();
+		client.done.await.unwrap().unwrap();
+	}
+
+	#[tokio::test]
+	async fn closing_a_chat_cancels_oauth_before_the_server_unloads_it() {
+		let sid = "oauth-close";
+		let endpoint = mock_server(|mut ws| async move {
+			let bind = accept_session(&mut ws).await;
+			send(&mut ws, oauth_request(&bind, "startup", "oauth-close-state")).await;
+			assert_eq!(recv(&mut ws).await["type"], "cancel");
+			assert_eq!(recv(&mut ws).await["type"], "close");
+			send(
+				&mut ws,
+				serde_json::json!({"type": "status", "data": {"command_type": "close"}}),
+			)
+			.await;
+		})
+		.await;
+		let mut client = start(endpoint, AgentSpec::chat("octoweb", Some(sid.into()), "default", None));
+		assert!(matches!(client.next().await, AgentEvent::Connected(_)));
+		expect_oauth(&mut client, "startup", "pending").await;
+		client.requests.send(Request::Close).unwrap();
+		client.done.await.unwrap().unwrap();
+		assert!(!oauth::Client::new(sid).unwrap().has_pending());
+	}
+
+	#[tokio::test]
+	async fn oauth_bind_error_after_startup_skip_ends_the_connection() {
+		let sid = "oauth-bind-failed";
+		let endpoint = mock_server(move |mut ws| async move {
+			let bind = accept_session(&mut ws).await;
+			send(&mut ws, oauth_request(&bind, "startup", "bind-failed-state")).await;
+			assert_eq!(recv(&mut ws).await["error"], "access_denied");
+			send(
+				&mut ws,
+				serde_json::json!({
+					"type": "error", "request_id": "bind", "message": "initialization failed"
+				}),
+			)
+			.await;
+			while let Some(Ok(frame)) = ws.next().await {
+				if frame.is_close() {
+					break;
+				}
+			}
+		})
+		.await;
+		let mut client = start(endpoint, AgentSpec::chat("octoweb", Some(sid.into()), "default", None));
+		assert!(matches!(client.next().await, AgentEvent::Connected(_)));
+		expect_oauth(&mut client, "startup", "pending").await;
+		client
+			.requests
+			.send(Request::OAuthAction {
+				id: "startup".into(),
+				open: false,
+			})
+			.unwrap();
+		let AgentEvent::OAuth { .. } = client.next().await else {
+			panic!("missing skip update")
+		};
+		assert!(tokio::time::timeout(Duration::from_secs(2), &mut client.done)
+			.await
+			.expect("failed bind must end the connection")
+			.unwrap()
+			.is_err_and(|err| err.is::<LateBindError>() && err.to_string() == "initialization failed"));
+		assert!(!matches!(client.events.try_recv(), Ok(AgentEvent::TurnError(_))));
+		oauth::Client::new(sid).unwrap().close();
+	}
+
+	#[tokio::test]
+	async fn oauth_skip_and_gone_do_not_end_the_active_turn() {
+		let sid = "oauth-mid-turn";
+		let endpoint = mock_server(move |mut ws| async move {
+			let bind = accept_session(&mut ws).await;
+			let msg = recv(&mut ws).await;
+			ack(&mut ws, &msg).await;
+			for (id, state) in [("skip", "skip-state"), ("stale", "stale-state")] {
+				let wrong_session = oauth_request(
+					&serde_json::json!({
+						"session_id": "someone-else", "oauth_redirect_uri": bind["oauth_redirect_uri"]
+					}),
+					id,
+					"wrong",
+				);
+				send(&mut ws, wrong_session).await;
+				send(&mut ws, oauth_request(&bind, id, state)).await;
+			}
+			send(
+				&mut ws,
+				serde_json::json!({"type": "error", "code": "oauth_gone", "request_id": msg["request_id"]}),
+			)
+			.await;
+			for (id, state, status) in [("skip", "skip-state", "cancelled"), ("stale", "stale-state", "failed")] {
+				assert_eq!(
+					recv(&mut ws).await,
+					serde_json::json!({
+						"type": "oauth_response", "session_id": sid, "id": id, "state": state, "error": "access_denied"
+					})
+				);
+				if status == "failed" {
+					send(
+						&mut ws,
+						serde_json::json!({"type": "error", "code": "oauth_gone", "request_id": id, "message": "private"}),
+					)
+					.await;
+				} else {
+					send(
+						&mut ws,
+						serde_json::json!({"type": "oauth_result", "session_id": sid, "id": id, "status": status}),
+					)
+					.await;
+				}
+			}
+			send(
+				&mut ws,
+				serde_json::json!({"type":"assistant", "session_id": sid, "content":"Still running"}),
+			)
+			.await;
+			send(&mut ws, cost(sid, serde_json::json!({}))).await;
+			let _ = ws.next().await;
+		})
+		.await;
+		let mut client = start(endpoint, AgentSpec::chat("octoweb", Some(sid.into()), "default", None));
+		assert!(matches!(client.next().await, AgentEvent::Connected(_)));
+		client.prompt("Answer after sign in");
+		expect_oauth(&mut client, "skip", "pending").await;
+		expect_oauth(&mut client, "stale", "pending").await;
+		let handle = AgentHandle {
+			rx: client.events,
+			tx: client.requests,
+		};
+		assert!(handle.oauth_action("skip".into(), false));
+		client.events = handle.rx;
+		client.requests = handle.tx;
+		expect_oauth(&mut client, "skip", "finishing").await;
+		expect_oauth(&mut client, "skip", "cancelled").await;
+		client
+			.requests
+			.send(Request::OAuthAction {
+				id: "stale".into(),
+				open: false,
+			})
+			.unwrap();
+		expect_oauth(&mut client, "stale", "finishing").await;
+		expect_oauth(&mut client, "stale", "failed").await;
+		assert!(matches!(client.next().await, AgentEvent::Chunk(text) if text == "Still running"));
+		assert!(matches!(client.next().await, AgentEvent::Done));
+		drop(client.requests);
+		client.done.await.unwrap().unwrap();
+	}
+
 	struct Client {
 		requests: mpsc::UnboundedSender<Request>,
 		events: mpsc::UnboundedReceiver<AgentEvent>,
@@ -1790,6 +2211,7 @@ mod tests {
 			position: None,
 			open_elicitations: HashSet::new(),
 			one_shot: false,
+			oauth: None,
 			resume_turn: false,
 			adopted_turn: false,
 		};
@@ -2278,6 +2700,7 @@ mod tests {
 				serde_json::json!(["commands_v1"]),
 				"a job must not ask for elicitations"
 			);
+			assert!(bind.get("oauth_redirect_uri").is_none());
 			let close = recv(&mut ws).await;
 			assert_eq!(close["type"], "close");
 			assert_eq!(close["session_id"].as_str(), Some(sid.as_str()));

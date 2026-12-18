@@ -1718,6 +1718,26 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     padding: 4px 6px;
   }
   .a2ui-btn.borderless:hover:not(:disabled) { text-decoration: underline; }
+
+  .oauth-cards { display: flex; flex-direction: column; gap: 8px; }
+  .oauth-cards:empty { display: none; }
+  .oauth-card {
+    display: grid;
+    gap: 5px;
+    padding: 10px 12px;
+    border: 1px solid var(--agent-border);
+    border-radius: 12px;
+    background: var(--agent-bg);
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+  }
+  .oauth-card .a2ui-row { margin-top: 3px; }
+  .oauth-card [hidden] { display: none; }
+  .oauth-card button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
+  .oauth-card button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .session-tab[data-oauth] .session-dot {
+    box-shadow: 0 0 0 2px var(--warn);
+  }
   .a2ui-check-msg {
     display: block;
     margin-top: 3px;
@@ -3393,7 +3413,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // ── Welcome screen toggle ─────────────────────────────────────────────
   function updateWelcome() {
     if (!active) return;
-    const hasMessages = active.container.querySelector('.msg');
+    const hasMessages = active.oauthCards.size || active.container.querySelector('.msg');
     welcomeEl.classList.toggle('hidden', !!hasMessages);
   }
 
@@ -3435,6 +3455,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     thinking.id = 'thinking-' + sid;
     thinking.className = 'activity-feed';
     container.appendChild(thinking);
+    const oauthArea = document.createElement('div');
+    oauthArea.className = 'oauth-cards';
+    container.appendChild(oauthArea);
 
     const tab = document.createElement('div');
     tab.className = 'session-tab';
@@ -3480,6 +3503,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       status: status || 'connecting',
       container,
       thinking,
+      oauthArea,
+      oauthCards: new Map(),
       tab,
       tabDot: dot,
       tabTitle: titleEl,
@@ -4259,7 +4284,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const s = sid ? sessions.get(sid) : active;
     if (!s) return;
     while (s.container.firstChild) s.container.removeChild(s.container.firstChild);
-    s.container.appendChild(s.thinking);
+    s.container.append(s.thinking, s.oauthArea);
     s.thinking.className = 'activity-feed';
     s.thinking.innerHTML = '';
     s.currentAgentBubble = null;
@@ -6274,7 +6299,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   function resetSessionDom(s) {
     forgetA2uiBlocks(s.sid);
     while (s.container.firstChild) s.container.removeChild(s.container.firstChild);
-    s.container.appendChild(s.thinking);
+    s.container.append(s.thinking, s.oauthArea);
     s.moreRow = null;
     s.currentAgentBubble = null;
     s.currentAgentRaw = '';
@@ -7069,7 +7094,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   document.addEventListener('keydown', e => {
     if (e.key !== 'Tab' && e.key !== 'Escape') return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-    if (e.target && e.target.closest && e.target.closest('.a2ui-body, #session-create-panel, .session-rename')) return;
+    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
     // Esc stops a turn in flight. Every nested Esc handler (slash-command
     // dropdown, tag suggestions, chat search, A2UI modal, rename) runs first
     // and calls preventDefault, so this only fires when nothing else claimed
@@ -7083,6 +7108,15 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (sendBtn.classList.contains('stop-mode')) { e.preventDefault(); stop(); }
       return;
     }
+    // Shift+Tab from the composer can reach a sign-in card without a pointer.
+    if (e.shiftKey && e.target === input && active) {
+      const signIn = active.oauthArea.querySelector('.primary[aria-disabled="false"]');
+      if (signIn) {
+        e.preventDefault();
+        signIn.focus();
+        return;
+      }
+    }
     if (cycleSession(e.shiftKey)) e.preventDefault();
   });
   // Ctrl+Enter sends everything waiting now: the draft joins the queue, the
@@ -7090,7 +7124,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // running it sends like Enter. On the document: a full queue disables the input.
   document.addEventListener('keydown', async e => {
     if (e.key !== 'Enter' || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
-    if (e.target && e.target.closest && e.target.closest('.a2ui-body, #session-create-panel, .session-rename')) return;
+    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
     e.preventDefault();
     const s = active;
     if (!s) return;
@@ -8193,6 +8227,105 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       a2uiApplyMessages(block, named);
     }
   }
+
+  // Live per-session OAuth cards are not messages: they never enter the chat
+  // log, history paging or search. Rust remounts the snapshot on workspace changes.
+  const oauthStatusText = {
+    pending: 'Sign in to let the assistant continue.',
+    launching: 'Opening Safari…',
+    opening: 'Waiting for sign-in in Safari…',
+    finishing: 'Finishing sign-in…',
+    skipping: 'Skipping sign-in…',
+    connected: 'Connected. The assistant can continue.',
+    failed: 'Sign-in failed.',
+    cancelled: 'Sign-in skipped or cancelled.',
+    expired: 'Sign-in request expired.',
+    local_expired: 'Timed out waiting for sign-in.',
+  };
+
+  function setOAuthCardStatus(card, status) {
+    card.status = status;
+    const waiting = status === 'opening';
+    const actionable = status === 'pending' || waiting;
+    const working = status === 'launching' || status === 'skipping';
+    const text = oauthStatusText[status];
+    if (card.note.textContent !== text) card.note.textContent = text;
+    const label = waiting ? 'Reopen in Safari' : 'Sign in (Safari)';
+    if (card.open.textContent !== label) card.open.textContent = label;
+    for (const button of [card.open, card.skip]) {
+      button.setAttribute('aria-disabled', String(!actionable));
+    }
+    if (!actionable && !working && card.actions.contains(document.activeElement)) {
+      card.note.focus({preventScroll: true});
+    }
+    card.actions.hidden = !actionable && !working;
+  }
+
+  function makeOAuthCard(s, request) {
+    const node = document.createElement('div');
+    node.className = 'oauth-card';
+    node.setAttribute('role', 'group');
+    const title = document.createElement('strong');
+    title.textContent = 'Sign in to ' + request.server;
+    node.setAttribute('aria-label', title.textContent);
+    const context = document.createElement('div');
+    context.className = 'a2ui-text-caption';
+    context.textContent = request.host + (request.via ? ' · Requested by a specialist' : '');
+    const note = document.createElement('div');
+    note.className = 'a2ui-text-caption';
+    note.setAttribute('role', 'status');
+    note.tabIndex = -1;
+    const actions = document.createElement('div');
+    actions.className = 'a2ui-row';
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'a2ui-btn primary';
+    const skip = document.createElement('button');
+    skip.type = 'button';
+    skip.className = 'a2ui-btn default';
+    skip.textContent = 'Skip';
+    const card = {node, note, actions, open, skip};
+    const act = openSafari => {
+      if (s !== active || s.oauthCards.get(request.id) !== card
+          || !['pending', 'opening'].includes(card.status)) return;
+      setOAuthCardStatus(card, openSafari ? 'launching' : 'skipping');
+      window.ipc.postMessage(JSON.stringify({type: 'oauth_action', sid: s.sid, id: request.id, open: openSafari}));
+    };
+    open.addEventListener('click', () => act(true));
+    skip.addEventListener('click', () => act(false));
+    actions.append(open, skip);
+    node.append(title, context, note, actions);
+    s.oauthArea.appendChild(node);
+    return card;
+  }
+
+  window.__setOAuthCards = function(sid, requests) {
+    const s = sessions.get(sid);
+    if (!s) return;
+    const ids = new Set(requests.map(request => request.id));
+    for (const [id, card] of s.oauthCards) {
+      if (!ids.has(id)) {
+        card.node.remove();
+        s.oauthCards.delete(id);
+      }
+    }
+    for (const request of requests) {
+      let card = s.oauthCards.get(request.id);
+      if (!card) {
+        card = makeOAuthCard(s, request);
+        s.oauthCards.set(request.id, card);
+      }
+      setOAuthCardStatus(card, request.status);
+    }
+    const waiting = requests.some(r => ['pending', 'launching', 'opening', 'skipping'].includes(r.status));
+    s.tab.toggleAttribute('data-oauth', waiting);
+    if (waiting) s.tab.setAttribute('aria-description', 'Sign-in requested');
+    else s.tab.removeAttribute('aria-description');
+    if (s === active) {
+      updateWelcome();
+      scrollToBottom();
+    }
+  };
 
   window.__a2uiUpdate = function(sid, fileId, payload, live, ts) {
     // A2UI v0.9 surface lifecycle:

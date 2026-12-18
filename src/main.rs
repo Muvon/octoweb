@@ -272,6 +272,11 @@ enum AppEvent {
 	/// action payload). Completes the `render_ui` call blocked on that
 	/// surface, or — when nothing is waiting — reaches the agent as a prompt.
 	A2uiResolve(String, u64, serde_json::Value),
+	OAuthAction {
+		sid: u64,
+		id: String,
+		open: bool,
+	},
 	/// A control on an A2UI surface failed to render: (call_id, reason).
 	/// Fails the `render_ui` call blocked on that surface, if any.
 	A2uiFailed(String, String),
@@ -604,6 +609,8 @@ struct PendingElicitation {
 /// tagged with `id` before being forwarded to the sidebar JS, which keeps a
 /// separate DOM message log per session.
 pub(crate) struct AcpSession {
+	/// Sign-in requests are live state, never part of the chat snapshot.
+	oauth_cards: Vec<OAuthCard>,
 	/// Stable monotonic local id (not the ACP protocol session id).
 	id: u64,
 	/// User-visible label shown in the header strip.
@@ -683,7 +690,79 @@ pub(crate) struct AcpSession {
 	resume_turn: bool,
 }
 
+#[derive(serde::Serialize)]
+struct OAuthCard {
+	id: String,
+	server: String,
+	host: String,
+	via: Option<String>,
+	status: OAuthStatus,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OAuthStatus {
+	Pending,
+	Launching,
+	Opening,
+	Finishing,
+	Skipping,
+	Suspended,
+	Connected,
+	Failed,
+	Cancelled,
+	Expired,
+	LocalExpired,
+}
+
+impl OAuthStatus {
+	fn from_event(status: &str) -> Option<Self> {
+		Some(match status {
+			"pending" => Self::Pending,
+			"opening" => Self::Opening,
+			"finishing" => Self::Finishing,
+			"connected" => Self::Connected,
+			"failed" => Self::Failed,
+			"cancelled" => Self::Cancelled,
+			"expired" => Self::Expired,
+			"local_expired" => Self::LocalExpired,
+			_ => return None,
+		})
+	}
+
+	fn terminal(self) -> bool {
+		matches!(self, Self::Connected | Self::Failed | Self::Cancelled | Self::Expired | Self::LocalExpired)
+	}
+
+	fn actionable(self) -> bool {
+		matches!(self, Self::Pending | Self::Opening)
+	}
+}
+
 impl AcpSession {
+	fn sync_oauth_cards(&self, sidebar: &WebView) {
+		// Retain metadata while disconnected so a replayed result can still
+		// identify its card, but don't offer actions on an unconfirmed request.
+		let cards: Vec<_> = self
+			.oauth_cards
+			.iter()
+			.filter(|c| c.status != OAuthStatus::Suspended)
+			.collect();
+		let json = serde_json::to_string(&cards).expect("OAuth cards are JSON serializable");
+		let _ = sidebar.evaluate_script(&format!(
+			"window.__setOAuthCards && window.__setOAuthCards({},{json})",
+			self.id
+		));
+	}
+
+	fn suspend_oauth_cards(&mut self) {
+		for card in &mut self.oauth_cards {
+			if !card.status.terminal() {
+				card.status = OAuthStatus::Suspended;
+			}
+		}
+	}
+
 	/// A persisted chat back in the strip: its saved log and octomind session,
 	/// unconnected unless `handle` is given (see `AcpSessionSwitch`).
 	fn from_snapshot(id: u64, snap: config::AcpSessionSnapshot, handle: Option<agent::AgentHandle>) -> Self {
@@ -713,6 +792,7 @@ impl AcpSession {
 			effort: None,
 			stream_pos: None,
 			resume_turn: false,
+			oauth_cards: Vec::new(),
 		}
 	}
 
@@ -2283,6 +2363,17 @@ fn main() {
 						Some("sidebar_ready") => {
 							let _ = p.send_event(AppEvent::SidebarReady);
 						}
+						Some("oauth_action") => {
+							if let (Some(sid), Some(id), Some(open)) =
+								(v["sid"].as_u64(), v["id"].as_str(), v["open"].as_bool())
+							{
+								let _ = p.send_event(AppEvent::OAuthAction {
+									sid,
+									id: id.to_owned(),
+									open,
+								});
+							}
+						}
 						Some("a2ui_resolve") => {
 							// Every A2UI click comes through here. Whether a
 							// `render_ui` call is still waiting is Rust's
@@ -2954,6 +3045,7 @@ fn main() {
 					effort: None,
 					stream_pos: None,
 					resume_turn: false,
+					oauth_cards: Vec::new(),
 				};
 				(vec![default_session], id)
 			}
@@ -5192,6 +5284,7 @@ fn main() {
 					}
 				}
 				replay_live_turn!(s);
+				s.sync_oauth_cards(&sidebar_wv);
 			}
 			let _ =
 				sidebar_wv.evaluate_script(&closed_sessions_script(&workspace_manager.active().closed_acp_sessions));
@@ -6182,12 +6275,12 @@ fn main() {
                         }
                         persist_acp_history(&workspace_manager.at(ws_idx).id, &workspace_manager.at(ws_idx).acp_sessions, workspace_manager.at(ws_idx).acp_active_session_id, cfg.max_acp_session_messages);
                     }
-                    agent::AgentEvent::Error { message: err, resume } => {
+                    agent::AgentEvent::Error { message: err, resume, retryable } => {
                         tracing::warn!(session_id = sid, error = %err, "agent connection error");
                         // Mutate session state in an inner scope so the &mut borrow
                         // is released before we call evaluate_script + persist (both
                         // read &workspace_manager.at(ws_idx).acp_sessions). Decision drives the post-borrow JS calls.
-                        enum Decision { Reconnect(u64, u64), MaxExceeded }
+                        enum Decision { Reconnect(u64, u64), Stopped }
                         let decision: Option<Decision>;
                         let mut should_persist = false;
                         let mut user_facing_err: Option<String> = None;
@@ -6201,6 +6294,10 @@ fn main() {
                             }
                             // Drop dead handle immediately so prompts aren't silently lost.
                             s.handle = None;
+                            s.suspend_oauth_cards();
+                            if on_screen {
+                                s.sync_oauth_cards(&sidebar_wv);
+                            }
                             s.last_cancel_at = None;
                             s.prompt_in_flight = false;
                             // Save the partial in-flight turn so the persisted log
@@ -6208,7 +6305,7 @@ fn main() {
                             if flush_agent_turn(s, cfg.max_acp_session_messages) {
                                 should_persist = true;
                             }
-                            if s.retry_count < ACP_MAX_RETRIES {
+                            if retryable && s.retry_count < ACP_MAX_RETRIES {
                                 // First disconnect of this cycle: surface to chat so the user
                                 // knows their in-flight prompt is gone (it isn't replayed) and
                                 // so __appendError → __setThinking(false) flushes pending tool
@@ -6229,11 +6326,16 @@ fn main() {
                                 s.reconnect_gen += 1;
                                 decision = Some(Decision::Reconnect(s.reconnect_gen, delay));
                             } else {
-                                tracing::error!(session_id = sid, "ACP max reconnection retries exceeded");
+                                if retryable {
+                                    tracing::error!(session_id = sid, "ACP max reconnection retries exceeded");
+                                } else {
+                                    // A definitive bind refusal after its early greeting requires a manual reconnect.
+                                    s.retry_count = ACP_MAX_RETRIES;
+                                }
                                 push_acp_msg(s, "error", err.clone(), cfg.max_acp_session_messages);
                                 should_persist = true;
                                 user_facing_err = Some(err.clone());
-                                decision = Some(Decision::MaxExceeded);
+                                decision = Some(Decision::Stopped);
                             }
                         }
                         drop_pending_elicitations!(ws_idx, sid);
@@ -6254,7 +6356,7 @@ fn main() {
                                     let _ = proxy_clone.send_event(AppEvent::AcpReconnect(sid, gen));
                                 });
                             }
-                            Some(Decision::MaxExceeded) => {
+                            Some(Decision::Stopped) => {
                                 let _ = sidebar_wv.evaluate_script(&format!(
                                     "window.__setSessionStatus && window.__setSessionStatus({sid},'error')"
                                 ));
@@ -6349,6 +6451,43 @@ fn main() {
                                     "window.__setThinking && window.__setThinking({sid},true,0)"
                                 ));
                             }
+                        }
+                    }
+                    agent::AgentEvent::OAuth { id, server, host, via, status } => {
+                        let Some(status) = OAuthStatus::from_event(&status) else { continue };
+                        let ws = workspace_manager.at_mut(ws_idx);
+                        let Some(s) = ws.acp_sessions.iter_mut().find(|s| s.id == sid) else { continue };
+                        let is_new = if let Some(card) = s.oauth_cards.iter_mut().find(|card| card.id == id) {
+                            // Rebind can repeat pending frames. Don't roll back a queued
+                            // click or revive a finished attempt, except when Octomind
+                            // replaces our provisional expiry with its result.
+                            let confirms_expiry = card.status == OAuthStatus::LocalExpired && status.terminal();
+                            if (card.status.terminal() && !confirms_expiry) || card.status == status
+                                || (status == OAuthStatus::Pending && card.status != OAuthStatus::Suspended)
+                                || (status == OAuthStatus::Opening && card.status == OAuthStatus::Skipping)
+                            {
+                                continue;
+                            }
+                            card.status = status;
+                            false
+                        } else {
+                            // The broker only emits results with metadata for known flows.
+                            // A newer card may have pruned a provisional expiry.
+                            s.oauth_cards.retain(|card| !card.status.terminal());
+                            s.oauth_cards.push(OAuthCard { id, server, host, via, status });
+                            !status.terminal()
+                        };
+                        if on_screen {
+                            s.sync_oauth_cards(&sidebar_wv);
+                        }
+                        if is_new && (!sidebar_visible || !on_screen || ws.acp_active_session_id != sid) {
+                            notif_origin = Some((ws.id.clone(), sid));
+                            let _ = address_bar_wv.evaluate_script("window.__setBadge && window.__setBadge(true)");
+                            if !notification_visible {
+                                let _ = notification_wv.set_visible(true);
+                                notification_visible = true;
+                            }
+                            let _ = notification_wv.evaluate_script("window.__show && window.__show('The AI needs you to sign in')");
                         }
                     }
                     agent::AgentEvent::Elicitation { id, server, params } => {
@@ -8640,6 +8779,7 @@ fn main() {
                     effort: None,
                     stream_pos: None,
                     resume_turn: false,
+                    oauth_cards: Vec::new(),
                 });
                 workspace_manager.active_mut().acp_active_session_id = default_sid;
                 push_workspace_dot!();
@@ -10167,6 +10307,8 @@ fn main() {
                         } else {
                             // Channel dead — drop handle so reconnection can re-arm.
                             s.handle = None;
+                            s.suspend_oauth_cards();
+                            s.sync_oauth_cards(&sidebar_wv);
                             let _ = sidebar_wv.evaluate_script(&format!(
                                 "window.__setSessionStatus && window.__setSessionStatus({sid},'error')"
                             ));
@@ -10221,6 +10363,8 @@ fn main() {
                         s.retry_count = 0;
                         s.reconnect_gen += 1;
                         s.handle = None;
+                        s.suspend_oauth_cards();
+                        s.sync_oauth_cards(&sidebar_wv);
                         s.handle = agent::AgentHandle::connect(
                             agent::AgentSpec::chat(&tag, resume, &workspace_id, mcp_token.clone()),
                             make_wake(acp_proxy.clone()),
@@ -10276,6 +10420,8 @@ fn main() {
                     .ok();
                     // Switching agents discards the prior conversation context.
                     s.messages.clear();
+                    s.oauth_cards.clear();
+                    s.sync_oauth_cards(&sidebar_wv);
                     s.specialist_runs.clear();
                     s.agent_buf.clear();
                     s.tool_buf.clear();
@@ -10351,6 +10497,7 @@ fn main() {
                         effort: None,
                         stream_pos: None,
                         resume_turn: false,
+                        oauth_cards: Vec::new(),
                     });
                     workspace_manager.active_mut().acp_active_session_id = sid; // auto-switch to new session
                     let etitle = webview_utils::escape_js_template(&title);
@@ -11011,6 +11158,22 @@ fn main() {
             // ── ACP wake — no-op, just wakes the loop so ACP poll runs ──
             Event::UserEvent(AppEvent::AcpWake) => {}
 
+            Event::UserEvent(AppEvent::OAuthAction { sid, id, open }) => {
+                let Some(ws_idx) = workspace_manager.index_of_session(sid) else { return };
+                let on_screen = ws_idx == workspace_manager.active_index();
+                let Some(s) = workspace_manager.at_mut(ws_idx).acp_sessions.iter_mut().find(|s| s.id == sid) else { return };
+                let Some(card) = s.oauth_cards.iter_mut().find(|card| card.id == id) else { return };
+                if card.status.actionable() {
+                    card.status = if s.handle.as_ref().is_some_and(|h| h.oauth_action(id, open)) {
+                        if open { OAuthStatus::Launching } else { OAuthStatus::Skipping }
+                    } else {
+                        OAuthStatus::Suspended
+                    };
+                }
+                if on_screen {
+                    s.sync_oauth_cards(&sidebar_wv);
+                }
+            }
             // ── A2UI button click ───────────────────────────────────────────
             // Completes the `render_ui` call blocked on this surface. When
             // nothing is waiting — the agent sent a fire-and-forget update,
@@ -15408,6 +15571,7 @@ mod injected_turn_tests {
 			effort: None,
 			stream_pos: None,
 			resume_turn: false,
+			oauth_cards: Vec::new(),
 		}
 	}
 
@@ -15510,6 +15674,7 @@ mod a2ui_tests {
 			effort: None,
 			stream_pos: None,
 			resume_turn: false,
+			oauth_cards: Vec::new(),
 		}
 	}
 
