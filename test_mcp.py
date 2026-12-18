@@ -1441,7 +1441,7 @@ def address_bar_navigation_keeps_selected_tab_and_history():
             script = """
             on run argv
                 tell application "System Events"
-                    if name of first application process whose frontmost is true is not "octoweb" then
+                    if (name of first application process whose frontmost is true) is not "octoweb" then
                         error "Octoweb must be frontmost"
                     end if
                     keystroke "e" using command down

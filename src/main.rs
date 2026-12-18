@@ -9444,7 +9444,6 @@ fn main() {
                     if url == "about:blank" {
                         error_page_tabs.remove(&active_wv_id);
                     }
-                    update_address_bar_url!(url);
                     start_navigation_progress!();
                     return;
                 }
