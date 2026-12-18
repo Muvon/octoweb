@@ -456,22 +456,24 @@ pub fn html(keybindings_json: &str) -> String {
       <button class="tab" id="tab-cal" type="button" role="tab">Calendar <span class="pane-key" data-action="calendar" aria-hidden="true"><i></i><b></b></span></button>
     </div>
     <span class="spacer"></span>
-    <button class="icon-btn" id="brief-btn" type="button" title="Daily brief (AI)" aria-label="Daily brief" hidden>
-      <svg viewBox="0 0 14 14" fill="none"><path d="M7 1.5l1.3 3.2 3.2 1.3-3.2 1.3L7 10.5 5.7 7.3 2.5 6l3.2-1.3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="compose-btn" type="button" title="Compose (c)" aria-label="Compose">
-      <svg viewBox="0 0 14 14" fill="none"><path d="M11.5 7.5V11a1.5 1.5 0 01-1.5 1.5H3A1.5 1.5 0 011.5 11V4A1.5 1.5 0 013 2.5h3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M10.6 1.6l1.8 1.8L7.2 8.6 5 9.1l.5-2.2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="help-btn" type="button" title="Keyboard (?)" aria-label="Keyboard shortcuts">
-      <svg viewBox="0 0 14 14" fill="none"><rect x="1.5" y="3.5" width="11" height="7" rx="1.5" stroke="currentColor" stroke-width="1.1"/><path d="M4 6h.01M6 6h.01M8 6h.01M10 6h.01M4.5 8.2h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
-    </button>
-    <button class="icon-btn" id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle mail fullscreen">
-      <svg class="ic-enter" viewBox="0 0 14 14" fill="none"><path d="M2 5.5V2h3.5M12 5.5V2H8.5M2 8.5V12h3.5M12 8.5V12H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <svg class="ic-exit" viewBox="0 0 14 14" fill="none" style="display:none"><path d="M5.5 2v3.5H2M8.5 2v3.5H12M5.5 12V8.5H2M8.5 12V8.5H12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="close-btn" type="button" title="Hide" aria-label="Hide mail">
-      <svg viewBox="0 0 8 8" fill="none" style="width:8px;height:8px"><path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    </button>
+    <div class="pane-controls">
+      <button class="icon-btn" id="brief-btn" type="button" title="Daily brief (AI)" aria-label="Daily brief" hidden>
+        <svg viewBox="0 0 14 14" fill="none"><path d="M7 1.5l1.3 3.2 3.2 1.3-3.2 1.3L7 10.5 5.7 7.3 2.5 6l3.2-1.3z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="compose-btn" type="button" title="Compose (c)" aria-label="Compose">
+        <svg viewBox="0 0 14 14" fill="none"><path d="M11.5 7.5V11a1.5 1.5 0 01-1.5 1.5H3A1.5 1.5 0 011.5 11V4A1.5 1.5 0 013 2.5h3.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><path d="M10.6 1.6l1.8 1.8L7.2 8.6 5 9.1l.5-2.2z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="help-btn" type="button" title="Keyboard (?)" aria-label="Keyboard shortcuts">
+        <svg viewBox="0 0 14 14" fill="none"><rect x="1.5" y="3.5" width="11" height="7" rx="1.5" stroke="currentColor" stroke-width="1.1"/><path d="M4 6h.01M6 6h.01M8 6h.01M10 6h.01M4.5 8.2h5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+      </button>
+      <button class="icon-btn" id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle mail fullscreen">
+        <svg class="ic-enter" viewBox="0 0 14 14" fill="none"><path d="M2 5.5V2h3.5M12 5.5V2H8.5M2 8.5V12h3.5M12 8.5V12H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="ic-exit" viewBox="0 0 14 14" fill="none" style="display:none"><path d="M5.5 2v3.5H2M8.5 2v3.5H12M5.5 12V8.5H2M8.5 12V8.5H12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="close-btn" type="button" title="Hide" aria-label="Hide mail">
+        <svg viewBox="0 0 8 8" fill="none" style="width:8px;height:8px"><path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+    </div>
   </div>
   <div id="banner"></div>
   <div id="body">

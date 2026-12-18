@@ -186,15 +186,26 @@ extern "C-unwind" fn window_frame(
 /// The pane tabs' shortcuts (Notes, Mail, Calendar), shown after their names
 /// and in their tooltips, shared by the three pages. The pane is narrow and
 /// badges and buttons come and go, so the header is measured: the whole
-/// shortcut when it fits, else its last key, else none. Styled by
-/// `.pane-key` in `theme.rs`.
+/// shortcut when it fits, else its last key, else none. If the tabs and
+/// controls still do not fit together, give each group its own row.
 pub const PANE_KEYS_JS: &str = r#"
   const paneBar = document.getElementById('bar');
+  const paneTabs = paneBar.querySelector('.seg');
+  // The close button marks the controls' true edge even if their wrapper shrinks.
+  const paneLastControl = paneBar.querySelector('#close-btn');
+  function paneItemFits(item) {
+    const right = paneBar.getBoundingClientRect().right - parseFloat(getComputedStyle(paneBar).paddingRight);
+    return item.getBoundingClientRect().right <= right;
+  }
   function fitPaneKeys() {
+    paneBar.removeAttribute('data-stacked');
     for (const level of ['full', 'short', 'none']) {
       paneBar.setAttribute('data-keys', level);
-      if (paneBar.scrollWidth <= paneBar.clientWidth) return;
+      if (paneItemFits(paneLastControl)) return;
     }
+    paneBar.setAttribute('data-stacked', '');
+    paneBar.setAttribute('data-keys', 'short');
+    if (!paneItemFits(paneTabs)) paneBar.setAttribute('data-keys', 'none');
   }
   function paneKeys(actions) {
     document.querySelectorAll('.pane-key').forEach(function(el) {
@@ -1238,21 +1249,34 @@ mod tests {
 	fn pane_tabs_show_as_much_of_their_shortcut_as_fits() {
 		use super::PANE_KEYS_JS;
 		let source = format!(
-			"const need = {{ full: 330, short: 270, none: 230 }};
+			"const tabWidth = {{ full: 230, short: 170, none: 130 }};
 			const part = () => ({{ textContent: '' }});
 			const i = part(), b = part(), tab = {{ firstChild: {{ textContent: 'Mail ' }} }};
 			const key = {{ getAttribute: () => 'inbox', querySelector: s => s === 'i' ? i : b, parentNode: tab }};
-			let level = '';
+			let level = '', stacked = false, width = 0, controlsWidth = 100;
+			const rect = right => ({{ getBoundingClientRect: () => ({{ right: right() }}) }});
+			const tabs = rect(() => tabWidth[level]);
+			const controls = rect(() => tabWidth[level] + controlsWidth);
 			const bar = {{
-				clientWidth: 0,
-				get scrollWidth() {{ return need[level]; }},
-				setAttribute: (_, v) => {{ level = v; }},
+				...rect(() => width),
+				querySelector: s => ({{ '.seg': tabs, '#close-btn': controls }})[s],
+				setAttribute: (attr, v) => {{ if (attr === 'data-keys') level = v; else stacked = true; }},
+				removeAttribute: () => {{ stacked = false; }},
 			}};
+			const getComputedStyle = () => ({{ paddingRight: '6px' }});
 			const document = {{ getElementById: () => bar, querySelectorAll: () => [key] }};
-			class ResizeObserver {{ observe() {{}} }}
-			class MutationObserver {{ observe() {{}} }}
+			let resize, mutate;
+			class ResizeObserver {{ constructor(cb) {{ resize = cb; }} observe() {{}} }}
+			class MutationObserver {{ constructor(cb) {{ mutate = cb; }} observe() {{}} }}
 			{PANE_KEYS_JS}
-			const levels = [330, 329, 270, 269, 100].map(w => {{ bar.clientWidth = w; fitPaneKeys(); return level; }});
+			const mode = () => [level, stacked];
+			const levels = [336, 335, 276, 275, 236, 235, 175, 336].map(w => {{ width = w; resize(); return mode(); }});
+			controlsWidth = 170;
+			mutate();
+			levels.push(mode());
+			controlsWidth = 100;
+			mutate();
+			levels.push(mode());
 			paneKeys([{{ id: 'inbox', keys: ['⌘', '⇧', 'I'] }}]);
 			const bound = [key.hidden, i.textContent, b.textContent, tab.title];
 			paneKeys([{{ id: 'inbox', keys: [] }}]);
@@ -1266,7 +1290,18 @@ mod tests {
 		assert_eq!(
 			got,
 			serde_json::json!([
-				["full", "short", "short", "none", "none"],
+				[
+					["full", false],
+					["short", false],
+					["short", false],
+					["none", false],
+					["none", false],
+					["short", true],
+					["none", true],
+					["full", false],
+					["none", false],
+					["full", false]
+				],
 				[false, "⌘⇧", "I", "Mail (⌘⇧I)"],
 				[true, "Mail"]
 			])

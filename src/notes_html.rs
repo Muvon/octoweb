@@ -189,6 +189,7 @@ pub fn html(keybindings_json: &str) -> String {
   .tab.active { background: var(--card); color: var(--label); box-shadow: 0 0 0 0.5px var(--hairline), 0 1px 3px rgba(0, 0, 0, 0.08); }
   .badge { min-width: 16px; padding: 0 5px; box-sizing: border-box; border-radius: var(--r-capsule); background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; }
   .badge:empty { display: none; }
+  #bar > .pane-controls { flex: 1; min-width: 0; }
   #space { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #reveal-btn, #fullscreen-btn, #close-btn {
     flex-shrink: 0;
@@ -314,28 +315,30 @@ pub fn html(keybindings_json: &str) -> String {
       <button class="tab" id="tab-mail" type="button" role="tab">Mail <span class="pane-key" data-action="inbox" aria-hidden="true"><i></i><b></b></span><span class="badge" id="unread"></span></button>
       <button class="tab" id="tab-cal" type="button" role="tab">Calendar <span class="pane-key" data-action="calendar" aria-hidden="true"><i></i><b></b></span></button>
     </div>
-    <span id="space"></span>
-    <button id="reveal-btn" type="button" title="Show file in Finder" aria-label="Show notes file in Finder">
-      <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
-        <path d="M1.5 3.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"
-              stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
-      </svg>
-    </button>
-    <button id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle notes fullscreen">
-      <svg class="ic-enter" width="10" height="10" viewBox="0 0 10 10" fill="none">
-        <path d="M1 4V1h3M9 4V1H6M1 6v3h3M9 6v3H6"
-              stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-      <svg class="ic-exit" width="10" height="10" viewBox="0 0 10 10" fill="none" style="display:none">
-        <path d="M4 1v3H1M6 1v3h3M4 9V6H1M6 9V6h3"
-              stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-    </button>
-    <button id="close-btn" type="button" title="Hide notes" aria-label="Hide notes">
-      <svg width="8" height="8" viewBox="0 0 8 8" fill="none">
-        <path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-      </svg>
-    </button>
+    <div class="pane-controls">
+      <span id="space"></span>
+      <button id="reveal-btn" type="button" title="Show file in Finder" aria-label="Show notes file in Finder">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+          <path d="M1.5 3.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"
+                stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle notes fullscreen">
+        <svg class="ic-enter" width="10" height="10" viewBox="0 0 10 10" fill="none">
+          <path d="M1 4V1h3M9 4V1H6M1 6v3h3M9 6v3H6"
+                stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <svg class="ic-exit" width="10" height="10" viewBox="0 0 10 10" fill="none" style="display:none">
+          <path d="M4 1v3H1M6 1v3h3M4 9V6H1M6 9V6h3"
+                stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <button id="close-btn" type="button" title="Hide notes" aria-label="Hide notes">
+        <svg width="8" height="8" viewBox="0 0 8 8" fill="none">
+          <path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
   </div>
   <div id="scroll">
     <div id="tasks">

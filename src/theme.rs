@@ -184,9 +184,19 @@ pub const CSS: &str = r#"
      whole, its last key only, or none, as the header has room. */
   .pane-key { color: var(--label-3); font-size: 11px; font-weight: 400; letter-spacing: 0.2px; }
   .pane-key i, .pane-key b { font: inherit; }
-  #bar[data-keys="full"] .seg, #bar[data-keys="short"] .seg { flex-shrink: 0; }
-  #bar[data-keys="short"] { gap: 2px; }
-  #bar[data-keys="short"] .tab { padding: 0 5px; gap: 4px; }
+  #bar > .seg, #bar > .pane-controls { flex: none; }
+  #bar > .pane-controls { display: flex; align-items: center; gap: inherit; }
+  #bar:is([data-keys="short"], [data-keys="none"]) { gap: 2px; padding-inline: 6px; }
+  #bar:is([data-keys="short"], [data-keys="none"]) > .spacer { display: none; }
+  #bar:is([data-keys="short"], [data-keys="none"]) > .pane-controls { margin-inline-start: auto; }
+  #bar:is([data-keys="short"], [data-keys="none"]) .tab { padding: 0 4px; gap: 3px; }
+  /* Keep the switcher and the controls intact when they need separate rows. */
+  #bar[data-stacked] { flex-wrap: wrap; height: auto; padding-block: 4px; }
+  #bar[data-stacked] > .pane-controls { flex-basis: 100%; justify-content: flex-end; }
+  /* Large badge counts can outgrow even the tabs' own row. */
+  #bar[data-stacked][data-keys="none"] > .seg { box-sizing: border-box; max-width: 100%; overflow-x: auto; }
+  #bar[data-stacked][data-keys="none"] .tab { padding-inline: 2px; }
+  #bar[data-stacked][data-keys="none"] .tab:focus-visible { outline-offset: -2px; }
   /* Monospaced, for its serifs: a plain I alone reads as a divider. */
   #bar[data-keys="short"] .pane-key b { font: 10px var(--font-mono); }
   #bar[data-keys="short"] .pane-key i, #bar[data-keys="none"] .pane-key { display: none; }

@@ -33,14 +33,14 @@ pub fn html(keybindings_json: &str) -> String {
 /*@@THEME@@*/
   html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: var(--canvas); -webkit-font-smoothing: antialiased; font-family: var(--font-text); font-size: 13px; color: var(--label); }
   button, input, select, textarea { font: inherit; color: inherit; }
-  #panel { position: fixed; inset: 0; display: flex; flex-direction: column; box-shadow: inset 0.5px 0 0 var(--hairline); }
+  #panel { position: fixed; inset: 0; display: grid; grid-template: "bar" auto "content" minmax(0, 1fr) / minmax(0, 1fr); box-shadow: inset 0.5px 0 0 var(--hairline); }
   #resize-handle { position: fixed; top: 0; bottom: 0; left: 0; width: 6px; z-index: 30; cursor: col-resize; touch-action: none; }
   #resize-handle::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 2px; background: var(--accent); opacity: 0; }
   #resize-handle:hover::after, #resize-handle.active::after { opacity: 1; }
   #panel.fullscreen #resize-handle { display: none; }
   body.resizing, body.resizing * { cursor: col-resize !important; }
 
-  #bar { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 10px; box-shadow: 0 0.5px 0 var(--hairline); font-size: var(--fs-caption); color: var(--label-2); -webkit-user-select: none; user-select: none; }
+  #bar { grid-area: bar; display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 10px; box-shadow: 0 0.5px 0 var(--hairline); font-size: var(--fs-caption); color: var(--label-2); -webkit-user-select: none; user-select: none; }
   .seg { display: flex; gap: 2px; padding: 2px; border-radius: var(--r-capsule); background: var(--fill); }
   .tab { border: none; background: transparent; height: 18px; padding: 0 10px; border-radius: var(--r-capsule); color: var(--label-2); font-size: 13px; font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 5px; transition: background var(--t-fast), color var(--t-fast); }
   .tab:hover { color: var(--label); }
@@ -72,7 +72,8 @@ pub fn html(keybindings_json: &str) -> String {
   a, .link { color: var(--accent); text-decoration: none; cursor: pointer; }
   a:hover, .link:hover { text-decoration: underline; }
 
-  #main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+  #main, #sheet, #pop { grid-area: content; }
+  #main { min-height: 0; display: flex; flex-direction: column; }
   #next:empty { display: none; }
   .next { margin: 10px 10px 0; padding: 10px 12px; border-radius: var(--r-card); background: var(--card); box-shadow: 0 0 0 0.5px var(--hairline), 0 1px 3px rgba(0,0,0,0.06); display: flex; align-items: center; gap: 10px; cursor: pointer; }
   .next .bar { width: 4px; align-self: stretch; border-radius: 2px; flex-shrink: 0; }
@@ -172,7 +173,7 @@ pub fn html(keybindings_json: &str) -> String {
   .g-now::before { content: ""; position: absolute; left: -4px; top: -4.5px; width: 7px; height: 7px; border-radius: 50%; background: var(--err); }
 
   /* Sheets: details and the form, over the list */
-  #sheet { position: absolute; left: 0; right: 0; bottom: 0; top: 32px; background: var(--canvas); z-index: 10; display: none; flex-direction: column; }
+  #sheet { position: absolute; inset: 0; background: var(--canvas); z-index: 10; display: none; flex-direction: column; }
   #sheet.open { display: flex; animation: rise 0.18s var(--ease) both; }
   @keyframes rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
   .sh-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 8px 10px; box-shadow: 0 0.5px 0 var(--hairline); }
@@ -209,7 +210,7 @@ pub fn html(keybindings_json: &str) -> String {
   .form .err { color: var(--err); font-size: 12px; min-height: 16px; margin-top: 4px; }
   .form .note { color: var(--label-3); font-size: 11.5px; margin-top: 3px; }
 
-  #pop { position: absolute; top: 34px; right: 8px; width: 290px; max-height: 70%; overflow-y: auto; z-index: 20; display: none; padding: 8px; background: var(--glass); border-radius: var(--r-card); box-shadow: var(--shadow-float); }
+  #pop { position: absolute; top: 2px; right: 8px; width: 290px; max-width: calc(100% - 32px); max-height: 70%; overflow-y: auto; z-index: 20; display: none; padding: 8px; background: var(--glass); border-radius: var(--r-card); box-shadow: var(--shadow-float); }
   #pop.open { display: block; }
   #pop .acct { font-size: 11px; font-weight: 600; color: var(--label-2); padding: 8px 6px 3px; display: flex; gap: 6px; align-items: center; }
   #pop .acct .state { font-weight: 500; color: var(--label-3); flex: 1; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -221,7 +222,7 @@ pub fn html(keybindings_json: &str) -> String {
   #pop .foot.sub input { flex: 1 1 auto; min-width: 0; border: none; border-radius: var(--r-ctl); background: var(--fill); padding: 0 8px; height: 24px; outline: none; font-size: 12px; }
   #pop .foot.sub input:focus { background: var(--card); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 45%, transparent); }
   #pop .foot + .foot { border-top: none; margin-top: 0; }
-  body.dropping #panel::after { content: "Drop the .ics file to import its events"; position: fixed; inset: 40px 12px 12px; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: var(--r-card); background: color-mix(in srgb, var(--accent) 8%, var(--canvas)); color: var(--accent); font-weight: 600; z-index: 40; pointer-events: none; }
+  body.dropping #panel::after { content: "Drop the .ics file to import its events"; position: absolute; grid-area: content; inset: 8px 12px 12px; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: var(--r-card); background: color-mix(in srgb, var(--accent) 8%, var(--canvas)); color: var(--accent); font-weight: 600; z-index: 40; pointer-events: none; }
   .imp-list { margin: 10px 0; padding: 0; list-style: none; }
   .imp-list li { padding: 5px 0; border-bottom: 0.5px solid var(--hairline); font-size: 12.5px; display: flex; gap: 8px; }
   .imp-list .w { color: var(--label-2); flex-shrink: 0; width: 120px; }
@@ -240,22 +241,24 @@ pub fn html(keybindings_json: &str) -> String {
       <button class="tab active" id="tab-cal" type="button" role="tab" aria-selected="true">Calendar <span class="pane-key" data-action="calendar" aria-hidden="true"><i></i><b></b></span></button>
     </div>
     <span class="spacer"></span>
-    <button class="icon-btn" id="share-btn" type="button" title="Copy my free times (s)" aria-label="Copy availability">
-      <svg viewBox="0 0 14 14" fill="none"><rect x="2" y="3" width="10" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><path d="M2 6h10M5 1.5v3M9 1.5v3M5 8.8l1.4 1.3L9.2 7.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="sync-btn" type="button" title="Sync now (r)" aria-label="Sync now">
-      <svg viewBox="0 0 14 14" fill="none"><path d="M12 7a5 5 0 01-8.6 3.5M2 7a5 5 0 018.6-3.5M10.6 1.2v2.3H8.3M3.4 12.8v-2.3h2.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="cals-btn" type="button" title="Calendars" aria-label="Calendars" aria-haspopup="true">
-      <svg viewBox="0 0 14 14" fill="none"><path d="M2 3.5h10M2 7h10M2 10.5h10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="4.5" cy="3.5" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/><circle cx="9.5" cy="7" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/><circle cx="6" cy="10.5" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/></svg>
-    </button>
-    <button class="icon-btn" id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle calendar fullscreen">
-      <svg class="ic-enter" viewBox="0 0 14 14" fill="none"><path d="M2 5.5V2h3.5M12 5.5V2H8.5M2 8.5V12h3.5M12 8.5V12H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      <svg class="ic-exit" viewBox="0 0 14 14" fill="none" style="display:none"><path d="M5.5 2v3.5H2M8.5 2v3.5H12M5.5 12V8.5H2M8.5 12V8.5H12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    </button>
-    <button class="icon-btn" id="close-btn" type="button" title="Hide" aria-label="Hide calendar">
-      <svg viewBox="0 0 8 8" fill="none" style="width:8px;height:8px"><path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-    </button>
+    <div class="pane-controls">
+      <button class="icon-btn" id="share-btn" type="button" title="Copy my free times (s)" aria-label="Copy availability">
+        <svg viewBox="0 0 14 14" fill="none"><rect x="2" y="3" width="10" height="9" rx="1.5" stroke="currentColor" stroke-width="1.2"/><path d="M2 6h10M5 1.5v3M9 1.5v3M5 8.8l1.4 1.3L9.2 7.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="sync-btn" type="button" title="Sync now (r)" aria-label="Sync now">
+        <svg viewBox="0 0 14 14" fill="none"><path d="M12 7a5 5 0 01-8.6 3.5M2 7a5 5 0 018.6-3.5M10.6 1.2v2.3H8.3M3.4 12.8v-2.3h2.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="cals-btn" type="button" title="Calendars" aria-label="Calendars" aria-haspopup="true">
+        <svg viewBox="0 0 14 14" fill="none"><path d="M2 3.5h10M2 7h10M2 10.5h10" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/><circle cx="4.5" cy="3.5" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/><circle cx="9.5" cy="7" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/><circle cx="6" cy="10.5" r="1.3" fill="var(--canvas)" stroke="currentColor" stroke-width="1.1"/></svg>
+      </button>
+      <button class="icon-btn" id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle calendar fullscreen">
+        <svg class="ic-enter" viewBox="0 0 14 14" fill="none"><path d="M2 5.5V2h3.5M12 5.5V2H8.5M2 8.5V12h3.5M12 8.5V12H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="ic-exit" viewBox="0 0 14 14" fill="none" style="display:none"><path d="M5.5 2v3.5H2M8.5 2v3.5H12M5.5 12V8.5H2M8.5 12V8.5H12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="close-btn" type="button" title="Hide" aria-label="Hide calendar">
+        <svg viewBox="0 0 8 8" fill="none" style="width:8px;height:8px"><path d="M1 1L7 7M7 1L1 7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      </button>
+    </div>
   </div>
   <div id="main">
     <div id="banner"></div>
