@@ -19,7 +19,7 @@ tab afterwards.
 Usage:
     python3 test_mcp.py                    # run everything
     python3 test_mcp.py --filter nav       # run tests whose name contains "nav"
-    python3 test_mcp.py --foreground       # include caret ownership tests with the browser frontmost
+    python3 test_mcp.py --foreground       # include keyboard tests (Octoweb frontmost; macOS System Events permission)
     python3 test_mcp.py --list             # list test names
     python3 test_mcp.py --mcp-url URL      # non-default MCP endpoint
 
@@ -32,6 +32,7 @@ import html
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1429,6 +1430,47 @@ def background_field_keeps_foreground_caret():
                    "formerly parked tab could not take focus when selected")
 
 
+def address_bar_navigation_keeps_selected_tab_and_history():
+    """Requires macOS System Events keystroke permission and a frontmost Octoweb."""
+    first = fixture_url("basic.html")
+    second = fixture_url("textarea.html")
+    with fixture_tab("basic.html") as tab:
+        tool_text("browser_switch_tab", {"tab_id": tab})
+        before = {entry["id"] for entry in get_tabs()}
+        try:
+            script = """
+            on run argv
+                tell application "System Events"
+                    if name of first application process whose frontmost is true is not "octoweb" then
+                        error "Octoweb must be frontmost"
+                    end if
+                    keystroke "e" using command down
+                    delay 0.3
+                    keystroke "a" using command down
+                    keystroke (item 1 of argv)
+                    key code 36
+                end tell
+            end run
+            """
+            subprocess.run(["osascript", "-e", script, second], check=True, timeout=10)
+            tabs = poll(get_tabs, lambda rows: any(row["url"] == second for row in rows))
+            expect({entry["id"] for entry in tabs} == before, "address bar edit changed the tab set")
+            selected = tab_entry(tabs, tab)
+            expect(selected and selected["is_active"] and selected["url"] == second,
+                   f"edited URL did not land in the selected tab: {selected}")
+            tool_text("browser_go_back", {"tab_id": tab})
+            landing = exec_js(tab, "location.href")
+            expect(landing == first, f"Back did not reach the previous page: {landing}")
+        finally:
+            # Clean up the extra fixture tab when run against a build with the bug.
+            for entry in get_tabs():
+                if entry["id"] not in before and entry["url"] == second:
+                    close_tab(entry["id"])
+
+
+FOREGROUND_TESTS = [background_field_keeps_foreground_caret, address_bar_navigation_keeps_selected_tab_and_history]
+
+
 @test
 def trusted_click():
     """Native click: the page sees isTrusted=true and the effect line names the new text."""
@@ -2061,13 +2103,13 @@ def main():
     MCP_URL = args.mcp_url
 
     if args.list:
-        for fn in TESTS + EXTENSION_TESTS + [background_field_keeps_foreground_caret]:
+        for fn in TESTS + EXTENSION_TESTS + FOREGROUND_TESTS:
             print(fn.__name__)
         return 0
 
     pool = TESTS + (EXTENSION_TESTS if args.extensions else [])
     if args.foreground:
-        pool = pool + [background_field_keeps_foreground_caret]
+        pool = pool + FOREGROUND_TESTS
     selected = [fn for fn in pool if args.filter in fn.__name__]
     if not selected:
         print(f"no tests match filter {args.filter!r}")

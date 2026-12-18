@@ -116,6 +116,7 @@ enum AppEvent {
 	BrowserUrlChanged(usize, String),      // (tab_id, url)
 	FaviconFetched(usize, String, String), // (tab_id, domain, data_uri)
 	NavigateTo(String, bool),              // (url, isolated) — isolated opens an incognito tab
+	NavigateAddressBar(String),           // URL or search query for the selected tab
 	OpenAppLink(String),                   // (url) for another app — magnet: asks first
 	PushAddressHistory,                    // address bar requested history snapshot for URL autocomplete
 	UrlEditExpand(bool),                   // address bar entered/left edit mode — grow the bar webview so the
@@ -2433,7 +2434,7 @@ fn main() {
 						Some("navigate") => {
 							// Submitted URL/query from the address bar edit field.
 							if let Some(url) = v["url"].as_str() {
-								let _ = p.send_event(AppEvent::NavigateTo(url.to_string(), false));
+								let _ = p.send_event(AppEvent::NavigateAddressBar(url.to_string()));
 							}
 						}
 						Some("ext_action") => {
@@ -9391,22 +9392,64 @@ fn main() {
                 }
             }
 
-            // ── Navigate: new tab with its own WebView ────────────────────
-            Event::UserEvent(AppEvent::NavigateTo(raw, isolated)) => {
+            // ── Navigate: address bar edits in place; palette opens a tab ──
+            Event::UserEvent(
+                ref navigation @ (AppEvent::NavigateTo(ref raw, _) | AppEvent::NavigateAddressBar(ref raw)),
+            ) => {
                 overlay_visible = false;
                 overlay_hotkey_visible.store(false, Ordering::Relaxed);
-                if is_webcal(&raw) {
-                    let _ = proxy.send_event(AppEvent::CalendarSubscribeLink(raw));
+                let in_place = matches!(navigation, AppEvent::NavigateAddressBar(_));
+                if is_webcal(raw) {
+                    let _ = proxy.send_event(AppEvent::CalendarSubscribeLink(raw.clone()));
                     return;
                 }
                 // External scheme (tg://, figma://, mailto:, etc.) → hand off to macOS
-                if url::is_external_scheme(&raw) {
-                    let _ = proxy.send_event(AppEvent::OpenAppLink(raw));
+                if url::is_external_scheme(raw) {
+                    let _ = proxy.send_event(AppEvent::OpenAppLink(raw.clone()));
                     browser_win.set_focus();
                     return;
                 }
-                let url = url::resolve_url(&raw, &search_engine);
-                let tab_id = if isolated {
+                let url = url::resolve_url(raw, &search_engine);
+                macro_rules! start_navigation_progress {
+                    () => {
+                        // didCommitNavigation fires after the server responds.
+                        if url != "about:blank" {
+                            progress_hide_at = None;
+                            let _ = progress_wv.evaluate_script("window.__start && window.__start()");
+                            if !progress_visible {
+                                let _ = progress_wv.set_visible(true);
+                                progress_visible = true;
+                            }
+                        }
+                    };
+                }
+
+                if in_place {
+                    // The bar tracks the selected tab, not the old page still
+                    // visible during a pending swap. Keep the selected view and
+                    // let its normal navigation callbacks finish the swap.
+                    let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) else {
+                        tracing::warn!(tab_id = active_wv_id, "address bar navigation has no selected WebView");
+                        return;
+                    };
+                    if pending_swap.is_none() {
+                        focus_active_webview!();
+                    }
+                    if let Err(error) = wv.load_url(&url) {
+                        tracing::warn!(tab_id = active_wv_id, %error, "address bar navigation failed to start");
+                        return;
+                    }
+                    // An in-flight snapshot must not load its saved URL over this one.
+                    deferred_nav.remove(&active_wv_id);
+                    if url == "about:blank" {
+                        error_page_tabs.remove(&active_wv_id);
+                    }
+                    update_address_bar_url!(url);
+                    start_navigation_progress!();
+                    return;
+                }
+
+                let tab_id = if matches!(navigation, AppEvent::NavigateTo(_, true)) {
                     workspace_manager.active().tabs.lock().unwrap().open_incognito(url.clone())
                 } else {
                     workspace_manager.active().tabs.lock().unwrap().open(url.clone())
@@ -9446,16 +9489,7 @@ fn main() {
                 macos::mru_push(&mut workspace_manager.active_mut().mru, visible_id);
                 macos::mru_push(&mut workspace_manager.active_mut().mru, tab_id);
                 browser_win.set_focus();
-                // Show progress bar immediately — PageLoadStarted fires on didCommitNavigation
-                // (after server responds), so we'd miss the DNS/TCP/request phase entirely.
-                if url != "about:blank" {
-                    progress_hide_at = None;
-                    let _ = progress_wv.evaluate_script("window.__start && window.__start()");
-                    if !progress_visible {
-                        let _ = progress_wv.set_visible(true);
-                        progress_visible = true;
-                    }
-                }
+                start_navigation_progress!();
             }
 
             // ── Open in new tab: Cmd+click or target=_blank ───────────────
@@ -12802,7 +12836,7 @@ fn main() {
                     // stale on actual navigation — the replace will gracefully no-op
                     // when `window.__octoweb_edit` is gone — but the user's prompt
                     // input is preserved. Real dismissal still happens on user-driven
-                    // close (Esc/✕), tab switch, and `NavigateTo` from the address bar.
+                    // close (Esc/✕) and tab switch.
                     // Check if this is about:blank — skip progress bar for instant pages
                     let url = workspace_manager.active().tabs.lock().unwrap().tabs().iter()
                         .find(|t| t.id == tab_id)
@@ -12973,7 +13007,19 @@ fn main() {
                 // tabs keep the historical silence; the loading tab completes its
                 // deferred swap — visibility only, no error page, since the load
                 // wasn't a real failure.
-                if matches!(error.trim().parse::<i64>().ok(), Some(-999 | 204 | 102)) {
+                let code = error.trim().parse::<i64>().ok();
+                if matches!(code, Some(-999 | 204 | 102)) {
+                    // An address edit can replace a load on the same WebView.
+                    // A cancellation while its replacement is loading must
+                    // not show the pending tab or stop the replacement's progress.
+                    if code == Some(-999) && tab_id == active_wv_id
+                        && workspace_manager.active().webviews.get(&tab_id).is_some_and(|wv| {
+                            // SAFETY: This live WebView is queried on the main thread.
+                            unsafe { wv.webview().isLoading() }
+                        })
+                    {
+                        return;
+                    }
                     if let Some((_, new_id)) = pending_swap {
                         if tab_id == new_id {
                             commit_tab_visibility!(new_id);
