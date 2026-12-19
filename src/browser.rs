@@ -201,7 +201,15 @@ impl TabManager {
 		if incognito {
 			return false;
 		}
-		if let Some(entry) = self.history.iter_mut().rev().find(|e| e.url == url) {
+		// Match the way visits are deduplicated: a trailing slash does
+		// not make it a different history entry.
+		let key = url.trim_end_matches('/');
+		if let Some(entry) = self
+			.history
+			.iter_mut()
+			.rev()
+			.find(|e| e.url.trim_end_matches('/') == key)
+		{
 			entry.title = title;
 			true
 		} else {
@@ -618,5 +626,23 @@ mod tests {
 		// A full history takes nothing more.
 		assert_eq!(tm.import_history(vec![visited("https://late.example", 95)]), 0);
 		assert_eq!(tm.history().len(), 4);
+	}
+
+	#[test]
+	fn history_title_backfill_ignores_a_trailing_slash() {
+		let mut tm = TabManager::new(10);
+		let tab = tm.open("about:blank".into());
+		assert!(tm.update_url(tab, "https://a.example/".into()));
+		assert!(tm.update_title(tab, "First".into()));
+		// A revisit without the slash is the same history entry, so the
+		// new title must still land on it.
+		assert!(tm.update_url(tab, "https://a.example".into()));
+		assert_eq!(tm.history().len(), 1);
+		assert!(tm.update_title(tab, "Second".into()));
+		assert_eq!(tm.history()[0].title, "Second");
+		// And back the other way.
+		assert!(tm.update_url(tab, "https://a.example/".into()));
+		assert!(tm.update_title(tab, "Third".into()));
+		assert_eq!(tm.history()[0].title, "Third");
 	}
 }
