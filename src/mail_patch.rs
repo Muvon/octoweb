@@ -19,7 +19,8 @@
 //!   to what they do here and drops download, back, forward and reload.
 //! - **Keys.** A key typed while the message frame has focus never reaches the
 //!   page's handler; `frame_key` turns it into a `window.__mail.key` call, and
-//!   `frame_undo` turns ⌘Z into `window.__mail.undo`.
+//!   `frame_undo` turns ⌘Z into `window.__mail.undo`. ⌘A never reaches it
+//!   either, from the frame or not: `select_all` calls `window.__mail.selectAll`.
 //! - **Swipe.** A scroll-wheel monitor follows two-finger gestures by phase.
 //!   It owns the gesture — when it arms, the trackpad tick as it does, and
 //!   whether the release commits — while the page draws it and decides what
@@ -280,6 +281,14 @@ pub fn frame_undo() -> Option<String> {
 	FRAME_FOCUSED
 		.load(Ordering::SeqCst)
 		.then(|| "window.__mail && window.__mail.undo()".to_string())
+}
+
+/// The `window.__mail.selectAll()` call for ⌘A, or `None` while the message
+/// frame has focus: there it selects the message's text. wry's pane WebViews
+/// leave ⌘ chords to the menu bar first, so without this call the Edit menu's
+/// Select All highlights the pane's text and the page never sees the key.
+pub fn select_all() -> Option<String> {
+	(!FRAME_FOCUSED.load(Ordering::SeqCst)).then(|| "window.__mail && window.__mail.selectAll()".to_string())
 }
 
 /// The `window.__mail.key(…)` call for a key-down without ⌘/⌃/⌥ typed while

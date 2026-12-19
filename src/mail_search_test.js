@@ -201,6 +201,10 @@ function checkSelection(html) {
   assert.match(collapsed.list.innerHTML, /class="row group selected\b/);
   checkAction(collapsed, 'e', 'done', [second, third, first]);
 
+  const tapped = page(inbox([], [group]));
+  tapped.mail.selectAll();
+  assert.equal(count(tapped), '3 selected', 'Cmd+A sent by the key tap selects the list');
+
   const mixed = page({
     ...inbox([first], [group]),
     drafts: [{ key: 'new:1', account: 'acc', subject: 'Only a draft' }],

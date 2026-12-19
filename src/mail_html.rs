@@ -3006,6 +3006,14 @@ pub fn html(keybindings_json: &str) -> String {
     },
     // ⌘Z typed while the message frame has focus (see `mail_patch`).
     undo: function() { undoKey(); },
+    // ⌘A, which the menu bar takes before the page's keydown (see `mail_patch`).
+    // What the page's handler leaves alone selects text, as the menu would.
+    selectAll: function() {
+      let handled = false;
+      onKey({ key: 'a', metaKey: true, shiftKey: false, ctrlKey: false, altKey: false, repeat: false, isComposing: false,
+        target: document.activeElement, preventDefault: function() { handled = true; } });
+      if (!handled) document.execCommand('selectAll');
+    },
     swipe: onSwipe,
     mailto: function(href) {
       const [address, query] = href.slice(7).split('?');

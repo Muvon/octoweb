@@ -185,9 +185,10 @@ extern "C-unwind" fn window_frame(
 
 /// The pane tabs' shortcuts (Notes, Mail, Calendar), shown after their names
 /// and in their tooltips, shared by the three pages. The pane is narrow and
-/// badges and buttons come and go, so the header is measured: the whole
-/// shortcut when it fits, else its last key, else none. If the tabs and
-/// controls still do not fit together, give each group its own row.
+/// badges and buttons come and go, so the header is measured. A shortcut shows
+/// whole or not at all: its last key alone reads as a one-key shortcut. The
+/// tabs and controls take a row each before the shortcuts are dropped, and
+/// again if they still do not fit together.
 pub const PANE_KEYS_JS: &str = r#"
   const paneBar = document.getElementById('bar');
   const paneTabs = paneBar.querySelector('.seg');
@@ -198,14 +199,13 @@ pub const PANE_KEYS_JS: &str = r#"
     return item.getBoundingClientRect().right <= right;
   }
   function fitPaneKeys() {
-    paneBar.removeAttribute('data-stacked');
-    for (const level of ['full', 'short', 'none']) {
+    for (const level of ['full', 'none']) {
       paneBar.setAttribute('data-keys', level);
+      paneBar.removeAttribute('data-stacked');
       if (paneItemFits(paneLastControl)) return;
+      paneBar.setAttribute('data-stacked', '');
+      if (paneItemFits(paneTabs)) return;
     }
-    paneBar.setAttribute('data-stacked', '');
-    paneBar.setAttribute('data-keys', 'short');
-    if (!paneItemFits(paneTabs)) paneBar.setAttribute('data-keys', 'none');
   }
   function paneKeys(actions) {
     document.querySelectorAll('.pane-key').forEach(function(el) {
@@ -1249,7 +1249,7 @@ mod tests {
 	fn pane_tabs_show_as_much_of_their_shortcut_as_fits() {
 		use super::PANE_KEYS_JS;
 		let source = format!(
-			"const tabWidth = {{ full: 230, short: 170, none: 130 }};
+			"const tabWidth = {{ full: 230, none: 130 }};
 			const part = () => ({{ textContent: '' }});
 			const i = part(), b = part(), tab = {{ firstChild: {{ textContent: 'Mail ' }} }};
 			const key = {{ getAttribute: () => 'inbox', querySelector: s => s === 'i' ? i : b, parentNode: tab }};
@@ -1274,7 +1274,12 @@ mod tests {
 			controlsWidth = 170;
 			mutate();
 			levels.push(mode());
+			controlsWidth = 50;
+			width = 200;
+			mutate();
+			levels.push(mode());
 			controlsWidth = 100;
+			width = 336;
 			mutate();
 			levels.push(mode());
 			paneKeys([{{ id: 'inbox', keys: ['⌘', '⇧', 'I'] }}]);
@@ -1292,13 +1297,14 @@ mod tests {
 			serde_json::json!([
 				[
 					["full", false],
-					["short", false],
-					["short", false],
-					["none", false],
-					["none", false],
-					["short", true],
+					["full", true],
+					["full", true],
+					["full", true],
+					["full", true],
+					["none", true],
 					["none", true],
 					["full", false],
+					["full", true],
 					["none", false],
 					["full", false]
 				],
