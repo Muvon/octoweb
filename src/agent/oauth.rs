@@ -44,16 +44,10 @@ struct Flow {
 
 enum Phase {
 	Pending(String),
-	Opening(Launch),
+	Opening(String),
 	Answered(Answer),
 	LocalExpired,
 	Finished(&'static str),
-}
-
-#[derive(Clone)]
-struct Launch {
-	url: String,
-	generation: u64,
 }
 
 enum Answer {
@@ -119,7 +113,7 @@ impl Broker {
 				.route(CALLBACK, get(callback))
 				.route(
 					DONE,
-					get(|| async { page("Sign-in response received. You can return to Octoweb.") }),
+					get(|| async { page("Sign-in response received. You can close this tab.") }),
 				)
 				.with_state(broker);
 			if axum::serve(listener, app).await.is_err() {
@@ -148,16 +142,6 @@ impl Broker {
 	fn update<T>(&self, session: &str, id: &str, f: impl FnOnce(&mut Flow) -> T) -> Option<T> {
 		let mut sessions = self.sessions.lock().expect("OAuth sessions lock");
 		sessions.get_mut(session)?.get_mut(id).map(f)
-	}
-
-	fn launch_failed(&self, session: &str, id: &str, generation: u64) {
-		self.update(session, id, |flow| {
-			// A late error from an earlier launch cannot cancel a later Reopen.
-			let now = Instant::now();
-			if flow.expires > now && matches!(&flow.phase, Phase::Opening(launch) if launch.generation == generation) {
-				flow.answer(Answer::Error("server_error".into()), now);
-			}
-		});
 	}
 
 	fn accept(&self, state: &str, answer: Answer) -> bool {
@@ -326,7 +310,7 @@ impl Client {
 		}
 	}
 
-	fn begin_action(&self, id: &str, open: bool) -> Option<(AgentEvent, Option<Launch>)> {
+	fn begin_action(&self, id: &str, open: bool) -> Option<(AgentEvent, Option<String>)> {
 		if !matches!(self.seen.get(id), Some(Delivery::Waiting { .. })) {
 			return None;
 		}
@@ -336,38 +320,32 @@ impl Client {
 				if flow.expires <= now {
 					return None;
 				}
-				let launch = match (&mut flow.phase, open) {
+				let url = match (&mut flow.phase, open) {
 					(Phase::Pending(url), true) => {
-						let launch = Launch {
-							url: std::mem::take(url),
-							generation: 1,
-						};
-						flow.phase = Phase::Opening(launch.clone());
-						Some(launch)
+						let url = std::mem::take(url);
+						flow.phase = Phase::Opening(url.clone());
+						Some(url)
 					}
-					(Phase::Opening(launch), true) => {
-						launch.generation += 1;
-						Some(launch.clone())
-					}
+					// Reopen hands out the same URL: the callback accepts its state once.
+					(Phase::Opening(url), true) => Some(url.clone()),
 					(Phase::Pending(_) | Phase::Opening(_), false) => {
 						flow.answer(Answer::Error("access_denied".into()), now);
 						None
 					}
 					_ => return None,
 				};
-				Some((flow.event(id), launch))
+				Some((flow.event(id), url))
 			})
 			.flatten()
 	}
 
 	pub(super) fn action(&self, id: &str, open: bool, events: &Events) {
-		let Some((event, launch)) = self.begin_action(id, open) else {
+		let Some((event, url)) = self.begin_action(id, open) else {
 			return;
 		};
-		if let Some(Launch { url, generation }) = launch {
+		if let Some(url) = url {
 			events.send(event);
-			let (broker, session, id) = (self.broker, self.session.clone(), id.to_owned());
-			open_safari(&url, move || broker.launch_failed(&session, &id, generation));
+			events.send(AgentEvent::OAuthOpen { id: id.into(), url });
 		}
 	}
 
@@ -563,7 +541,7 @@ pub(super) mod tests {
 		(client, events, rx)
 	}
 
-	/// Advance the exact Open transition without launching Safari during a test.
+	/// Advance the exact Open transition; a reopen hands out the same URL.
 	pub(in crate::agent) fn test_open(session: &str, request: &Value) {
 		let mut client = Client::new(session).unwrap();
 		let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -575,14 +553,10 @@ pub(super) mod tests {
 		let id = request["id"].as_str().unwrap();
 		let (event, first) = client.begin_action(id, true).unwrap();
 		assert!(matches!(event, AgentEvent::OAuth { status, .. } if status == "opening"));
-		let first = first.unwrap();
-		assert_eq!(Some(first.url.as_str()), request["url"].as_str());
+		assert_eq!(first.as_deref(), request["url"].as_str());
 		let (event, reopened) = client.begin_action(id, true).unwrap();
 		assert!(matches!(event, AgentEvent::OAuth { status, .. } if status == "opening"));
-		let reopened = reopened.unwrap();
-		assert_eq!(first.url, reopened.url);
-		assert_ne!(first.generation, reopened.generation);
-		client.broker.launch_failed(session, id, first.generation);
+		assert_eq!(first, reopened);
 		assert!(client.poll(&events).is_empty());
 	}
 }
@@ -650,30 +624,4 @@ fn page(message: &'static str) -> impl IntoResponse {
 		[("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
 		message,
 	)
-}
-
-fn open_safari(raw: &str, failed: impl Fn() + Send + Sync + 'static) {
-	use objc2_app_kit::{NSWorkspace, NSWorkspaceOpenConfiguration};
-	use objc2_foundation::{NSArray, NSString, NSURL};
-
-	let workspace = NSWorkspace::sharedWorkspace();
-	let Some(app) = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str("com.apple.Safari")) else {
-		failed();
-		return;
-	};
-	let Some(url) = NSURL::URLWithString(&NSString::from_str(raw)) else {
-		failed();
-		return;
-	};
-	let completion = block2::RcBlock::new(move |_, error: *mut objc2_foundation::NSError| {
-		if !error.is_null() {
-			failed();
-		}
-	});
-	workspace.openURLs_withApplicationAtURL_configuration_completionHandler(
-		&NSArray::from_retained_slice(&[url]),
-		&app,
-		&NSWorkspaceOpenConfiguration::new(),
-		Some(&completion),
-	);
 }

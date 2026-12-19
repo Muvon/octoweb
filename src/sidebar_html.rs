@@ -1710,19 +1710,23 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   }
   .a2ui-btn.borderless:hover:not(:disabled) { text-decoration: underline; }
 
-  .oauth-cards { display: flex; flex-direction: column; gap: 8px; }
+  .oauth-cards { display: flex; flex-direction: column; gap: 6px; }
   .oauth-cards:empty { display: none; }
   .oauth-card {
-    display: grid;
-    gap: 5px;
-    padding: 10px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    padding: 6px 10px;
     border: 1px solid var(--agent-border);
-    border-radius: 12px;
+    border-radius: 10px;
     background: var(--agent-bg);
     color: var(--text-primary);
+    font-size: var(--fs-caption);
     overflow-wrap: anywhere;
   }
-  .oauth-card .a2ui-row { margin-top: 3px; }
+  .oauth-card .oauth-text { flex: 1 1 14em; min-width: 0; }
+  .oauth-card .a2ui-btn { padding: 3px 10px; font-size: var(--fs-caption); }
   .oauth-card [hidden] { display: none; }
   .oauth-card button[aria-disabled="true"] { opacity: 0.55; cursor: default; }
   .oauth-card button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -3404,7 +3408,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // ── Welcome screen toggle ─────────────────────────────────────────────
   function updateWelcome() {
     if (!active) return;
-    const hasMessages = active.oauthCards.size || active.container.querySelector('.msg');
+    const hasMessages = active.oauthArea.childElementCount || active.container.querySelector('.msg');
     welcomeEl.classList.toggle('hidden', !!hasMessages);
   }
 
@@ -8257,8 +8261,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // log, history paging or search. Rust remounts the snapshot on workspace changes.
   const oauthStatusText = {
     pending: 'Sign in to let the assistant continue.',
-    launching: 'Opening Safari…',
-    opening: 'Waiting for sign-in in Safari…',
+    launching: 'Opening sign-in…',
+    opening: 'Waiting for sign-in…',
     finishing: 'Finishing sign-in…',
     skipping: 'Skipping sign-in…',
     connected: 'Connected. The assistant can continue.',
@@ -8267,6 +8271,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     expired: 'Sign-in request expired.',
     local_expired: 'Timed out waiting for sign-in.',
   };
+  const oauthFinished = new Set(['connected', 'failed', 'cancelled', 'expired', 'local_expired']);
+  // How long a finished card shows its outcome before it leaves the chat.
+  const OAUTH_OUTCOME_MS = 4000;
 
   function setOAuthCardStatus(card, status) {
     card.status = status;
@@ -8275,7 +8282,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const working = status === 'launching' || status === 'skipping';
     const text = oauthStatusText[status];
     if (card.note.textContent !== text) card.note.textContent = text;
-    const label = waiting ? 'Reopen in Safari' : 'Sign in (Safari)';
+    const label = waiting ? 'Reopen sign-in' : 'Sign in';
     if (card.open.textContent !== label) card.open.textContent = label;
     for (const button of [card.open, card.skip]) {
       button.setAttribute('aria-disabled', String(!actionable));
@@ -8293,13 +8300,15 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const title = document.createElement('strong');
     title.textContent = 'Sign in to ' + request.server;
     node.setAttribute('aria-label', title.textContent);
-    const context = document.createElement('div');
-    context.className = 'a2ui-text-caption';
-    context.textContent = request.host + (request.via ? ' · Requested by a specialist' : '');
+    const head = document.createElement('div');
+    head.append(title, ' · ' + request.host + (request.via ? ' · Requested by a specialist' : ''));
     const note = document.createElement('div');
     note.className = 'a2ui-text-caption';
     note.setAttribute('role', 'status');
     note.tabIndex = -1;
+    const text = document.createElement('div');
+    text.className = 'oauth-text';
+    text.append(head, note);
     const actions = document.createElement('div');
     actions.className = 'a2ui-row';
     const open = document.createElement('button');
@@ -8310,16 +8319,16 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     skip.className = 'a2ui-btn default';
     skip.textContent = 'Skip';
     const card = {node, note, actions, open, skip};
-    const act = openSafari => {
+    const act = signIn => {
       if (s !== active || s.oauthCards.get(request.id) !== card
           || !['pending', 'opening'].includes(card.status)) return;
-      setOAuthCardStatus(card, openSafari ? 'launching' : 'skipping');
-      window.ipc.postMessage(JSON.stringify({type: 'oauth_action', sid: s.sid, id: request.id, open: openSafari}));
+      setOAuthCardStatus(card, signIn ? 'launching' : 'skipping');
+      window.ipc.postMessage(JSON.stringify({type: 'oauth_action', sid: s.sid, id: request.id, open: signIn}));
     };
     open.addEventListener('click', () => act(true));
     skip.addEventListener('click', () => act(false));
     actions.append(open, skip);
-    node.append(title, context, note, actions);
+    node.append(text, actions);
     s.oauthArea.appendChild(node);
     return card;
   }
@@ -8334,13 +8343,24 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         s.oauthCards.delete(id);
       }
     }
+    let added = false;
     for (const request of requests) {
+      const finished = oauthFinished.has(request.status);
       let card = s.oauthCards.get(request.id);
       if (!card) {
+        // A remount replays finished requests too: only one seen live shows its outcome.
+        if (finished) continue;
         card = makeOAuthCard(s, request);
         s.oauthCards.set(request.id, card);
+        added = true;
       }
       setOAuthCardStatus(card, request.status);
+      if (finished && !card.leaving) {
+        card.leaving = setTimeout(() => {
+          card.node.remove();
+          if (s === active) updateWelcome();
+        }, OAUTH_OUTCOME_MS);
+      }
     }
     const waiting = requests.some(r => ['pending', 'launching', 'opening', 'skipping'].includes(r.status));
     s.tab.toggleAttribute('data-oauth', waiting);
@@ -8348,7 +8368,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     else s.tab.removeAttribute('aria-description');
     if (s === active) {
       updateWelcome();
-      scrollToBottom();
+      // Only a new request scrolls: a status change must not pull the reader down.
+      if (added) scrollToBottom();
     }
   };
 

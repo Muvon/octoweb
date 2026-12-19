@@ -693,6 +693,9 @@ pub(crate) struct AcpSession {
 	resume_turn: bool,
 }
 
+const SIGN_IN_TAB_REFUSAL: &str = "Refused: this tab is a sign-in page the user is answering. \
+	Wait for the sign-in to finish, or pass the tab_id of another tab.";
+
 #[derive(serde::Serialize)]
 struct OAuthCard {
 	id: String,
@@ -700,6 +703,17 @@ struct OAuthCard {
 	host: String,
 	via: Option<String>,
 	status: OAuthStatus,
+	/// Tabs opened for this sign-in. The assistant's browser tools are refused
+	/// on them while the request is open: it must not approve its own access.
+	#[serde(skip)]
+	sign_in_tabs: Vec<usize>,
+}
+
+/// A sign-in URL on its way to `NavigateTo`, which ties the tab it opens to the card.
+struct OAuthTabClaim {
+	sid: u64,
+	card: String,
+	url: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -2815,6 +2829,7 @@ fn main() {
 	// toast surfaces any workspace's session, so clicking it has to land on
 	// that chat rather than on whatever the user happens to be looking at.
 	let mut notif_origin: Option<(String, u64)> = None;
+	let mut oauth_tab_claim: Option<OAuthTabClaim> = None;
 
 	// ── Quick-slots footer bar (static strip at bottom — page content ends above it) ──
 	let footer_wv = WebViewBuilder::new()
@@ -6505,7 +6520,7 @@ fn main() {
                             // The broker only emits results with metadata for known flows.
                             // A newer card may have pruned a provisional expiry.
                             s.oauth_cards.retain(|card| !card.status.terminal());
-                            s.oauth_cards.push(OAuthCard { id, server, host, via, status });
+                            s.oauth_cards.push(OAuthCard { id, server, host, via, status, sign_in_tabs: Vec::new() });
                             !status.terminal()
                         };
                         if on_screen {
@@ -6520,6 +6535,15 @@ fn main() {
                             }
                             let _ = notification_wv.evaluate_script("window.__show && window.__show('The AI needs you to sign in')");
                         }
+                    }
+                    agent::AgentEvent::OAuthOpen { id, url } => {
+                        // The sign-in page opens as a tab of the chat's own workspace.
+                        // Events run in order: the switch lands before the tab opens.
+                        if !on_screen {
+                            let _ = proxy.send_event(AppEvent::SwitchWorkspace(workspace_manager.at(ws_idx).id.clone()));
+                        }
+                        oauth_tab_claim = Some(OAuthTabClaim { sid, card: id, url: url.clone() });
+                        let _ = proxy.send_event(AppEvent::NavigateTo(url, false));
                     }
                     agent::AgentEvent::Elicitation { id, server, params } => {
                         // A resumed stream sends the ones still open again.
@@ -6988,6 +7012,33 @@ fn main() {
                     }
                     _ => None,
                 };
+                // A sign-in page is the user's to answer: refuse every page command
+                // on its tab while the request is open.
+                let signing_in = page_tab.is_some_and(|id| {
+                    workspace_manager
+                        .at(ws_idx)
+                        .acp_sessions
+                        .iter()
+                        .flat_map(|s| &s.oauth_cards)
+                        .any(|card| !card.status.terminal() && card.sign_in_tabs.contains(&id))
+                });
+                if signing_in {
+                    macro_rules! refuse_page_command {
+                        ($($variant:ident),+) => {
+                            match cmd {
+                                $(McpCommand::$variant { response, .. } => {
+                                    let _ = response.send(Err(SIGN_IN_TAB_REFUSAL.to_string()));
+                                })+
+                                _ => {}
+                            }
+                        };
+                    }
+                    refuse_page_command!(
+                        Navigate, GetPageInfo, ExecuteJs, GetPageContent, Snapshot, RecordVideo, Screenshot, Reload,
+                        GoBack, GoForward, Scroll, Wait, Click, Hover, Type, PressKey, SelectOption, DismissOverlay
+                    );
+                    continue;
+                }
                 // Touch the target tab so hibernation knows it's in use.
                 // Prevents background tabs used by AI from being offloaded.
                 if let Some(id) = page_tab.or(Some(mcp_default_tab)) {
@@ -9626,6 +9677,19 @@ fn main() {
                 } else {
                     workspace_manager.active().tabs.lock().unwrap().open(url.clone())
                 };
+                if oauth_tab_claim.as_ref().is_some_and(|claim| claim.url == *raw) {
+                    if let Some(claim) = oauth_tab_claim.take() {
+                        let card = workspace_manager
+                            .active_mut()
+                            .acp_sessions
+                            .iter_mut()
+                            .find(|s| s.id == claim.sid)
+                            .and_then(|s| s.oauth_cards.iter_mut().find(|card| card.id == claim.card));
+                        if let Some(card) = card {
+                            card.sign_in_tabs.push(tab_id);
+                        }
+                    }
+                }
                 // Keep the currently *visible* tab on screen while new one loads.
                 // If a swap is already pending, keep its old tab visible and discard
                 // the superseded loading tab unless it is still opening a terminal link.

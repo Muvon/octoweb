@@ -178,7 +178,8 @@ pub enum AgentEvent {
 	},
 	/// The session's current model, after a `/model` probe or a typed `/model x`.
 	Model(String),
-	/// Private browser sign-in state: provider URLs and credentials stay in the transport.
+	/// Private browser sign-in state: credentials stay in the transport, and the
+	/// provider URL leaves it only in `OAuthOpen`.
 	OAuth {
 		id: String,
 		server: String,
@@ -186,6 +187,8 @@ pub enum AgentEvent {
 		via: Option<String>,
 		status: String,
 	},
+	/// The user chose to sign in: the provider URL, for a tab of the chat's workspace.
+	OAuthOpen { id: String, url: String },
 	/// The session's current reasoning effort, after `/effort`.
 	Effort(String),
 }

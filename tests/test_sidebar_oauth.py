@@ -45,8 +45,8 @@ def test_sidebar_oauth():
             && actions()[0].id === pending.id && actions()[0].sid === 1
             && Object.keys(actions()[0]).length === 4, 'open did not send exactly one scoped OAuth action');
           status(1, 'opening');
-          assert(open.textContent === 'Reopen in Safari' && first.textContent.includes('Waiting for sign-in'),
-                 'waiting state did not offer Safari reopen');
+          assert(open.textContent === 'Reopen sign-in' && first.textContent.includes('Waiting for sign-in'),
+                 'waiting state did not offer to reopen the sign-in');
           open.click();
           assert(actions().length === 2 && actions()[1].open, 'reopen was not routed');
           status(1, 'opening');
@@ -74,6 +74,11 @@ def test_sidebar_oauth():
             skip.click();
           }
           assert(actions().length === 3, 'terminal cards remained actionable');
+          window.__setOAuthCards(1, []);
+          const shown = document.querySelectorAll('.oauth-card').length;
+          status(1, 'cancelled'); // A remount replays a finished request.
+          assert(!first.isConnected && document.querySelectorAll('.oauth-card').length === shown,
+                 'finished sign-in came back as a card');
           window.__switchSession(2);
           assert(card() !== first, 'same request ID crossed chat boundaries');
           const stale = card().querySelector('button.primary');
@@ -85,7 +90,7 @@ def test_sidebar_oauth():
           window.__addSession(2, 'Second', 'octoweb', 'ready');
           status(2, 'opening'); // Rust replays the live snapshot.
           window.__switchSession(2);
-          assert(card().querySelector('button.primary').textContent === 'Reopen in Safari',
+          assert(card().querySelector('button.primary').textContent === 'Reopen sign-in',
                  'workspace remount lost sign-in state');
           window.__removeSession(2);
           status(2, 'pending'); // A late update must not resurrect a closed chat.
