@@ -31,24 +31,95 @@ struct ComponentSpec {
 /// Props every catalog component accepts on top of its own.
 const COMMON_PROPS: &[&str] = &["id", "component", "weight", "@accessibility", "@catalogId", "@metadata"];
 
+/// One basic-catalog function, copied from the `functions` section of
+/// `catalogs/basic/v1/catalog.json`: the `args` it must carry and the ones it may.
+struct FunctionSpec {
+	name: &'static str,
+	required: &'static [&'static str],
+	optional: &'static [&'static str],
+}
+
 /// The v1.0 basic catalog's functions, plus the universal `@index`.
-const CATALOG_FUNCTIONS: &[&str] = &[
-	"required",
-	"regex",
-	"length",
-	"numeric",
-	"email",
-	"formatString",
-	"formatNumber",
-	"formatCurrency",
-	"formatDate",
-	"pluralize",
-	"openUrl",
-	"and",
-	"or",
-	"not",
-	"@index",
+const FUNCTION_SPECS: &[FunctionSpec] = &[
+	FunctionSpec {
+		name: "required",
+		required: &["value"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "regex",
+		required: &["value", "pattern"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "length",
+		required: &["value"],
+		optional: &["min", "max"],
+	},
+	FunctionSpec {
+		name: "numeric",
+		required: &["value"],
+		optional: &["min", "max"],
+	},
+	FunctionSpec {
+		name: "email",
+		required: &["value"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "formatString",
+		required: &["value"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "formatNumber",
+		required: &["value"],
+		optional: &["decimals", "grouping"],
+	},
+	FunctionSpec {
+		name: "formatCurrency",
+		required: &["value", "currency"],
+		optional: &["decimals", "grouping"],
+	},
+	FunctionSpec {
+		name: "formatDate",
+		required: &["value", "format"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "pluralize",
+		required: &["value", "other"],
+		optional: &["zero", "one", "two", "few", "many"],
+	},
+	FunctionSpec {
+		name: "openUrl",
+		required: &["url"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "and",
+		required: &["values"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "or",
+		required: &["values"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "not",
+		required: &["value"],
+		optional: &[],
+	},
+	FunctionSpec {
+		name: "@index",
+		required: &[],
+		optional: &["offset"],
+	},
 ];
+
+/// `and` / `or` take a `values` list of at least this many items (catalog `minItems`).
+const MIN_LOGICAL_OPERANDS: usize = 2;
 
 /// The basic catalog's Icon `name` values; any other literal draws as plain text.
 const ICON_NAMES: &[&str] = &[
@@ -303,6 +374,27 @@ const MESSAGE_KINDS: &[&str] = &[
 	"agentFunctionResponse",
 ];
 
+/// The keys each message body may carry, from `specification/v1_0/json/agent_to_renderer.json`
+/// (every body has `additionalProperties: false`).
+const BODY_KEYS: &[(&str, &[&str])] = &[
+	(
+		"createSurface",
+		&[
+			"surfaceId",
+			"catalogId",
+			"sendDataModel",
+			"components",
+			"dataModel",
+			"metadata",
+		],
+	),
+	("updateComponents", &["surfaceId", "components"]),
+	("updateDataModel", &["surfaceId", "path", "value"]),
+	("deleteSurface", &["surfaceId"]),
+	("callRendererFunction", &["surfaceId", "functionCallId", "callFunction"]),
+	("agentFunctionResponse", &["functionCallId", "value", "error"]),
+];
+
 /// Props that name another component by id.
 const CHILD_PROPS: &[&str] = &["child", "trigger", "content"];
 
@@ -482,6 +574,8 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 	let mut referenced: Vec<(String, String)> = Vec::new();
 	// Buttons with nowhere for a click to go, as (path, id).
 	let mut actionless: Vec<(String, String)> = Vec::new();
+	// Components whose props call `@index`, as (path, id).
+	let mut index_users: Vec<(String, String)> = Vec::new();
 	let mut has_create_surface = false;
 	// Distinct surfaces the envelope touches, in the order first seen.
 	let mut surfaces: Vec<&str> = Vec::new();
@@ -523,6 +617,10 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 			problems.push(format!("{at}.{kind} is not a JSON object."));
 			continue;
 		};
+		check_known_keys(obj, &["version", kind], &at, "message", &mut problems);
+		if let Some((_, allowed)) = BODY_KEYS.iter().find(|(name, _)| *name == kind) {
+			check_known_keys(body, allowed, &format!("{at}.{kind}"), kind, &mut problems);
+		}
 
 		if SURFACE_KINDS.contains(&kind) {
 			match body.get("surfaceId").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
@@ -544,6 +642,7 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 						&mut declared,
 						&mut referenced,
 						&mut actionless,
+						&mut index_users,
 					);
 				}
 				if body.get("dataModel").is_some_and(|d| !d.is_object()) {
@@ -558,6 +657,7 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 					&mut declared,
 					&mut referenced,
 					&mut actionless,
+					&mut index_users,
 				),
 				None => problems.push(format!("{at}.updateComponents needs a \"components\" array.")),
 			},
@@ -603,12 +703,7 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 					));
 				}
 				if let Some(call) = call {
-					check_catalog_id(
-						call,
-						"catalogId",
-						&format!("{at}.callRendererFunction.callFunction"),
-						&mut problems,
-					);
+					check_function_call(call, &format!("{at}.callRendererFunction.callFunction"), &mut problems);
 				}
 			}
 			"agentFunctionResponse" => {
@@ -621,10 +716,31 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 						"{at}.agentFunctionResponse needs a non-empty \"functionCallId\"."
 					));
 				}
-				if !body.contains_key("value") && !body.contains_key("error") {
+				let error = body.get("error");
+				if !body.contains_key("value") && error.is_none() {
 					problems.push(format!(
 						"{at}.agentFunctionResponse needs either \"value\" or \"error\"."
 					));
+				}
+				if body.contains_key("value") && error.is_some() {
+					problems.push(format!(
+						"{at}.agentFunctionResponse carries both \"value\" and \"error\"; send exactly one."
+					));
+				}
+				if let Some(error) = error {
+					match error.as_object() {
+						None => problems.push(format!(
+							"{at}.agentFunctionResponse.error must be an object with a string \"code\" and \"message\"."
+						)),
+						Some(error) => {
+							for key in ["code", "message"] {
+								if !error.get(key).is_some_and(Value::is_string) {
+									problems
+										.push(format!("{at}.agentFunctionResponse.error needs a string \"{key}\"."));
+								}
+							}
+						}
+					}
 				}
 			}
 			_ => {}
@@ -654,11 +770,18 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 		// A template is stamped out per row, so two Lists may share one. A later
 		// definition of an id replaces the earlier one, so what that one listed
 		// is no longer a parent.
-		let is_parent = |from: &str| {
-			let replaced = declared.iter().enumerate().any(|(i, (at, id))| {
+		let is_replaced = |from: &str| {
+			declared.iter().enumerate().any(|(i, (at, id))| {
 				from.starts_with(&format!("{at}.")) && declared[i + 1..].iter().any(|(_, later)| later == id)
-			});
-			!replaced && !from.ends_with(".children.componentId")
+			})
+		};
+		let is_parent = |from: &str| !is_replaced(from) && !from.ends_with(".children.componentId");
+		// The id of the component whose props hold the reference at path `from`.
+		let owner_id = |from: &str| {
+			declared
+				.iter()
+				.find(|(at, _)| from.starts_with(&format!("{at}.")))
+				.map(|(_, id)| id.as_str())
 		};
 		for (k, (from, id)) in referenced.iter().enumerate().filter(|(_, (from, _))| is_parent(from)) {
 			let first = referenced
@@ -680,6 +803,34 @@ pub fn validate(messages: &[Value]) -> Vec<String> {
 				problems.push(format!(
 					"{at} declares \"{id}\", but no component lists it as a child, so it never \
                      renders. Add \"{id}\" to a parent's \"children\" (or \"child\"), or drop it."
+				));
+			}
+		}
+		// `@index` is the position of the current list item, so it exists only
+		// in a component a template stamps out, or one beneath it.
+		let mut in_template: Vec<&str> = referenced
+			.iter()
+			.filter(|(from, _)| from.ends_with(".children.componentId") && !is_replaced(from))
+			.map(|(_, id)| id.as_str())
+			.collect();
+		let mut reached: Vec<&str> = Vec::new();
+		while let Some(id) = in_template.pop() {
+			if reached.contains(&id) {
+				continue;
+			}
+			reached.push(id);
+			in_template.extend(
+				referenced
+					.iter()
+					.filter(|(from, _)| !is_replaced(from) && owner_id(from) == Some(id))
+					.map(|(_, child)| child.as_str()),
+			);
+		}
+		for (at, id) in &index_users {
+			if !reached.contains(&id.as_str()) {
+				problems.push(format!(
+					"{at} calls `@index`, but no list template reaches \"{id}\", so there is no item to number. \
+					 Use it only in a component a {{\"componentId\", \"path\"}} template lists, or beneath one."
 				));
 			}
 		}
@@ -823,9 +974,9 @@ fn track_surface(live: &mut std::collections::HashSet<String>, msg: &Value) {
 
 /// Check `incoming` against the surfaces this session already has. `saved` is
 /// the session's stored A2UI bodies, oldest first; only their v1.0 messages
-/// count. Creating a live surface is an `INTEGRITY_ERROR`; updating or deleting
-/// one that is not live is `VALIDATION_FAILED`. Returns the spec `error`
-/// message as JSON text for the first violation.
+/// count. Creating a live surface, or updating one that is not live, is an
+/// `INTEGRITY_ERROR`; deleting one that is not live is a no-op. Returns the spec
+/// `error` message as JSON text for the first violation.
 pub fn surface_lifecycle_error<'a>(saved: impl IntoIterator<Item = &'a Value>, incoming: &[Value]) -> Option<String> {
 	let mut live = std::collections::HashSet::new();
 	for body in saved {
@@ -846,9 +997,9 @@ pub fn surface_lifecycle_error<'a>(saved: impl IntoIterator<Item = &'a Value>, i
 					 or deleteSurface first to recreate it."
 				),
 			)),
-			("createSurface", false) | (_, true) => None,
+			("createSurface", false) | ("deleteSurface", _) | (_, true) => None,
 			(_, false) => Some((
-				"VALIDATION_FAILED",
+				"INTEGRITY_ERROR",
 				format!("Surface \"{id}\" does not exist. Send createSurface for it first."),
 			)),
 		};
@@ -897,6 +1048,7 @@ fn check_components(
 	declared: &mut Vec<(String, String)>,
 	referenced: &mut Vec<(String, String)>,
 	actionless: &mut Vec<(String, String)>,
+	index_users: &mut Vec<(String, String)>,
 ) {
 	let Some(list) = components.as_array() else {
 		problems.push(format!("{at} must be an array."));
@@ -906,6 +1058,8 @@ fn check_components(
 		problems.push(format!("{at} is empty."));
 		return;
 	}
+	// Where each id of this list was first declared: one list may not define an id twice.
+	let mut seen: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
 	for (i, component) in list.iter().enumerate() {
 		let at = format!("{at}[{i}]");
 		let Some(obj) = component.as_object() else {
@@ -913,7 +1067,24 @@ fn check_components(
 			continue;
 		};
 		match obj.get("id").and_then(|v| v.as_str()) {
-			Some(id) if !id.is_empty() => declared.push((at.clone(), id.to_string())),
+			Some(id) if !id.is_empty() => {
+				if !is_identifier(id) {
+					problems.push(format!(
+						"{at}.id \"{id}\" is not an identifier: start with a letter or \"_\", then use letters, digits or \"_\" only. \
+						 Write \"{}\" instead of \"{id}\".",
+						identifier_like(id)
+					));
+				}
+				match seen.get(id) {
+					Some(first) => problems.push(format!(
+						"{at}.id \"{id}\" is already the id of {first}. Give every component in the list its own id."
+					)),
+					None => {
+						seen.insert(id, at.clone());
+						declared.push((at.clone(), id.to_string()));
+					}
+				}
+			}
 			_ => problems.push(format!("{at} needs a non-empty string \"id\".")),
 		}
 		let name = match obj.get("component").and_then(|v| v.as_str()) {
@@ -962,6 +1133,14 @@ fn check_components(
 		for (prop, value) in obj.iter().filter(|(prop, _)| *prop != "children") {
 			check_dynamic_values(value, &format!("{at}.{prop}"), problems);
 		}
+		if let Some(checks) = obj.get("@checks") {
+			check_checks(checks, &format!("{at}.@checks"), problems);
+		}
+		if let Some(id) = obj.get("id").and_then(Value::as_str) {
+			if obj.values().any(calls_index) {
+				index_users.push((at.clone(), id.to_string()));
+			}
+		}
 		match obj.get("children") {
 			// Static child list.
 			Some(Value::Array(ids)) => {
@@ -1004,22 +1183,21 @@ fn check_components(
 	}
 }
 
-/// Walks a prop value for the two ways a v1.0 DynamicValue goes wrong: an unescaped
-/// reserved `@` key, and a binding or call written without its `@` (which would render
-/// silently as literal data). `children` is skipped by the caller: its `path` is plain.
+/// Walks a prop value for the ways a v1.0 DynamicValue goes wrong: an unescaped
+/// reserved `@` key, a binding or call written without its `@` (which would render
+/// silently as literal data), a binding or call carrying keys its schema does not
+/// allow, and a call to a catalog function with the wrong arguments. `children` is
+/// skipped by the caller: its `path` is plain.
 fn check_dynamic_values(value: &Value, at: &str, problems: &mut Vec<String>) {
 	match value {
 		Value::Object(map) => {
 			if map.contains_key("@call") {
-				check_catalog_id(map, "catalogId", at, problems);
-				if let Some(name) = map
-					.get("@call")
-					.and_then(Value::as_str)
-					.filter(|name| !CATALOG_FUNCTIONS.contains(name))
-				{
+				check_function_call(map, at, problems);
+			} else if map.contains_key("@path") {
+				// A reserved key is already reported below; only plain extras are new.
+				for key in map.keys().filter(|k| *k != "@path" && !is_reserved_key(k)) {
 					problems.push(format!(
-						"{at}.@call \"{name}\" is not a catalog function. The catalog has: {}.",
-						CATALOG_FUNCTIONS.join(", ")
+						"{at} is a binding, so it takes only \"@path\"; remove \"{key}\"."
 					));
 				}
 			}
@@ -1069,6 +1247,159 @@ fn check_dynamic_values(value: &Value, at: &str, problems: &mut Vec<String>) {
 /// `@` followed by anything but another `@` is reserved by the v1.0 wire format.
 fn is_reserved_key(key: &str) -> bool {
 	key.strip_prefix('@').is_some_and(|rest| !rest.starts_with('@'))
+}
+
+/// Report a function call (`@call` object): its catalog, its name, the keys the
+/// FunctionCall schema allows, and `args` against the function's catalog entry.
+fn check_function_call(call: &serde_json::Map<String, Value>, at: &str, problems: &mut Vec<String>) {
+	check_catalog_id(call, "catalogId", at, problems);
+	for key in call
+		.keys()
+		.filter(|k| !matches!(k.as_str(), "@call" | "catalogId" | "args") && !(is_reserved_key(k) && *k != "@path"))
+	{
+		problems.push(format!(
+			"{at} is a function call, so it takes only \"@call\", \"catalogId\" and \"args\"; remove \"{key}\"."
+		));
+	}
+	let Some(name) = call.get("@call").and_then(Value::as_str) else {
+		return;
+	};
+	let Some(spec) = FUNCTION_SPECS.iter().find(|spec| spec.name == name) else {
+		problems.push(format!(
+			"{at}.@call \"{name}\" is not a catalog function. The catalog has: {}.",
+			FUNCTION_SPECS
+				.iter()
+				.map(|spec| spec.name)
+				.collect::<Vec<_>>()
+				.join(", ")
+		));
+		return;
+	};
+	let args = match call.get("args") {
+		None => None,
+		Some(Value::Object(args)) => Some(args),
+		Some(_) => {
+			problems.push(format!("{at}.args must be an object of named arguments."));
+			return;
+		}
+	};
+	for arg in spec
+		.required
+		.iter()
+		.filter(|arg| !args.is_some_and(|args| args.contains_key(**arg)))
+	{
+		problems.push(format!(
+			"{at} calls \"{name}\" without its required argument \"{arg}\"; put it in \"args\"."
+		));
+	}
+	let Some(args) = args else {
+		return;
+	};
+	for key in args
+		.keys()
+		.filter(|k| !spec.required.contains(&k.as_str()) && !spec.optional.contains(&k.as_str()))
+	{
+		problems.push(format!(
+			"{at}.args.{key} is not an argument of \"{name}\". It takes: {}.",
+			spec.required
+				.iter()
+				.chain(spec.optional)
+				.copied()
+				.collect::<Vec<_>>()
+				.join(", ")
+		));
+	}
+	if let Some(values) = args
+		.get("values")
+		.and_then(Value::as_array)
+		.filter(|v| v.len() < MIN_LOGICAL_OPERANDS)
+	{
+		problems.push(format!(
+			"{at}.args.values has {} item(s), but \"{name}\" needs at least {MIN_LOGICAL_OPERANDS}.",
+			values.len()
+		));
+	}
+}
+
+/// Whether a prop value calls `@index` anywhere inside it.
+fn calls_index(value: &Value) -> bool {
+	match value {
+		Value::Object(map) => {
+			map.get("@call").and_then(Value::as_str) == Some("@index") || map.values().any(calls_index)
+		}
+		Value::Array(items) => items.iter().any(calls_index),
+		_ => false,
+	}
+}
+
+/// Report a component's `@checks`: an array of rules, each an object that holds a
+/// `condition` (a `@path` binding or an `@call` function call) and may hold a `message`.
+fn check_checks(checks: &Value, at: &str, problems: &mut Vec<String>) {
+	let Some(rules) = checks.as_array() else {
+		problems.push(format!(
+			"{at} must be an array of {{\"condition\", \"message\"}} rules."
+		));
+		return;
+	};
+	for (i, rule) in rules.iter().enumerate() {
+		let at = format!("{at}[{i}]");
+		let Some(rule) = rule.as_object() else {
+			problems.push(format!(
+				"{at} must be an object with a \"condition\" and a \"message\"."
+			));
+			continue;
+		};
+		check_known_keys(rule, &["condition", "message"], &at, "check rule", problems);
+		let is_condition = |condition: &Value| {
+			condition.get("@path").is_some_and(Value::is_string) || condition.get("@call").is_some_and(Value::is_string)
+		};
+		if !rule.get("condition").is_some_and(is_condition) {
+			problems.push(format!(
+				"{at}.condition must be a {{\"@path\": ...}} binding or an {{\"@call\": ...}} function call; a literal is not a condition."
+			));
+		}
+	}
+}
+
+/// Report keys of `map` outside `allowed`. `owner` names what `map` is, for the message.
+fn check_known_keys(
+	map: &serde_json::Map<String, Value>,
+	allowed: &[&str],
+	at: &str,
+	owner: &str,
+	problems: &mut Vec<String>,
+) {
+	for key in map.keys().filter(|key| !allowed.contains(&key.as_str())) {
+		problems.push(if key == "theme" {
+			format!("{at}.theme is not a {owner} key: A2UI v1.0 has no theme. Drop it.")
+		} else {
+			format!(
+				"{at}.{key} is not a {owner} key. A {owner} accepts: {}.",
+				allowed.join(", ")
+			)
+		});
+	}
+}
+
+/// A component id is an identifier: a letter or `_`, then letters, digits or `_`.
+/// This approximates the schema's UAX #31 pattern (`common_types.json` ComponentId,
+/// `^[\p{XID_Start}_][\p{XID_Continue}]*$`); no Unicode-identifier crate is a dependency.
+fn is_identifier(id: &str) -> bool {
+	let mut chars = id.chars();
+	chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `id` made an identifier by swapping each character that is not a letter, digit
+/// or `_` for `_` (`user-card` becomes `user_card`), so the error can name the fix.
+fn identifier_like(id: &str) -> String {
+	let mut fixed: String = id
+		.chars()
+		.map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+		.collect();
+	if !fixed.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+		fixed.insert(0, '_');
+	}
+	fixed
 }
 
 /// Button events of an elicitation surface. `elicitation_result` turns them into the MCP action.
@@ -1473,7 +1804,7 @@ mod tests {
 
 	#[test]
 	fn checks_are_allowed_only_on_checkable_components() {
-		let checks = json!([{"condition": true, "message": "m"}]);
+		let checks = json!([{"condition": {"@path": "/ok"}, "message": "m"}]);
 		let ok = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
 			{"id": "root", "component": "CheckBox", "label": "l", "value": false, "@checks": checks}
 		]}})]);
@@ -1782,14 +2113,13 @@ mod tests {
 	}
 
 	#[test]
-	fn updating_or_deleting_a_surface_that_is_not_live_fails_validation() {
+	fn updating_a_surface_that_is_not_live_is_an_integrity_error_and_deleting_it_is_a_no_op() {
 		let none: [Value; 0] = [];
-		for msg in [update_model("s1"), delete("s1")] {
-			let text = surface_lifecycle_error(&none, &[msg]).expect("rejected");
-			let error = error_of(&text);
-			assert_eq!(error["code"], "VALIDATION_FAILED");
-			assert!(error["message"].as_str().unwrap().contains("createSurface"));
-		}
+		let text = surface_lifecycle_error(&none, &[update_model("s1")]).expect("rejected");
+		let error = error_of(&text);
+		assert_eq!(error["code"], "INTEGRITY_ERROR");
+		assert!(error["message"].as_str().unwrap().contains("createSurface"));
+		assert_eq!(surface_lifecycle_error(&none, &[delete("s1")]), None);
 		// A surface created earlier in the same envelope is live for what follows.
 		assert_eq!(
 			surface_lifecycle_error(&none, &[create("s1"), update_model("s1")]),
@@ -1859,48 +2189,49 @@ mod tests {
 		assert!(message["action"].get("userMessage").is_none());
 	}
 
-	/// The gallery envelopes shipped with the v1.0 basic catalog, verbatim
-	/// (a2ui-project/a2ui, `specification/v1_0/catalogs/basic/examples`,
-	/// Apache-2.0). If the real thing trips our validator, the validator is
-	/// wrong.
+	/// How many example files upstream ships; fewer here means a copy went missing.
+	const MIN_GALLERY_EXAMPLES: usize = 43;
+
+	/// Upstream examples that one of our deliberate rules, stricter than the spec,
+	/// turns down: (file, the rule that does it).
+	const STRICTER_THAN_SPEC: &[(&str, &str)] = &[("movie-card.json", "a component with two parents")];
+
+	/// Every envelope shipped with the v1.0 basic catalog, verbatim
+	/// (a2ui-project/a2ui, `catalogs/basic/v1/examples`, Apache-2.0). If the real
+	/// thing trips our validator, the validator is wrong, unless a rule of ours
+	/// is stricter than the spec on purpose and the file is listed above.
 	#[test]
 	fn the_official_v1_gallery_examples_all_validate() {
-		const EXAMPLES: &[(&str, &str)] = &[
-			(
-				"09_login-form",
-				include_str!("../tests/fixtures/a2ui/09_login-form.json"),
-			),
-			(
-				"27_stats-card",
-				include_str!("../tests/fixtures/a2ui/27_stats-card.json"),
-			),
-			(
-				"31_incremental-dashboard",
-				include_str!("../tests/fixtures/a2ui/31_incremental-dashboard.json"),
-			),
-			(
-				"32_advanced-form-validator",
-				include_str!("../tests/fixtures/a2ui/32_advanced-form-validator.json"),
-			),
-			(
-				"33_financial-data-grid",
-				include_str!("../tests/fixtures/a2ui/33_financial-data-grid.json"),
-			),
-			(
-				"34_child-list-template",
-				include_str!("../tests/fixtures/a2ui/34_child-list-template.json"),
-			),
-			(
-				"35_markdown-text",
-				include_str!("../tests/fixtures/a2ui/35_markdown-text.json"),
-			),
-			("36_modal", include_str!("../tests/fixtures/a2ui/36_modal.json")),
-		];
-		for (name, raw) in EXAMPLES {
-			let doc: Value = serde_json::from_str(raw).expect(name);
-			let messages: Vec<Value> = doc["messages"].as_array().expect(name).clone();
-			assert_eq!(validate(&messages), Vec::<String>::new(), "{name}");
+		let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/a2ui");
+		let files: Vec<_> = std::fs::read_dir(&dir)
+			.expect("fixture directory")
+			.map(|entry| entry.expect("directory entry").path())
+			.filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+			.collect();
+		assert!(
+			files.len() >= MIN_GALLERY_EXAMPLES,
+			"only {} examples in {dir:?}",
+			files.len()
+		);
+		let mut failures = Vec::new();
+		for path in files {
+			let name = path
+				.file_name()
+				.and_then(|n| n.to_str())
+				.expect("file name")
+				.to_string();
+			let doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect(&name)).expect(&name);
+			let messages: Vec<Value> = doc["messages"].as_array().expect(&name).clone();
+			let problems = validate(&messages);
+			let exception = STRICTER_THAN_SPEC.iter().find(|(file, _)| *file == name);
+			match (problems.is_empty(), exception) {
+				(true, None) => {}
+				(false, Some(_)) => {}
+				(true, Some((_, rule))) => failures.push(format!("{name} is listed for \"{rule}\" but validates")),
+				(false, None) => failures.push(format!("{name}: {problems:?}")),
+			}
 		}
+		assert!(failures.is_empty(), "{failures:#?}");
 	}
 
 	#[test]
@@ -2167,5 +2498,240 @@ mod tests {
 			elicitation_result(&schema, "decline", &model),
 			json!({"action": "decline"})
 		);
+	}
+
+	/// A components list on a new surface, with `root` first and `extra` after it.
+	fn surface_with(extra: Vec<Value>) -> Vec<Value> {
+		let mut components = vec![json!({"id": "root", "component": "Column", "children": ["leaf"]})];
+		components.extend(extra);
+		vec![json!({"createSurface": {"surfaceId": "s1", "components": components}})]
+	}
+
+	fn problems_with(problems: &[String], needle: &str) -> bool {
+		problems.iter().any(|p| p.contains(needle))
+	}
+
+	#[test]
+	fn a_component_id_must_be_an_identifier_and_the_fix_is_named() {
+		let problems = validate(&surface_with(vec![
+			json!({"id": "leaf", "component": "Text", "text": "x"}),
+		]));
+		assert_eq!(problems, Vec::<String>::new());
+		let hyphen = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "user-card", "component": "Text", "text": "x"}
+		]}})]);
+		assert_eq!(hyphen.len(), 1, "{hyphen:?}");
+		assert!(
+			hyphen[0].contains("\"user_card\" instead of \"user-card\""),
+			"{hyphen:?}"
+		);
+		let digit = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "1st", "component": "Text", "text": "x"}
+		]}})]);
+		assert!(problems_with(&digit, "\"_1st\" instead of \"1st\""), "{digit:?}");
+		let fine = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "_a1", "component": "Text", "text": "x"},
+			{"id": "straße", "component": "Text", "text": "x"}
+		]}})]);
+		assert_eq!(fine, Vec::<String>::new());
+	}
+
+	#[test]
+	fn an_id_repeated_in_one_components_list_is_reported() {
+		let problems = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "a", "component": "Text", "text": "x"},
+			{"id": "a", "component": "Text", "text": "y"}
+		]}})]);
+		assert_eq!(problems.len(), 1, "{problems:?}");
+		assert!(
+			problems[0].contains("components[1].id \"a\"") && problems[0].contains("components[0]"),
+			"{problems:?}"
+		);
+	}
+
+	#[test]
+	fn a_binding_takes_no_other_key_and_a_call_only_its_own() {
+		let text = |value: Value| {
+			validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+				{"id": "a", "component": "Text", "text": value}
+			]}})])
+		};
+		let binding = text(json!({"@path": "/a", "default": "x"}));
+		assert!(
+			problems_with(&binding, "takes only \"@path\"") && problems_with(&binding, "\"default\""),
+			"{binding:?}"
+		);
+		let call = text(json!({"@call": "required", "args": {"value": 1}, "path": "/a"}));
+		assert!(
+			problems_with(&call, "takes only \"@call\", \"catalogId\" and \"args\"")
+				&& problems_with(&call, "\"path\""),
+			"{call:?}"
+		);
+		let both = text(json!({"@call": "required", "args": {"value": 1}, "@path": "/a"}));
+		assert!(problems_with(&both, "remove \"@path\""), "{both:?}");
+		let ok = text(json!({"@call": "required", "catalogId": BASIC_CATALOG_ID, "args": {"value": {"@path": "/a"}}}));
+		assert_eq!(ok, Vec::<String>::new());
+	}
+
+	#[test]
+	fn unknown_keys_on_a_message_and_its_body_are_reported() {
+		let theme = validate(&[json!({"createSurface": {"surfaceId": "s1", "theme": {"primaryColor": "#fff"}}})]);
+		assert_eq!(theme.len(), 1, "{theme:?}");
+		assert!(
+			theme[0].contains("createSurface.theme") && theme[0].contains("no theme"),
+			"{theme:?}"
+		);
+		let envelope = validate(&[json!({"deleteSurface": {"surfaceId": "s1"}, "theme": {}, "extra": 1})]);
+		assert!(
+			problems_with(&envelope, "messages[0].theme") && problems_with(&envelope, "no theme"),
+			"{envelope:?}"
+		);
+		assert!(
+			problems_with(&envelope, "messages[0].extra is not a message key"),
+			"{envelope:?}"
+		);
+		for message in [
+			json!({"updateComponents": {"surfaceId": "s1", "components": [{"id": "a", "component": "Text", "text": "x"}], "path": "/"}}),
+			json!({"updateDataModel": {"surfaceId": "s1", "value": 1, "components": []}}),
+			json!({"deleteSurface": {"surfaceId": "s1", "reason": "done"}}),
+			json!({"callRendererFunction": {"functionCallId": "c", "callFunction": {"@call": "openUrl", "catalogId": BASIC_CATALOG_ID, "args": {"url": "u"}}, "timeout": 5}}),
+			json!({"agentFunctionResponse": {"functionCallId": "c", "value": 1, "result": 2}}),
+		] {
+			let problems = validate(std::slice::from_ref(&message));
+			assert_eq!(problems.len(), 1, "{message}: {problems:?}");
+			assert!(problems[0].contains("is not a"), "{problems:?}");
+		}
+	}
+
+	#[test]
+	fn checks_are_rules_with_a_binding_or_call_condition() {
+		let checks = |checks: Value| {
+			validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+				{"id": "a", "component": "CheckBox", "label": "l", "value": false, "@checks": checks}
+			]}})])
+		};
+		let call = json!({"@call": "required", "args": {"value": {"@path": "/a"}}});
+		assert_eq!(
+			checks(json!([{"condition": {"@path": "/a"}}, {"condition": call, "message": "m"}])),
+			Vec::<String>::new()
+		);
+		let not_array = checks(json!({"condition": {"@path": "/a"}}));
+		assert!(problems_with(&not_array, "@checks must be an array"), "{not_array:?}");
+		let not_object = checks(json!(["x"]));
+		assert!(
+			problems_with(&not_object, "@checks[0] must be an object"),
+			"{not_object:?}"
+		);
+		let literal = checks(json!([{"condition": true, "message": "m"}]));
+		assert!(problems_with(&literal, "@checks[0].condition must be"), "{literal:?}");
+		let missing = checks(json!([{"message": "m"}]));
+		assert!(problems_with(&missing, "@checks[0].condition must be"), "{missing:?}");
+		let extra = checks(json!([{"condition": {"@path": "/a"}, "severity": "high"}]));
+		assert!(
+			problems_with(&extra, "@checks[0].severity is not a check rule key"),
+			"{extra:?}"
+		);
+	}
+
+	#[test]
+	fn function_arguments_follow_the_catalog() {
+		let call = |call: Value| {
+			validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+				{"id": "a", "component": "Text", "text": call}
+			]}})])
+		};
+		let missing = call(json!({"@call": "formatCurrency", "args": {"value": 1}}));
+		assert!(problems_with(&missing, "required argument \"currency\""), "{missing:?}");
+		let no_args = call(json!({"@call": "regex"}));
+		assert_eq!(no_args.len(), 2, "{no_args:?}");
+		let unknown = call(json!({"@call": "email", "args": {"value": "a", "strict": true}}));
+		assert!(
+			problems_with(&unknown, "args.strict is not an argument of \"email\""),
+			"{unknown:?}"
+		);
+		let short = call(json!({"@call": "and", "args": {"values": [true]}}));
+		assert!(
+			problems_with(&short, "has 1 item(s), but \"and\" needs at least 2"),
+			"{short:?}"
+		);
+		let empty = call(json!({"@call": "or", "args": {"values": []}}));
+		assert!(problems_with(&empty, "\"or\" needs at least 2"), "{empty:?}");
+		for ok in [
+			json!({"@call": "and", "args": {"values": [true, {"@path": "/b"}]}}),
+			json!({"@call": "and", "args": {"values": {"@path": "/list"}}}),
+			json!({"@call": "pluralize", "args": {"value": 2, "one": "a", "other": "b"}}),
+			json!({"@call": "length", "args": {"value": {"@path": "/a"}, "min": 1}}),
+			json!({"@call": "@index", "args": {"offset": 1}}),
+		] {
+			assert_eq!(call(ok.clone()), Vec::<String>::new(), "{ok}");
+		}
+	}
+
+	#[test]
+	fn index_belongs_in_a_template_item() {
+		let index = json!({"@call": "@index"});
+		let outside = validate(&surface_with(vec![
+			json!({"id": "leaf", "component": "Text", "text": index}),
+		]));
+		assert_eq!(outside.len(), 1, "{outside:?}");
+		assert!(
+			outside[0].contains("\"leaf\"") && outside[0].contains("no list template"),
+			"{outside:?}"
+		);
+
+		let messages = vec![json!({"createSurface": {"surfaceId": "s1", "components": [
+			{"id": "root", "component": "List", "children": {"componentId": "row", "path": "/items"}},
+			{"id": "row", "component": "Row", "children": ["number", "name"]},
+			{"id": "number", "component": "Text", "text": index},
+			{"id": "name", "component": "Text", "text": {"@path": "name"}}
+		]}})];
+		assert_eq!(validate(&messages), Vec::<String>::new());
+
+		// A sibling outside the template is not numbered.
+		let sibling = vec![json!({"createSurface": {"surfaceId": "s1", "components": [
+			{"id": "root", "component": "Column", "children": ["list", "stray"]},
+			{"id": "list", "component": "List", "children": {"componentId": "row", "path": "/items"}},
+			{"id": "row", "component": "Text", "text": {"@path": "name"}},
+			{"id": "stray", "component": "Text", "text": index}
+		]}})];
+		let problems = validate(&sibling);
+		assert_eq!(problems.len(), 1, "{problems:?}");
+		assert!(problems[0].contains("\"stray\""), "{problems:?}");
+
+		// An incremental update cannot see the tree, so it is left alone.
+		let update = validate(&[json!({"updateComponents": {"surfaceId": "s1", "components": [
+			{"id": "leaf", "component": "Text", "text": index}
+		]}})]);
+		assert_eq!(update, Vec::<String>::new());
+	}
+
+	#[test]
+	fn a_function_response_carries_exactly_one_of_value_and_error() {
+		let response = |body: Value| validate(&[json!({"agentFunctionResponse": body})]);
+		assert_eq!(
+			response(json!({"functionCallId": "c", "value": null})),
+			Vec::<String>::new()
+		);
+		assert_eq!(
+			response(json!({"functionCallId": "c", "error": {"code": "E", "message": "m"}})),
+			Vec::<String>::new()
+		);
+		let neither = response(json!({"functionCallId": "c"}));
+		assert!(problems_with(&neither, "\"value\" or \"error\""), "{neither:?}");
+		let both = response(json!({"functionCallId": "c", "value": 1, "error": {"code": "E", "message": "m"}}));
+		assert!(problems_with(&both, "both"), "{both:?}");
+		let no_message = response(json!({"functionCallId": "c", "error": {"code": "E"}}));
+		assert_eq!(no_message.len(), 1, "{no_message:?}");
+		assert!(
+			no_message[0].contains("error needs a string \"message\""),
+			"{no_message:?}"
+		);
+		let not_text = response(json!({"functionCallId": "c", "error": {"code": 7, "message": "m"}}));
+		assert!(
+			problems_with(&not_text, "error needs a string \"code\""),
+			"{not_text:?}"
+		);
+		let not_object = response(json!({"functionCallId": "c", "error": "boom"}));
+		assert!(problems_with(&not_object, "error must be an object"), "{not_object:?}");
 	}
 }

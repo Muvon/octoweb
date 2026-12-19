@@ -153,19 +153,17 @@ async fn completed_arrival_is_visible_when_later_fetch_fails_and_retry_does_not_
 			step("UID SEARCH UID 21", "* SEARCH 21\r\n@tag@ OK present\r\n"),
 		])
 		.await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		assert_eq!(shared.store().sync_uids("a", INBOX, 1, 100, None), [20]);
 		assert_eq!(shared.store().sync_checkpoint("a", INBOX, INBOX_NAME, 7).0, Some(21));
@@ -194,19 +192,17 @@ async fn completed_arrival_is_visible_when_later_fetch_fails_and_retry_does_not_
 			step("UID FETCH 21 (UID FLAGS BODY.PEEK[HEADER])", &body(21, true)),
 		])
 		.await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		assert_eq!(shared.store().sync_uids("a", INBOX, 1, 100, None), [20, 21]);
 		assert_eq!(shared.store().sync_checkpoint("a", INBOX, INBOX_NAME, 7).0, Some(22));
@@ -238,16 +234,28 @@ async fn lost_delivery_batch_does_not_starve_healthy_uids_on_reconnect() {
 			if lose_sizes {
 				steps.push(step("UID FETCH 20,21 (UID RFC822.SIZE)", size));
 			} else {
-				steps.push(step("UID FETCH 20,21 (UID RFC822.SIZE)", &format!("{size}@tag@ OK sizes\r\n")));
+				steps.push(step(
+					"UID FETCH 20,21 (UID RFC822.SIZE)",
+					&format!("{size}@tag@ OK sizes\r\n"),
+				));
 				let row = body(21, false);
-				steps.push(step("UID FETCH 20,21 (UID FLAGS BODY.PEEK[])", row.split_once("@tag@").unwrap().0));
+				steps.push(step(
+					"UID FETCH 20,21 (UID FLAGS BODY.PEEK[])",
+					row.split_once("@tag@").unwrap().0,
+				));
 			}
 			let (mut session, server) = script(steps).await;
-			assert!(
-				sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-					.await
-					.is_err()
-			);
+			assert!(sync_new(
+				&shared,
+				&mut session,
+				&account,
+				(INBOX, INBOX_NAME),
+				&mailbox,
+				&mut false,
+				&mut retry
+			)
+			.await
+			.is_err());
 			server.await.unwrap();
 			assert!(shared.store().sync_uids("a", INBOX, 20, 22, None).is_empty());
 
@@ -263,31 +271,49 @@ async fn lost_delivery_batch_does_not_starve_healthy_uids_on_reconnect() {
 						&format!("UID FETCH {new_uid} (UID RFC822.SIZE)"),
 						&format!("* 1 FETCH (UID {new_uid} RFC822.SIZE 100)\r\n@tag@ OK size\r\n"),
 					),
-					step(&format!("UID FETCH {new_uid} (UID FLAGS BODY.PEEK[])"), &body(new_uid, false)),
+					step(
+						&format!("UID FETCH {new_uid} (UID FLAGS BODY.PEEK[])"),
+						&body(new_uid, false),
+					),
 				];
 				if new_uid == 22 {
 					steps.extend([
-						step("UID FETCH 21 (UID RFC822.SIZE)", "* 1 FETCH (UID 21 RFC822.SIZE 100)\r\n@tag@ OK size\r\n"),
+						step(
+							"UID FETCH 21 (UID RFC822.SIZE)",
+							"* 1 FETCH (UID 21 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+						),
 						step("UID FETCH 21 (UID FLAGS BODY.PEEK[])", &body(21, false)),
 					]);
 				}
-				steps.push(step("UID FETCH 20 (UID RFC822.SIZE)", if lose_sizes {
-					""
-				} else {
-					"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n"
-				}));
+				steps.push(step(
+					"UID FETCH 20 (UID RFC822.SIZE)",
+					if lose_sizes {
+						""
+					} else {
+						"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n"
+					},
+				));
 				if !lose_sizes {
 					steps.push(step("UID FETCH 20 (UID FLAGS BODY.PEEK[])", ""));
 				}
 				let (mut session, server) = script(steps).await;
-				assert!(
-					sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-						.await
-						.is_err()
-				);
+				assert!(sync_new(
+					&shared,
+					&mut session,
+					&account,
+					(INBOX, INBOX_NAME),
+					&mailbox,
+					&mut false,
+					&mut retry
+				)
+				.await
+				.is_err());
 				server.await.unwrap();
 				let store = shared.store();
-				assert_eq!(store.sync_uids("a", INBOX, 20, u32::MAX, None), (21..=new_uid).collect::<Vec<_>>());
+				assert_eq!(
+					store.sync_uids("a", INBOX, 20, u32::MAX, None),
+					(21..=new_uid).collect::<Vec<_>>()
+				);
 				assert_eq!(store.sync_checkpoint("a", INBOX, INBOX_NAME, 7).0, Some(20));
 			}
 		}
@@ -320,19 +346,17 @@ async fn split_delivery_publishes_the_left_body_before_the_right_disconnects() {
 			step("UID FETCH 2 (UID FLAGS BODY.PEEK[])", ""),
 		])
 		.await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.is_err()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.is_err());
 		server.await.unwrap();
 		assert_eq!(shared.store().sync_uids("a", INBOX, 1, 2, None), [1]);
 		assert_eq!(shared.store().sync_checkpoint("a", INBOX, INBOX_NAME, 7).0, Some(1));
@@ -366,19 +390,17 @@ async fn uidvalidity_reset_keeps_membership_until_a_verified_rebind_or_absence()
 		};
 		let query = format!("UID SEARCH UID 1:2 SINCE {}", imap_date(since));
 		let (mut session, server) = script(vec![login(), step(&query, "@tag@ NO search failed\r\n")]).await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.is_err()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.is_err());
 		server.await.unwrap();
 		for id in ["old-kept", "old-gone"] {
 			assert!(shared.store().thread_row(&account.as_ref(), id, true).is_some());
@@ -489,19 +511,17 @@ async fn synthetic_mail_stays_visible_through_incomplete_rebuild_and_archives_af
 		};
 		let search = format!("UID SEARCH UID 1:1 SINCE {}", imap_date(now() - SYNC_DAYS * 86_400));
 		let (mut session, server) = script(vec![login(), step(&search, "@tag@ NO search failed\r\n")]).await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.is_err()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.is_err());
 		server.await.unwrap();
 		assert_eq!(shared.store().refs("a", old_id)[0].folder, INBOX);
 		assert_eq!(shared.store().message_uid("a", INBOX, old_id), None);
@@ -516,19 +536,17 @@ async fn synthetic_mail_stays_visible_through_incomplete_rebuild_and_archives_af
 			step("UID SEARCH UID 1", "* SEARCH 1\r\n@tag@ OK present\r\n"),
 		])
 		.await;
-		assert!(
-			!sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(!sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		assert_eq!(shared.store().refs("a", old_id)[0].folder, INBOX);
 
@@ -547,19 +565,17 @@ async fn synthetic_mail_stays_visible_through_incomplete_rebuild_and_archives_af
 			step("UID FETCH 1 (UID FLAGS BODY.PEEK[])", &body),
 		])
 		.await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		let store = shared.store();
 		let cached = &store.thread("a", old_id)[0];
@@ -607,19 +623,17 @@ async fn replacement_sent_mailbox_does_not_merge_reused_uid_at_same_validity() {
 			step("UID FETCH 1 (UID FLAGS BODY.PEEK[])", &body),
 		])
 		.await;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(SENT, "Sent2"),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(SENT, "Sent2"),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		let store = shared.store();
 		let cached = &store.thread("a", old_id)[0];
@@ -659,19 +673,17 @@ async fn empty_rebuild_archives_stale_synthetic_mail_but_preserves_pending_inten
 			..Default::default()
 		};
 		let (mut session, server) = script(vec![login()]).await;
-		assert!(
-			!sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(!sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		{
 			let store = shared.store();
@@ -682,19 +694,17 @@ async fn empty_rebuild_archives_stale_synthetic_mail_but_preserves_pending_inten
 			assert_eq!(store.actions("a")[0].id, action);
 			store.action_done("a", action);
 		}
-		assert!(
-			!sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(!sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		assert_eq!(shared.store().refs("a", protected)[0].folder, ARCHIVE);
 	})
 	.await
@@ -1022,19 +1032,17 @@ async fn initial_delivery_publishes_later_batches_and_retains_missing_uids() {
 		])
 		.await;
 		let mut flags = false;
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut flags,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut flags,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		assert!(!flags);
 		assert_eq!(shared.store().sync_uids("a", INBOX, 1, 51, None), [3, 51]);
@@ -1116,19 +1124,17 @@ async fn rejected_archive_refetches_the_inbox_uid_below_the_checkpoint() {
 			uid_next: Some(50),
 			..Default::default()
 		};
-		assert!(
-			sync_new(
-				&shared,
-				&mut session,
-				&account,
-				(INBOX, INBOX_NAME),
-				&mailbox,
-				&mut false,
-				&mut DeliveryRetry::default(),
-			)
-			.await
-			.unwrap()
-		);
+		assert!(sync_new(
+			&shared,
+			&mut session,
+			&account,
+			(INBOX, INBOX_NAME),
+			&mailbox,
+			&mut false,
+			&mut DeliveryRetry::default(),
+		)
+		.await
+		.unwrap());
 		server.await.unwrap();
 		assert_eq!(shared.store().sync_uids("a", INBOX, 1, 49, None), [7]);
 		assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Toast { .. })));
@@ -1533,7 +1539,15 @@ async fn polling_reconciles_initially_and_on_change_but_not_on_an_unchanged_wake
 				reconnect.notify_one();
 			};
 			let (result, ()) = tokio::join!(
-				session_loop(&shared, &account, &wake, &reconnect, &connected, (&mut backoff, &mut retry), true),
+				session_loop(
+					&shared,
+					&account,
+					&wake,
+					&reconnect,
+					&connected,
+					(&mut backoff, &mut retry),
+					true
+				),
 				server,
 			);
 			assert!(matches!(result, Ok(SessionEnd::Reconnect)));
@@ -1729,7 +1743,8 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 		let (shared, events) = state(&account);
 		if gatekeeper {
 			let store = shared.store();
-			let cached = mail_parse::parse(b"From: cached@example.test\r\nSubject: Cached\r\n\r\nbody", "cached").unwrap();
+			let cached =
+				mail_parse::parse(b"From: cached@example.test\r\nSubject: Cached\r\n\r\nbody", "cached").unwrap();
 			store.insert("a", ARCHIVE, None, true, true, &cached);
 			if matches!(start, InboxStart::Gatekeeper { blocked: true }) {
 				store.set_gate("a", "alice@example.test", Some("blocked"));
@@ -1746,7 +1761,10 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 		let initial_search = |has_next| {
 			if fresh {
 				let high = if has_next { 20 } else { u32::MAX };
-				format!("UID SEARCH UID 1:{high} SINCE {}", imap_date(now() - SYNC_DAYS * 86_400))
+				format!(
+					"UID SEARCH UID 1:{high} SINCE {}",
+					imap_date(now() - SYNC_DAYS * 86_400)
+				)
 			} else {
 				"UID SEARCH UID 20:20".into()
 			}
@@ -1772,12 +1790,25 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 			io.write_all(b"* OK ready\r\n").await.unwrap();
 			reply(&mut io, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 			reply(&mut io, select, initial).await;
-			reply(&mut io, &initial_search(!without_next), "* SEARCH 20\r\n@tag@ OK search\r\n").await;
+			reply(
+				&mut io,
+				&initial_search(!without_next),
+				"* SEARCH 20\r\n@tag@ OK search\r\n",
+			)
+			.await;
 			reply(&mut io, "UID FETCH 20 (UID RFC822.SIZE)", size20).await;
 			expect_command(&mut io, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 		};
 		let (lost, ()) = tokio::join!(
-			session_loop(&shared, &account, &wake, &reconnect, &connected, (&mut backoff, &mut retry), false),
+			session_loop(
+				&shared,
+				&account,
+				&wake,
+				&reconnect,
+				&connected,
+				(&mut backoff, &mut retry),
+				false
+			),
 			server,
 		);
 		assert!(lost.is_err());
@@ -1792,7 +1823,12 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 				"* 2 FETCH (UID 21 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
 			)
 			.await;
-			reply(io, "UID FETCH 21 (UID FLAGS BODY.PEEK[])", &body_from(21, false, "new@example.test")).await;
+			reply(
+				io,
+				"UID FETCH 21 (UID FLAGS BODY.PEEK[])",
+				&body_from(21, false, "new@example.test"),
+			)
+			.await;
 		}
 
 		let server = async {
@@ -1802,7 +1838,10 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 			reply(&mut live, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 			if gatekeeper {
 				// UID 21 arrived during the reconnect, before the first successful delivery pass.
-				assert_eq!(shared.store().gate("a", "cached@example.test").as_deref(), Some("accepted"));
+				assert_eq!(
+					shared.store().gate("a", "cached@example.test").as_deref(),
+					Some("accepted")
+				);
 				assert!(shared.store().meta("synced:a").is_none());
 				reply(&mut live, select, arrived).await;
 				let query = format!("UID SEARCH UID 1:21 SINCE {}", imap_date(now() - SYNC_DAYS * 86_400));
@@ -1831,7 +1870,12 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 				live.write_all(b"+ idling\r\n* 2 EXISTS\r\n").await.unwrap();
 				finish_idle(&mut live, &tag).await;
 				reply(&mut live, select, arrived).await;
-				reply(&mut live, "UID SEARCH UID 20:21", "* SEARCH 20 21\r\n@tag@ OK search\r\n").await;
+				reply(
+					&mut live,
+					"UID SEARCH UID 20:21",
+					"* SEARCH 20 21\r\n@tag@ OK search\r\n",
+				)
+				.await;
 				fetch_21(&mut live).await;
 			}
 			reply(&mut live, select, arrived).await;
@@ -1843,10 +1887,17 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 				assert_eq!(store.meta("synced:a").as_deref(), Some("1"));
 				assert_eq!(store.initial_inbox_pending("a"), fresh);
 			}
-			assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Status { state: "online", .. })));
+			assert!(events
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|e| matches!(e, Event::Status { state: "online", .. })));
 
 			live.write_all(b"+ idling\r\n").await.unwrap();
-			isolated.write_all(format!("{retry_tag}{completion}").as_bytes()).await.unwrap();
+			isolated
+				.write_all(format!("{retry_tag}{completion}").as_bytes())
+				.await
+				.unwrap();
 			finish_idle(&mut live, &tag).await;
 			if matches!(start, InboxStart::Gatekeeper { blocked: true }) {
 				// The recovery wake follows publication and triage.
@@ -1854,7 +1905,12 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 				return;
 			}
 			reply(&mut live, select, arrived).await;
-			reply(&mut live, "UID SEARCH UID 20:21", "* SEARCH 20 21\r\n@tag@ OK search\r\n").await;
+			reply(
+				&mut live,
+				"UID SEARCH UID 20:21",
+				"* SEARCH 20 21\r\n@tag@ OK search\r\n",
+			)
+			.await;
 			reply(&mut live, select, arrived).await;
 			expect_command(&mut live, "IDLE").await;
 			let store = shared.store();
@@ -1864,7 +1920,15 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 			reconnect.notify_one();
 		};
 		let (result, ()) = tokio::join!(
-			session_loop(&shared, &account, &wake, &reconnect, &connected, (&mut backoff, &mut retry), false),
+			session_loop(
+				&shared,
+				&account,
+				&wake,
+				&reconnect,
+				&connected,
+				(&mut backoff, &mut retry),
+				false
+			),
 			server,
 		);
 		assert!(matches!(result, Ok(SessionEnd::Reconnect)));
@@ -1878,7 +1942,11 @@ async fn stalled_inbox_retry_case(start: InboxStart) {
 				step("UID MOVE 20 \"Archive\"", "@tag@ OK moved\r\n"),
 			])
 			.await;
-			assert!(!run_actions(&shared, &mut session, &account, &action_folders(true), &Notify::new()).await.unwrap());
+			assert!(
+				!run_actions(&shared, &mut session, &account, &action_folders(true), &Notify::new())
+					.await
+					.unwrap()
+			);
 			server.await.unwrap();
 			let store = shared.store();
 			assert_eq!(store.refs("a", "m20@example.test")[0].folder, ARCHIVE);
@@ -1946,15 +2014,30 @@ async fn uidvalidity_reset_restarts_only_unfinished_initial_imports() {
 									&format!("UID FETCH {uid} (UID RFC822.SIZE)"),
 									&format!("* 1 FETCH (UID {uid} RFC822.SIZE 100)\r\n@tag@ OK size\r\n"),
 								),
-								step(&format!("UID FETCH {uid} (UID FLAGS BODY.PEEK[])"), &body_from(uid, false, sender)),
+								step(
+									&format!("UID FETCH {uid} (UID FLAGS BODY.PEEK[])"),
+									&body_from(uid, false, sender),
+								),
 							]);
 						}
 						let (mut session, server) = script(steps).await;
-						let mailbox = async_imap::types::Mailbox { uid_validity: Some(validity), uid_next, ..Default::default() };
+						let mailbox = async_imap::types::Mailbox {
+							uid_validity: Some(validity),
+							uid_next,
+							..Default::default()
+						};
 						assert_eq!(
-							sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-								.await
-								.unwrap(),
+							sync_new(
+								&shared,
+								&mut session,
+								&account,
+								(INBOX, INBOX_NAME),
+								&mailbox,
+								&mut false,
+								&mut retry
+							)
+							.await
+							.unwrap(),
 							!offloaded,
 						);
 						server.await.unwrap();
@@ -2017,7 +2100,11 @@ fn late_sent_delivery_accepts_correspondents_without_overriding_a_block() {
 				&shared,
 				&account,
 				DeliveryPublication {
-					selected: SelectedMailbox { folder: SENT, server: "Sent", validity: 7 },
+					selected: SelectedMailbox {
+						folder: SENT,
+						server: "Sent",
+						validity: 7
+					},
 					retry: None,
 				},
 				true,
@@ -2026,7 +2113,10 @@ fn late_sent_delivery_accepts_correspondents_without_overriding_a_block() {
 			(None, true),
 		);
 		let store = shared.store();
-		assert_eq!(store.gate("a", "known@example.test").as_deref(), gatekeeper.then_some("accepted"));
+		assert_eq!(
+			store.gate("a", "known@example.test").as_deref(),
+			gatekeeper.then_some("accepted")
+		);
 		assert_eq!(store.gate("a", "blocked@example.test").as_deref(), Some("blocked"));
 	}
 }
@@ -2081,7 +2171,12 @@ async fn server_search_discovers_historical_gatekeeper_senders_before_delivery_r
 						&format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK select\r\n"),
 					)
 					.await;
-					reply(&mut io, "UID SEARCH ALL", &format!("* SEARCH {search}\r\n@tag@ OK search\r\n")).await;
+					reply(
+						&mut io,
+						"UID SEARCH ALL",
+						&format!("* SEARCH {search}\r\n@tag@ OK search\r\n"),
+					)
+					.await;
 					reply(&mut io, &format!("UID FETCH {uids} (UID FLAGS BODY.PEEK[])"), &body).await;
 				}
 				reply(&mut io, "LOGOUT", "@tag@ OK logout\r\n").await;
@@ -2091,7 +2186,10 @@ async fn server_search_discovers_historical_gatekeeper_senders_before_delivery_r
 			result.unwrap();
 			{
 				let store = shared.store();
-				assert_eq!(store.gate("a", "alice@example.test").as_deref(), snapshot_known.then_some("accepted"));
+				assert_eq!(
+					store.gate("a", "alice@example.test").as_deref(),
+					snapshot_known.then_some("accepted")
+				);
 				assert_eq!(store.gate("a", "sent@example.test").as_deref(), Some("accepted"));
 				for addr in ["archive@example.test", "new@example.test", "screened@example.test"] {
 					assert_eq!(store.gate("a", addr), None, "{addr}");
@@ -2101,22 +2199,28 @@ async fn server_search_discovers_historical_gatekeeper_senders_before_delivery_r
 			}
 
 			if !snapshot_known {
-				let query = format!("UID SEARCH UID 1:{} SINCE {}", u32::MAX, imap_date(now() - SYNC_DAYS * 86_400));
-				let (mut session, server) = script(vec![login(), step(&query, "* SEARCH 20 21\r\n@tag@ OK search\r\n")]).await;
-				let mailbox = async_imap::types::Mailbox { uid_validity: Some(7), ..Default::default() };
-				assert!(
-					!sync_new(
-						&shared,
-						&mut session,
-						&account,
-						(INBOX, INBOX_NAME),
-						&mailbox,
-						&mut false,
-						&mut DeliveryRetry::inbox(),
-					)
-					.await
-					.unwrap()
+				let query = format!(
+					"UID SEARCH UID 1:{} SINCE {}",
+					u32::MAX,
+					imap_date(now() - SYNC_DAYS * 86_400)
 				);
+				let (mut session, server) =
+					script(vec![login(), step(&query, "* SEARCH 20 21\r\n@tag@ OK search\r\n")]).await;
+				let mailbox = async_imap::types::Mailbox {
+					uid_validity: Some(7),
+					..Default::default()
+				};
+				assert!(!sync_new(
+					&shared,
+					&mut session,
+					&account,
+					(INBOX, INBOX_NAME),
+					&mailbox,
+					&mut false,
+					&mut DeliveryRetry::inbox(),
+				)
+				.await
+				.unwrap());
 				server.await.unwrap();
 				let store = shared.store();
 				assert_eq!(store.gate("a", "alice@example.test").as_deref(), Some("accepted"));
@@ -2157,28 +2261,46 @@ async fn delayed_server_search_refreshes_inbox_before_its_search_reply() {
 			reply(&mut io, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 			reply(&mut io, "SELECT \"Archive\"", "* 0 EXISTS\r\n@tag@ OK selected\r\n").await;
 			reply(&mut io, "UID SEARCH TEXT \"hello\"", "* SEARCH\r\n@tag@ OK search\r\n").await;
-			reply(&mut io, "SELECT \"INBOX\"", "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK select\r\n")
-				.await;
-			reply(&mut io, "UID SEARCH TEXT \"hello\"", "* SEARCH 20\r\n@tag@ OK search\r\n").await;
+			reply(
+				&mut io,
+				"SELECT \"INBOX\"",
+				"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK select\r\n",
+			)
+			.await;
+			reply(
+				&mut io,
+				"UID SEARCH TEXT \"hello\"",
+				"* SEARCH 20\r\n@tag@ OK search\r\n",
+			)
+			.await;
 			let fetch = expect_command(&mut io, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 
 			// The inbox can reopen while the server search is still pending.
 			page(&shared, "work".into(), vec!["a".into()], PageRequest::Inbox).await;
-			io.write_all(body(20, false).replace("@tag@", &fetch).as_bytes()).await.unwrap();
+			io.write_all(body(20, false).replace("@tag@", &fetch).as_bytes())
+				.await
+				.unwrap();
 			let logout = expect_command(&mut io, "LOGOUT").await;
 			{
 				let events = events.lock().unwrap();
 				assert_eq!(
-					events.iter().filter(|event| matches!(event, Event::ToPage { script, .. } if script.contains(".search("))).count(),
+					events
+						.iter()
+						.filter(|event| matches!(event, Event::ToPage { script, .. } if script.contains(".search(")))
+						.count(),
 					1,
 					"only the initial search reply should exist before LOGOUT",
 				);
-				assert!(events.iter().any(|event| matches!(event, Event::Changed { accounts } if accounts == &["a"])));
+				assert!(events
+					.iter()
+					.any(|event| matches!(event, Event::Changed { accounts } if accounts == &["a"])));
 			}
 			let view = shared.store().inbox(&[account.as_ref()], now());
 			assert!(view.new_senders.is_empty());
 			assert_eq!(view.important.len(), 1);
-			io.write_all(format!("{logout} OK logout\r\n").as_bytes()).await.unwrap();
+			io.write_all(format!("{logout} OK logout\r\n").as_bytes())
+				.await
+				.unwrap();
 		};
 		tokio::join!(
 			page(
@@ -2205,7 +2327,11 @@ async fn server_search_during_initial_delivery_search_cannot_raise_the_cutoff() 
 		account.gatekeeper = true;
 		let (shared, _) = state(&account);
 		shared.folders.lock().unwrap().insert("a".into(), action_folders(true));
-		let query = format!("UID SEARCH UID 1:{} SINCE {}", u32::MAX, imap_date(now() - SYNC_DAYS * 86_400));
+		let query = format!(
+			"UID SEARCH UID 1:{} SINCE {}",
+			u32::MAX,
+			imap_date(now() - SYNC_DAYS * 86_400)
+		);
 		let server = async {
 			let (socket, _) = listener.accept().await.unwrap();
 			let mut delivery = BufReader::new(socket);
@@ -2221,32 +2347,59 @@ async fn server_search_during_initial_delivery_search_cannot_raise_the_cutoff() 
 				reply(&mut io, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 				reply(&mut io, "SELECT \"Archive\"", "* 0 EXISTS\r\n@tag@ OK selected\r\n").await;
 				reply(&mut io, "UID SEARCH ALL", "* SEARCH\r\n@tag@ OK search\r\n").await;
-				reply(&mut io, "SELECT \"INBOX\"", "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK select\r\n")
-					.await;
+				reply(
+					&mut io,
+					"SELECT \"INBOX\"",
+					"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK select\r\n",
+				)
+				.await;
 				reply(&mut io, "UID SEARCH ALL", "* SEARCH 21\r\n@tag@ OK search\r\n").await;
-				reply(&mut io, "UID FETCH 21 (UID FLAGS BODY.PEEK[])", &body_from(21, false, "new@example.test")).await;
+				reply(
+					&mut io,
+					"UID FETCH 21 (UID FLAGS BODY.PEEK[])",
+					&body_from(21, false, "new@example.test"),
+				)
+				.await;
 				reply(&mut io, "LOGOUT", "@tag@ OK logout\r\n").await;
 			};
 			let search = crate::mail_store::SearchQuery::default();
 			let (result, ()) = tokio::join!(server_search(&shared, &account, &search), search_server);
 			result.unwrap();
 			assert_eq!(shared.store().inbox_search_upper("a", 7), Some(21));
-			delivery.write_all(format!("* SEARCH\r\n{tag} OK empty Inbox\r\n").as_bytes()).await.unwrap();
+			delivery
+				.write_all(format!("* SEARCH\r\n{tag} OK empty Inbox\r\n").as_bytes())
+				.await
+				.unwrap();
 
 			reply(&mut delivery, &query, "* SEARCH 20 21\r\n@tag@ OK search\r\n").await;
-			reply(&mut delivery, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-				.await;
+			reply(
+				&mut delivery,
+				"UID FETCH 20 (UID RFC822.SIZE)",
+				"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+			)
+			.await;
 			reply(&mut delivery, "UID FETCH 20 (UID FLAGS BODY.PEEK[])", &body(20, false)).await;
 		};
 		let deliver = async {
 			let mut session = connect(&account).await.unwrap();
-			let mailbox = async_imap::types::Mailbox { uid_validity: Some(7), ..Default::default() };
+			let mailbox = async_imap::types::Mailbox {
+				uid_validity: Some(7),
+				..Default::default()
+			};
 			let mut retry = DeliveryRetry::inbox();
 			for expected_delivery in [false, true] {
 				assert_eq!(
-					sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-						.await
-						.unwrap(),
+					sync_new(
+						&shared,
+						&mut session,
+						&account,
+						(INBOX, INBOX_NAME),
+						&mailbox,
+						&mut false,
+						&mut retry
+					)
+					.await
+					.unwrap(),
 					expected_delivery,
 				);
 				assert_eq!(shared.store().initial_inbox_upper("a", 7), Some(0));
@@ -2273,7 +2426,11 @@ async fn initial_inbox_backfill_emits_changed_before_fetch_completes() {
 			store.sync_checkpoint("a", INBOX, INBOX_NAME, 7);
 			store.remember_inbox_search_sender("a", 7, 20, "alice@example.test");
 		}
-		let query = format!("UID SEARCH UID 1:{} SINCE {}", u32::MAX, imap_date(now() - SYNC_DAYS * 86_400));
+		let query = format!(
+			"UID SEARCH UID 1:{} SINCE {}",
+			u32::MAX,
+			imap_date(now() - SYNC_DAYS * 86_400)
+		);
 		let server = async {
 			let (socket, _) = listener.accept().await.unwrap();
 			let mut io = BufReader::new(socket);
@@ -2281,18 +2438,34 @@ async fn initial_inbox_backfill_emits_changed_before_fetch_completes() {
 			reply(&mut io, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 			reply(&mut io, &query, "* SEARCH 21\r\n@tag@ OK search\r\n").await;
 			expect_command(&mut io, "UID FETCH 21 (UID RFC822.SIZE)").await;
-			assert_eq!(shared.store().gate("a", "alice@example.test").as_deref(), Some("accepted"));
-			assert!(events.lock().unwrap().iter().any(|e| matches!(e, Event::Changed { accounts } if accounts == &["a"])));
+			assert_eq!(
+				shared.store().gate("a", "alice@example.test").as_deref(),
+				Some("accepted")
+			);
+			assert!(events
+				.lock()
+				.unwrap()
+				.iter()
+				.any(|e| matches!(e, Event::Changed { accounts } if accounts == &["a"])));
 			// Disconnect without a FETCH reply: the publication event already happened.
 		};
 		let deliver = async {
 			let mut session = connect(&account).await.unwrap();
-			let mailbox = async_imap::types::Mailbox { uid_validity: Some(7), ..Default::default() };
-			assert!(
-				sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut DeliveryRetry::inbox())
-					.await
-					.is_err()
-			);
+			let mailbox = async_imap::types::Mailbox {
+				uid_validity: Some(7),
+				..Default::default()
+			};
+			assert!(sync_new(
+				&shared,
+				&mut session,
+				&account,
+				(INBOX, INBOX_NAME),
+				&mailbox,
+				&mut false,
+				&mut DeliveryRetry::inbox()
+			)
+			.await
+			.is_err());
 		};
 		tokio::join!(deliver, server);
 	})
@@ -2332,7 +2505,10 @@ async fn done_moves_a_synthetic_inbox_search_hit_before_the_first_snapshot() {
 			reply(
 				&mut io,
 				"UID FETCH 20 (UID FLAGS BODY.PEEK[])",
-				&format!("* 1 FETCH (UID 20 FLAGS () BODY[] {{{}}}\r\n{raw})\r\n@tag@ OK fetch\r\n", raw.len()),
+				&format!(
+					"* 1 FETCH (UID 20 FLAGS () BODY[] {{{}}}\r\n{raw})\r\n@tag@ OK fetch\r\n",
+					raw.len()
+				),
 			)
 			.await;
 			reply(&mut io, "LOGOUT", "@tag@ OK logout\r\n").await;
@@ -2342,7 +2518,16 @@ async fn done_moves_a_synthetic_inbox_search_hit_before_the_first_snapshot() {
 		result.unwrap();
 		let thread = "20.7.inbox@a";
 		assert_eq!(shared.store().initial_inbox_upper("a", 7), None);
-		act(&shared, String::new(), Verb::Done, &[Item { account: "a".into(), thread: thread.into() }], None);
+		act(
+			&shared,
+			String::new(),
+			Verb::Done,
+			&[Item {
+				account: "a".into(),
+				thread: thread.into(),
+			}],
+			None,
+		);
 		{
 			let store = shared.store();
 			let actions = store.actions("a");
@@ -2350,9 +2535,16 @@ async fn done_moves_a_synthetic_inbox_search_hit_before_the_first_snapshot() {
 			assert_eq!(actions[0].refs[0].uid_validity, Some(7));
 		}
 		// Delivery can still see the search hit while Done is queued locally.
-		let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity: 7 };
-		let parsed = mail_parse::parse(b"From: alice@example.test\r\nSubject: No Message-ID\r\n\r\nbody\r\n", thread)
-			.unwrap();
+		let selected = SelectedMailbox {
+			folder: INBOX,
+			server: INBOX_NAME,
+			validity: 7,
+		};
+		let parsed = mail_parse::parse(
+			b"From: alice@example.test\r\nSubject: No Message-ID\r\n\r\nbody\r\n",
+			thread,
+		)
+		.unwrap();
 		assert_eq!(
 			publish_group(
 				&shared,
@@ -2369,7 +2561,9 @@ async fn done_moves_a_synthetic_inbox_search_hit_before_the_first_snapshot() {
 			step("UID MOVE 20 \"Archive\"", "@tag@ OK moved\r\n"),
 		])
 		.await;
-		assert!(!run_actions(&shared, &mut session, &account, &folders, &Notify::new()).await.unwrap());
+		assert!(!run_actions(&shared, &mut session, &account, &folders, &Notify::new())
+			.await
+			.unwrap());
 		server.await.unwrap();
 		{
 			let store = shared.store();
@@ -2377,22 +2571,40 @@ async fn done_moves_a_synthetic_inbox_search_hit_before_the_first_snapshot() {
 			assert_eq!(store.refs("a", thread)[0].folder, ARCHIVE);
 			assert_eq!(store.gate("a", "alice@example.test"), None);
 		}
-		let query = format!("UID SEARCH UID 1:{} SINCE {}", u32::MAX, imap_date(now() - SYNC_DAYS * 86_400));
-		let mailbox = async_imap::types::Mailbox { uid_validity: Some(7), ..Default::default() };
+		let query = format!(
+			"UID SEARCH UID 1:{} SINCE {}",
+			u32::MAX,
+			imap_date(now() - SYNC_DAYS * 86_400)
+		);
+		let mailbox = async_imap::types::Mailbox {
+			uid_validity: Some(7),
+			..Default::default()
+		};
 		let (mut session, server) = script(vec![
 			login(),
 			step(&query, "* SEARCH\r\n@tag@ OK empty Inbox\r\n"),
 			step(&query, "* SEARCH 21\r\n@tag@ OK new mail\r\n"),
-			step("UID FETCH 21 (UID RFC822.SIZE)", "* 1 FETCH (UID 21 RFC822.SIZE 100)\r\n@tag@ OK size\r\n"),
+			step(
+				"UID FETCH 21 (UID RFC822.SIZE)",
+				"* 1 FETCH (UID 21 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+			),
 			("UID FETCH 21 (UID FLAGS BODY.PEEK[])".into(), body(21, false)),
 		])
 		.await;
 		let mut retry = DeliveryRetry::inbox();
 		for expected_delivery in [false, true] {
 			assert_eq!(
-				sync_new(&shared, &mut session, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-					.await
-					.unwrap(),
+				sync_new(
+					&shared,
+					&mut session,
+					&account,
+					(INBOX, INBOX_NAME),
+					&mailbox,
+					&mut false,
+					&mut retry
+				)
+				.await
+				.unwrap(),
 				expected_delivery,
 			);
 			let store = shared.store();
@@ -2421,7 +2633,11 @@ fn gatekeeper_undo_survives_sent_and_historical_inbox_refetch() {
 	account.gatekeeper = true;
 	let (shared, _) = state(&account);
 	let addr = "alice@example.test";
-	let inbox = mail_parse::parse(b"From: alice@example.test\r\nSubject: Inbox\r\n\r\nbody", "inbox-message").unwrap();
+	let inbox = mail_parse::parse(
+		b"From: alice@example.test\r\nSubject: Inbox\r\n\r\nbody",
+		"inbox-message",
+	)
+	.unwrap();
 	let sent = mail_parse::parse(
 		b"From: me@example.test\r\nTo: alice@example.test\r\nCc: discovered@example.test\r\nSubject: Sent\r\n\r\nbody",
 		"sent-message",
@@ -2450,7 +2666,11 @@ fn gatekeeper_undo_survives_sent_and_historical_inbox_refetch() {
 				&shared,
 				&account,
 				DeliveryPublication {
-					selected: SelectedMailbox { folder, server, validity: 7 },
+					selected: SelectedMailbox {
+						folder,
+						server,
+						validity: 7
+					},
 					retry: None,
 				},
 				true,
@@ -2485,7 +2705,10 @@ async fn inbox_retry_does_not_overwrite_actions_on_its_message() {
 			if kind == "refresh_flags" {
 				let store = shared.store();
 				// The prior UID is cached; UID 20 itself is still eligible for retry.
-				let cached = Parsed { message_id: id.into(), ..Default::default() };
+				let cached = Parsed {
+					message_id: id.into(),
+					..Default::default()
+				};
 				store.insert("a", INBOX, Some(19), true, false, &cached);
 				store.queue_action("a", kind, &store.inbox_refs("a", id));
 			}
@@ -2509,7 +2732,10 @@ async fn inbox_retry_does_not_overwrite_actions_on_its_message() {
 					let store = shared.store();
 					if kind != "refresh_flags" {
 						// Search cached this message after the retry started.
-						let cached = Parsed { message_id: id.into(), ..Default::default() };
+						let cached = Parsed {
+							message_id: id.into(),
+							..Default::default()
+						};
 						store.insert("a", INBOX, Some(20), false, false, &cached);
 						store.queue_action("a", kind, &store.inbox_refs("a", id));
 						if kind == "seen" {
@@ -2523,7 +2749,10 @@ async fn inbox_retry_does_not_overwrite_actions_on_its_message() {
 				}
 				io.write_all(format!("{tag}{completion}").as_bytes()).await.unwrap();
 			};
-			let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }), server);
+			let (result, ()) = tokio::join!(
+				retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }),
+				server
+			);
 			assert!(!result.unwrap());
 			let store = shared.store();
 			assert!(store.actions("a").is_empty());
@@ -2551,14 +2780,22 @@ async fn inbox_retry_does_not_overwrite_remote_read_or_archive_after_search_cach
 		for archived in [false, true] {
 			let (account, listener) = listen().await;
 			let (shared, _) = state(&account);
-			let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity: 7 };
+			let selected = SelectedMailbox {
+				folder: INBOX,
+				server: INBOX_NAME,
+				validity: 7,
+			};
 			shared.store().sync_checkpoint("a", INBOX, INBOX_NAME, 7);
 			shared.folders.lock().unwrap().insert("a".into(), action_folders(true));
 			let server = async {
 				let examined = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] stable\r\n@tag@ OK examine\r\n";
 				let mut retry = flag_connection(&listener, examined).await;
-				reply(&mut retry, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-					.await;
+				reply(
+					&mut retry,
+					"UID FETCH 20 (UID RFC822.SIZE)",
+					"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+				)
+				.await;
 				let tag = expect_command(&mut retry, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 
 				let search_server = async {
@@ -2568,8 +2805,12 @@ async fn inbox_retry_does_not_overwrite_remote_read_or_archive_after_search_cach
 					reply(&mut io, "LOGIN \"me\" \"pw\"", "@tag@ OK login\r\n").await;
 					reply(&mut io, "SELECT \"Archive\"", "* 0 EXISTS\r\n@tag@ OK selected\r\n").await;
 					reply(&mut io, "UID SEARCH ALL", "* SEARCH\r\n@tag@ OK search\r\n").await;
-					reply(&mut io, "SELECT \"INBOX\"", "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] stable\r\n@tag@ OK select\r\n")
-						.await;
+					reply(
+						&mut io,
+						"SELECT \"INBOX\"",
+						"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] stable\r\n@tag@ OK select\r\n",
+					)
+					.await;
 					reply(&mut io, "UID SEARCH ALL", "* SEARCH 20\r\n@tag@ OK search\r\n").await;
 					let date = imap_date(now()).replace('-', " ");
 					let raw = format!(
@@ -2593,14 +2834,23 @@ async fn inbox_retry_does_not_overwrite_remote_read_or_archive_after_search_cach
 					steps.push(step("UID FETCH 20 (UID FLAGS)", "@tag@ OK flags\r\n"));
 					steps.push(step("UID SEARCH UID 20", "* SEARCH\r\n@tag@ OK gone\r\n"));
 				} else {
-					steps.push(step("UID FETCH 20 (UID FLAGS)", "* 1 FETCH (UID 20 FLAGS (\\Seen))\r\n@tag@ OK flags\r\n"));
+					steps.push(step(
+						"UID FETCH 20 (UID FLAGS)",
+						"* 1 FETCH (UID 20 FLAGS (\\Seen))\r\n@tag@ OK flags\r\n",
+					));
 				}
 				let (mut maintenance, maintenance_server) = script(steps).await;
 				assert!(reconcile_flags(&shared, &mut maintenance, "a", selected).await.unwrap());
 				maintenance_server.await.unwrap();
-				retry.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+				retry
+					.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+					.await
+					.unwrap();
 			};
-			let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }), server);
+			let (result, ()) = tokio::join!(
+				retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }),
+				server
+			);
 			assert!(!result.unwrap());
 			let thread = shared.store().thread("a", "m20@example.test");
 			if archived {
@@ -2626,19 +2876,30 @@ async fn inbox_retry_preserves_verified_rebind_or_absence_of_its_message() {
 		] {
 			let (account, listener) = listen().await;
 			let (shared, _) = state(&account);
-			let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity: 8 };
+			let selected = SelectedMailbox {
+				folder: INBOX,
+				server: INBOX_NAME,
+				validity: 8,
+			};
 			{
 				let store = shared.store();
 				store.sync_checkpoint("a", INBOX, INBOX_NAME, 7);
-				let stale = Parsed { message_id: id.into(), ..Default::default() };
+				let stale = Parsed {
+					message_id: id.into(),
+					..Default::default()
+				};
 				store.insert("a", INBOX, Some(1), false, false, &stale);
 				assert_eq!(store.sync_checkpoint("a", INBOX, INBOX_NAME, 8), (None, true));
 			}
 			let server = async {
 				let examined = "* 1 EXISTS\r\n* OK [UIDVALIDITY 8] stable\r\n@tag@ OK examine\r\n";
 				let mut retry = flag_connection(&listener, examined).await;
-				reply(&mut retry, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-					.await;
+				reply(
+					&mut retry,
+					"UID FETCH 20 (UID RFC822.SIZE)",
+					"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+				)
+				.await;
 				let tag = expect_command(&mut retry, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 
 				let query = format!("UID SEARCH HEADER Message-ID \"<{id}>\"");
@@ -2655,9 +2916,15 @@ async fn inbox_retry_preserves_verified_rebind_or_absence_of_its_message() {
 				let (mut maintenance, maintenance_server) = script(steps).await;
 				rebind_stale(&shared, &mut maintenance, "a", selected).await.unwrap();
 				maintenance_server.await.unwrap();
-				retry.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+				retry
+					.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+					.await
+					.unwrap();
 			};
-			let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 8, uid: 20 }), server);
+			let (result, ()) = tokio::join!(
+				retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 8, uid: 20 }),
+				server
+			);
 			assert_eq!(result.unwrap(), id != "m20@example.test");
 			let store = shared.store();
 			let thread = store.thread("a", id);
@@ -2691,7 +2958,10 @@ async fn inbox_retry_publishes_despite_unrelated_action_queue_and_completion() {
 				let store = shared.store();
 				store.sync_checkpoint("a", INBOX, INBOX_NAME, 7);
 				if already_archived {
-					let archived = Parsed { message_id: "m20@example.test".into(), ..Default::default() };
+					let archived = Parsed {
+						message_id: "m20@example.test".into(),
+						..Default::default()
+					};
 					store.insert("a", ARCHIVE, None, true, false, &archived);
 				}
 			}
@@ -2701,20 +2971,32 @@ async fn inbox_retry_publishes_despite_unrelated_action_queue_and_completion() {
 					"* 1 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n@tag@ OK examine\r\n",
 				)
 				.await;
-				reply(&mut io, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-					.await;
+				reply(
+					&mut io,
+					"UID FETCH 20 (UID RFC822.SIZE)",
+					"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+				)
+				.await;
 				let tag = expect_command(&mut io, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 				{
 					let store = shared.store();
-					let cached = Parsed { message_id: action_id.into(), ..Default::default() };
+					let cached = Parsed {
+						message_id: action_id.into(),
+						..Default::default()
+					};
 					store.insert(action_account, INBOX, Some(action_uid), false, false, &cached);
 					store.queue_action(action_account, "seen", &store.inbox_refs(action_account, action_id));
 					store.set_seen(action_account, &[action_id.into()], true);
 					store.action_done(action_account, store.actions(action_account)[0].id);
 				}
-				io.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+				io.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+					.await
+					.unwrap();
 			};
-			let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }), server);
+			let (result, ()) = tokio::join!(
+				retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }),
+				server
+			);
 			assert!(result.unwrap());
 			let store = shared.store();
 			assert!(store.thread("a", "m20@example.test")[0].body_loaded);
@@ -2748,12 +3030,18 @@ async fn inbox_retry_can_exceed_one_command_deadline_in_total() {
 			tokio::time::sleep(Duration::from_secs(65)).await;
 			let selected = format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 7] stable\r\n{tag} OK examine\r\n");
 			io.write_all(selected.as_bytes()).await.unwrap();
-			reply(&mut io, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-				.await;
+			reply(
+				&mut io,
+				"UID FETCH 20 (UID RFC822.SIZE)",
+				"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+			)
+			.await;
 
 			let tag = expect_command(&mut io, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 			tokio::time::sleep(Duration::from_secs(65)).await;
-			io.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+			io.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+				.await
+				.unwrap();
 		};
 
 		tokio::select! {
@@ -2784,8 +3072,12 @@ async fn inbox_retry_does_not_publish_after_live_scan_confirms_expunge() {
 			let server = async {
 				let examined = "* 1 EXISTS\r\n* OK [UIDVALIDITY 7] stable\r\n@tag@ OK examine\r\n";
 				let mut isolated = flag_connection(&listener, examined).await;
-				reply(&mut isolated, "UID FETCH 20 (UID RFC822.SIZE)", "* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n")
-					.await;
+				reply(
+					&mut isolated,
+					"UID FETCH 20 (UID RFC822.SIZE)",
+					"* 1 FETCH (UID 20 RFC822.SIZE 100)\r\n@tag@ OK size\r\n",
+				)
+				.await;
 				let tag = expect_command(&mut isolated, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 
 				let search = if present {
@@ -2794,13 +3086,25 @@ async fn inbox_retry_does_not_publish_after_live_scan_confirms_expunge() {
 					"* SEARCH\r\n@tag@ OK search\r\n"
 				};
 				let (mut live, live_server) = script(vec![login(), step("UID SEARCH UID 20:20", search)]).await;
-				let mailbox = async_imap::types::Mailbox { uid_validity: Some(7), uid_next: Some(21), ..Default::default() };
+				let mailbox = async_imap::types::Mailbox {
+					uid_validity: Some(7),
+					uid_next: Some(21),
+					..Default::default()
+				};
 				let mut retry = DeliveryRetry::inbox();
 				retry.select(INBOX_NAME, 7);
 				retry.lost(&[20]);
-				assert!(!sync_new(&shared, &mut live, &account, (INBOX, INBOX_NAME), &mailbox, &mut false, &mut retry)
-					.await
-					.unwrap());
+				assert!(!sync_new(
+					&shared,
+					&mut live,
+					&account,
+					(INBOX, INBOX_NAME),
+					&mailbox,
+					&mut false,
+					&mut retry
+				)
+				.await
+				.unwrap());
 				live_server.await.unwrap();
 				{
 					let store = shared.store();
@@ -2808,13 +3112,27 @@ async fn inbox_retry_does_not_publish_after_live_scan_confirms_expunge() {
 					let next = if present { 20 } else { 21 };
 					assert_eq!(store.sync_checkpoint("a", INBOX, INBOX_NAME, 7).0, Some(next));
 				}
-				isolated.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+				isolated
+					.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+					.await
+					.unwrap();
 			};
-			let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }), server);
+			let (result, ()) = tokio::join!(
+				retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }),
+				server
+			);
 			assert_eq!(result.unwrap(), present);
-			assert_eq!(shared.store().message_uid("a", INBOX, "m20@example.test"), present.then_some(20));
+			assert_eq!(
+				shared.store().message_uid("a", INBOX, "m20@example.test"),
+				present.then_some(20)
+			);
 			assert_eq!(shared.store().thread("a", "m20@example.test").is_empty(), !present);
-			let notifications = events.lock().unwrap().iter().filter(|event| matches!(event, Event::Notify { .. })).count();
+			let notifications = events
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|event| matches!(event, Event::Notify { .. }))
+				.count();
 			assert_eq!(notifications, usize::from(present));
 		}
 	})
@@ -2857,9 +3175,14 @@ async fn inbox_retry_does_not_publish_after_uidvalidity_changes() {
 			.await;
 			let tag = expect_command(&mut io, "UID FETCH 20 (UID FLAGS BODY.PEEK[])").await;
 			shared.store().sync_checkpoint("a", INBOX, INBOX_NAME, 8);
-			io.write_all(body(20, false).replace("@tag@", &tag).as_bytes()).await.unwrap();
+			io.write_all(body(20, false).replace("@tag@", &tag).as_bytes())
+				.await
+				.unwrap();
 		};
-		let (result, ()) = tokio::join!(retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }), server);
+		let (result, ()) = tokio::join!(
+			retry_inbox_uid(&shared, &account, InboxRetryUid { validity: 7, uid: 20 }),
+			server
+		);
 		assert!(!result.unwrap());
 		assert!(shared.store().sync_uids("a", INBOX, 20, 20, None).is_empty());
 		assert!(events.lock().unwrap().is_empty());
@@ -2961,7 +3284,15 @@ async fn unresolved_old_flags_do_not_block_idle_delivery() {
 				reconnect.notify_one();
 			};
 			let (result, ()) = tokio::join!(
-				session_loop(&shared, &account, &wake, &reconnect, &connected, (&mut backoff, &mut retry), false),
+				session_loop(
+					&shared,
+					&account,
+					&wake,
+					&reconnect,
+					&connected,
+					(&mut backoff, &mut retry),
+					false
+				),
 				server,
 			);
 			assert!(matches!(result, Ok(SessionEnd::Reconnect)));

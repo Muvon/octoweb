@@ -29,8 +29,13 @@ pub(crate) struct DeliveryRetry {
 enum Recovery {
 	#[default]
 	Normal,
-	Group { uids: Vec<u32>, last: u32 },
-	Sweep { last: u32 },
+	Group {
+		uids: Vec<u32>,
+		last: u32,
+	},
+	Sweep {
+		last: u32,
+	},
 	Background {
 		range: Option<(u32, u32)>,
 		last: u32,
@@ -42,7 +47,11 @@ impl DeliveryRetry {
 	pub(crate) fn inbox() -> Self {
 		Self {
 			mailbox: None,
-			recovery: Recovery::Background { range: None, last: 0, candidate: None },
+			recovery: Recovery::Background {
+				range: None,
+				last: 0,
+				candidate: None,
+			},
 		}
 	}
 
@@ -60,7 +69,12 @@ impl DeliveryRetry {
 
 	pub(crate) fn candidate(&self) -> Option<(u32, u32)> {
 		match (&self.mailbox, &self.recovery) {
-			(Some((_, validity)), Recovery::Background { candidate: Some(uid), .. }) => Some((*validity, *uid)),
+			(
+				Some((_, validity)),
+				Recovery::Background {
+					candidate: Some(uid), ..
+				},
+			) => Some((*validity, *uid)),
 			_ => None,
 		}
 	}
@@ -85,7 +99,10 @@ impl DeliveryRetry {
 	pub(crate) fn order(&self, uids: &mut Vec<u32>) -> usize {
 		match &self.recovery {
 			Recovery::Normal | Recovery::Background { range: None, .. } => uids.len(),
-			Recovery::Background { range: Some((low, high)), .. } => {
+			Recovery::Background {
+				range: Some((low, high)),
+				..
+			} => {
 				let start = uids.partition_point(|uid| uid < low);
 				let end = uids.partition_point(|uid| uid <= high);
 				uids[start..].rotate_left(end - start);
@@ -119,11 +136,18 @@ impl DeliveryRetry {
 		// Every FETCH is bounded by the delivery chunk size.
 		let last = chunk[0];
 		match &mut self.recovery {
-			Recovery::Normal => self.recovery = Recovery::Group { uids: chunk.to_vec(), last },
+			Recovery::Normal => {
+				self.recovery = Recovery::Group {
+					uids: chunk.to_vec(),
+					last,
+				}
+			}
 			Recovery::Group { uids, last: cursor } if chunk.len() == 1 && uids.binary_search(&last).is_ok() => {
 				*cursor = last;
 			}
-			Recovery::Background { range, last: cursor, .. } => {
+			Recovery::Background {
+				range, last: cursor, ..
+			} => {
 				// Give the rest of the group a turn before revisiting its first UID.
 				if range.is_none() {
 					*cursor = last;
@@ -139,7 +163,11 @@ impl DeliveryRetry {
 
 	pub(crate) fn complete(&mut self) {
 		self.recovery = match self.recovery {
-			Recovery::Background { .. } => Recovery::Background { range: None, last: 0, candidate: None },
+			Recovery::Background { .. } => Recovery::Background {
+				range: None,
+				last: 0,
+				candidate: None,
+			},
 			_ => Recovery::Normal,
 		};
 	}

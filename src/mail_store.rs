@@ -421,7 +421,11 @@ impl Store {
 		// Old Undo and an implicit decision both used NULL. Preserve existing
 		// rows on initialized accounts rather than risk undoing a user's choice.
 		let tx = self.conn.unchecked_transaction()?;
-		if tx.execute("INSERT OR IGNORE INTO meta VALUES('gatekeeper_explicit_clear_v1', '1')", [])? != 0 {
+		if tx.execute(
+			"INSERT OR IGNORE INTO meta VALUES('gatekeeper_explicit_clear_v1', '1')",
+			[],
+		)? != 0
+		{
 			tx.execute(
 				"UPDATE senders SET gate = ?1 WHERE gate IS NULL
 				 AND EXISTS (SELECT 1 FROM meta WHERE key = 'gk:' || senders.account)",
@@ -484,9 +488,9 @@ impl Store {
 			.optional()
 			.expect("read sync checkpoint");
 		// Legacy Sent UIDs have no recorded physical mailbox, unlike the fixed Inbox.
-		let reset = old.as_ref().is_some_and(|(v, name, _)| {
-			*v != validity || name.as_deref().map_or(folder == SENT, |n| n != server)
-		});
+		let reset = old
+			.as_ref()
+			.is_some_and(|(v, name, _)| *v != validity || name.as_deref().map_or(folder == SENT, |n| n != server));
 		let checkpoint = match old {
 			Some((_, Some(_), checkpoint)) if !reset => checkpoint,
 			_ => {
@@ -626,11 +630,18 @@ impl Store {
 		let observation = Arc::new(InboxRetryObservation {
 			// Include flag refreshes, which do not block normal delivery.
 			affected_ids: Mutex::new(
-				self.actions(account).into_iter().flat_map(|action| action.refs).map(|r| r.message_id).collect(),
+				self.actions(account)
+					.into_iter()
+					.flat_map(|action| action.refs)
+					.map(|r| r.message_id)
+					.collect(),
 			),
 			..InboxRetryObservation::default()
 		});
-		let previous = self.inbox_retries.borrow_mut().insert(account.to_owned(), (uid, Arc::downgrade(&observation)));
+		let previous = self
+			.inbox_retries
+			.borrow_mut()
+			.insert(account.to_owned(), (uid, Arc::downgrade(&observation)));
 		if let Some(previous) = previous.and_then(|(_, token)| token.upgrade()) {
 			previous.superseded.store(true, Ordering::Relaxed);
 		}
@@ -638,12 +649,16 @@ impl Store {
 	}
 
 	pub fn note_inbox_reconciliation(&self, account: &str, seen: &[(u32, bool)], gone: &[u32]) {
-		self.supersede_inbox_retry(account, |uid| seen.iter().any(|&(seen_uid, _)| seen_uid == uid) || gone.contains(&uid));
+		self.supersede_inbox_retry(account, |uid| {
+			seen.iter().any(|&(seen_uid, _)| seen_uid == uid) || gone.contains(&uid)
+		});
 	}
 
 	/// An unfiltered delivery scan can confirm absence even for an uncached UID.
 	pub fn note_inbox_scan(&self, account: &str, range: std::ops::RangeInclusive<u32>, found: &[u32]) {
-		self.supersede_inbox_retry(account, |uid| range.contains(&uid) && found.binary_search(&uid).is_err());
+		self.supersede_inbox_retry(account, |uid| {
+			range.contains(&uid) && found.binary_search(&uid).is_err()
+		});
 	}
 
 	fn supersede_inbox_retry(&self, account: &str, matches: impl FnOnce(u32) -> bool) {
@@ -657,7 +672,12 @@ impl Store {
 	}
 
 	fn invalidate_inbox_retry(&self, account: &str) {
-		if let Some(observation) = self.inbox_retries.borrow_mut().remove(account).and_then(|(_, token)| token.upgrade()) {
+		if let Some(observation) = self
+			.inbox_retries
+			.borrow_mut()
+			.remove(account)
+			.and_then(|(_, token)| token.upgrade())
+		{
 			observation.superseded.store(true, Ordering::Relaxed);
 		}
 	}
@@ -1524,7 +1544,8 @@ impl Store {
 				 ON CONFLICT(account, addr) DO UPDATE SET gate = excluded.gate WHERE senders.gate IS NULL",
 				params![account, addr],
 			)
-			.expect("accept known sender") != 0
+			.expect("accept known sender")
+			!= 0
 	}
 
 	// ── Outbox, drafts, queued actions, meta ────────────────────────────────
@@ -1680,7 +1701,11 @@ impl Store {
 			.expect("queue action");
 		if let Some((_, token)) = self.inbox_retries.borrow().get(account) {
 			if let Some(observation) = token.upgrade() {
-				observation.affected_ids.lock().unwrap().extend(refs.into_iter().map(|r| r.message_id));
+				observation
+					.affected_ids
+					.lock()
+					.unwrap()
+					.extend(refs.into_iter().map(|r| r.message_id));
 			}
 		}
 		self.bump_action_revision(account);
@@ -1707,9 +1732,14 @@ impl Store {
 	}
 
 	pub fn action_done(&self, account: &str, id: i64) {
-		if self.conn
-			.execute("DELETE FROM actions WHERE id = ?1 AND account = ?2", params![id, account])
-			.expect("action done") != 0
+		if self
+			.conn
+			.execute(
+				"DELETE FROM actions WHERE id = ?1 AND account = ?2",
+				params![id, account],
+			)
+			.expect("action done")
+			!= 0
 		{
 			self.bump_action_revision(account);
 		}
@@ -1789,12 +1819,16 @@ impl Store {
 
 	/// Older databases have only the online marker; do not restart their initial import.
 	pub fn initial_inbox_pending(&self, account: &str) -> bool {
-		self.meta(&format!("initial_inbox_import:{account}"))
-			.map_or_else(|| self.meta(&format!("synced:{account}")).is_none(), |state| state == "pending")
+		self.meta(&format!("initial_inbox_import:{account}")).map_or_else(
+			|| self.meta(&format!("synced:{account}")).is_none(),
+			|state| state == "pending",
+		)
 	}
 
 	pub fn finish_initial_inbox(&self, account: &str, validity: u32, covered_through: u32) {
-		if self.initial_inbox_upper(account, validity).is_some_and(|upper| upper <= covered_through)
+		if self
+			.initial_inbox_upper(account, validity)
+			.is_some_and(|upper| upper <= covered_through)
 			&& self.initial_inbox_pending(account)
 			&& self.sync_identity_matches(account, INBOX, "INBOX", validity)
 		{
@@ -1894,7 +1928,15 @@ impl Store {
 				params![account],
 			)
 			.expect("forget fts");
-		for table in ["messages", "threads", "senders", "folders", "outbox", "actions", "inbox_search_senders"] {
+		for table in [
+			"messages",
+			"threads",
+			"senders",
+			"folders",
+			"outbox",
+			"actions",
+			"inbox_search_senders",
+		] {
 			self.conn
 				.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])
 				.expect("forget account");
@@ -2249,7 +2291,10 @@ mod tests {
 	#[test]
 	fn gatekeeper_upgrade_preserves_ambiguous_legacy_null_decisions_once() {
 		let store = Store::in_memory();
-		store.conn.execute("DELETE FROM meta WHERE key = 'gatekeeper_explicit_clear_v1'", []).unwrap();
+		store
+			.conn
+			.execute("DELETE FROM meta WHERE key = 'gatekeeper_explicit_clear_v1'", [])
+			.unwrap();
 		store.set_meta("gk:a", "1");
 		store.set_sender("a", "legacy@example.test", "gate", None);
 		store.set_sender("b", "legacy@example.test", "gate", None);

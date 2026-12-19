@@ -2402,8 +2402,9 @@ fn main() {
 							}
 						}
 						Some("a2ui_open_url") => {
-							// A2UI `openUrl` — open in a new browser tab. The JS
-							// side allowlists http(s), but the surface is drawn from
+							// A2UI `openUrl` — open in a new browser tab, or hand
+							// mailto: / tel: to macOS. The JS side allowlists those
+							// schemes, but the surface is drawn from
 							// agent-authored content, so re-check on this side too.
 							if let Some(url) = v["url"].as_str() {
 								if url::is_agent_forbidden_scheme(url) {

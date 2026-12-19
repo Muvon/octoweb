@@ -24,12 +24,15 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use crate::config::{MailAccount, MailAlias, MailAuth, MailProvider, SmtpSecurity};
 use crate::mail_parse::{self, Parsed};
 use crate::mail_store::{
-	AccountRef, CopyProgress, InboxRetryObservation, MessageView, QueuedAction, ServerRef, Store, ARCHIVE, INBOX, JUNK, SENT,
+	AccountRef, CopyProgress, InboxRetryObservation, MessageView, QueuedAction, ServerRef, Store, ARCHIVE, INBOX, JUNK,
+	SENT,
 };
 
 #[path = "mail_sync_state.rs"]
 mod sync_state;
-use sync_state::{jittered_delay, next_delay, uid_interval, DeliveryRetry, MAX_BACKOFF, MIN_BACKOFF, POLL_MAX, POLL_MIN};
+use sync_state::{
+	jittered_delay, next_delay, uid_interval, DeliveryRetry, MAX_BACKOFF, MIN_BACKOFF, POLL_MAX, POLL_MIN,
+};
 
 const KEYCHAIN_SERVICE: &str = "octoweb.mail";
 /// Spec SYN-2: how far back the first sync reaches.
@@ -1635,7 +1638,13 @@ struct DeliveryPublication<'a> {
 	retry: Option<&'a InboxRetryObservation>,
 }
 
-fn discover_gatekeeper_sender(store: &Store, account: &Account, folder: &str, historical: bool, parsed: &Parsed) -> bool {
+fn discover_gatekeeper_sender(
+	store: &Store,
+	account: &Account,
+	folder: &str,
+	historical: bool,
+	parsed: &Parsed,
+) -> bool {
 	if !account.gatekeeper || !(folder == SENT || (folder == INBOX && historical)) {
 		return false;
 	}
@@ -1669,7 +1678,8 @@ fn publish_group(
 	let mut deferred = None;
 	let mut inserted_any = false;
 	for (uid, seen, parsed) in messages {
-		if pending.contains(&parsed.message_id) || retry.is_some_and(|observation| observation.affects(&parsed.message_id))
+		if pending.contains(&parsed.message_id)
+			|| retry.is_some_and(|observation| observation.affects(&parsed.message_id))
 		{
 			deferred = earliest_uid(deferred, Some(uid));
 			continue;
@@ -1782,7 +1792,9 @@ async fn sync_new(
 	}
 	let Some((lower, upper)) = interval else {
 		if folder == INBOX {
-			shared.store().finish_initial_inbox(key, validity, checkpoint.unwrap_or(1) - 1);
+			shared
+				.store()
+				.finish_initial_inbox(key, validity, checkpoint.unwrap_or(1) - 1);
 		}
 		retry.complete();
 		archive_rebuilt_synthetic(shared, key, selected);
@@ -1812,7 +1824,12 @@ async fn sync_new(
 	}
 	if let Some(prior_upper) = prior_upper {
 		// Search evidence arriving while this command is in flight cannot raise the cutoff.
-		let upper = found.iter().rev().copied().find(|uid| (lower..=upper).contains(uid)).unwrap_or(0);
+		let upper = found
+			.iter()
+			.rev()
+			.copied()
+			.find(|uid| (lower..=upper).contains(uid))
+			.unwrap_or(0);
 		record_initial_inbox(shared, account, validity, upper.max(prior_upper));
 	}
 	let mut new: Vec<u32> = found
@@ -1855,7 +1872,9 @@ async fn sync_new(
 }
 
 fn record_initial_inbox(shared: &Shared, account: &Account, validity: u32, upper: u32) {
-	let gate_changed = shared.store().remember_initial_inbox(&account.key, validity, upper, account.gatekeeper);
+	let gate_changed = shared
+		.store()
+		.remember_initial_inbox(&account.key, validity, upper, account.gatekeeper);
 	if gate_changed {
 		changed(shared, vec![account.key.clone()]);
 	}
@@ -2405,7 +2424,16 @@ async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify, r
 			}
 			if let Some(sent) = folders.sent {
 				let mailbox = timed("SELECT Sent", session.select(&sent)).await?;
-				sync_new(shared, &mut session, account, (SENT, &sent), &mailbox, &mut false, retry).await?;
+				sync_new(
+					shared,
+					&mut session,
+					account,
+					(SENT, &sent),
+					&mailbox,
+					&mut false,
+					retry,
+				)
+				.await?;
 				let validity = mailbox
 					.uid_validity
 					.filter(|v| *v != 0)
@@ -2565,7 +2593,11 @@ struct InboxRetryUid {
 }
 
 async fn retry_inbox_uid(shared: &Shared, account: &Account, job: InboxRetryUid) -> Result<bool, String> {
-	let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity: job.validity };
+	let selected = SelectedMailbox {
+		folder: INBOX,
+		server: INBOX_NAME,
+		validity: job.validity,
+	};
 	let observation = {
 		let store = shared.store();
 		if !selected.matches(&store, &account.key)
@@ -2584,7 +2616,10 @@ async fn retry_inbox_uid(shared: &Shared, account: &Account, job: InboxRetryUid)
 		shared,
 		&mut session,
 		account,
-		DeliveryPublication { selected, retry: Some(&observation) },
+		DeliveryPublication {
+			selected,
+			retry: Some(&observation),
+		},
 		&[job.uid],
 		&mut false,
 		&mut DeliveryRetry::default(),
@@ -3118,8 +3153,13 @@ async fn server_search(
 			let Some(parsed) = mail_parse::parse(raw, &fallback) else {
 				continue;
 			};
-			gate_changed |=
-				discover_gatekeeper_sender(&store, account, local, historical_upper.is_some_and(|upper| uid <= upper), &parsed);
+			gate_changed |= discover_gatekeeper_sender(
+				&store,
+				account,
+				local,
+				historical_upper.is_some_and(|upper| uid <= upper),
+				&parsed,
+			);
 			if account.gatekeeper && local == INBOX && historical_upper.is_none() {
 				if let Some(selected) = selected {
 					store.remember_inbox_search_sender(&account.key, selected.validity, uid, &parsed.from.addr);
@@ -3206,7 +3246,8 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 		}
 		PageRequest::Search { query, id, server } => {
 			let reply = |hits, searching, error| {
-				let mut data = serde_json::json!({ "query": query, "hits": hits, "searching": searching, "error": error });
+				let mut data =
+					serde_json::json!({ "query": query, "hits": hits, "searching": searching, "error": error });
 				if let Some(id) = id {
 					data["id"] = id.into();
 				}

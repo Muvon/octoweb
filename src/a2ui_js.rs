@@ -50,6 +50,8 @@ pub const CORE: &str = r##"
     return model;
   }
   // v1.0 `updateDataModel`: an explicit null value deletes the key at `path`.
+  // An array slot becomes null instead of being removed, so the elements after
+  // it keep their indexes.
   function a2uiPtrDelete(model, path) {
     if (!path || path === '/') return {};
     const parts = a2uiPtrParts(path);
@@ -61,8 +63,12 @@ pub const CORE: &str = r##"
     }
     if (cur == null || typeof cur !== 'object') return model;
     const last = parts[parts.length - 1];
-    if (Array.isArray(cur)) cur.splice(Number(last), 1);
-    else delete cur[last];
+    if (Array.isArray(cur)) {
+      const index = Number(last);
+      if (Number.isInteger(index) && index >= 0 && index < cur.length) cur[index] = null;
+    } else {
+      delete cur[last];
+    }
     return model;
   }
 
@@ -86,7 +92,11 @@ pub const CORE: &str = r##"
   // paint and reports each distinct problem once.
   const A2UI_MAX_PENDING_ERRORS = 50;
   const a2uiPendingErrors = [];
+  // A check listens while it evaluates its condition, so it can show the first
+  // error as the failure message even when that error was already pending.
+  let a2uiErrorListener = null;
   function a2uiReportError(code, message) {
+    if (a2uiErrorListener) a2uiErrorListener(message);
     if (a2uiPendingErrors.length >= A2UI_MAX_PENDING_ERRORS) return;
     if (a2uiPendingErrors.some(e => e.code === code && e.message === message)) return;
     a2uiPendingErrors.push({ code, message });
@@ -96,19 +106,38 @@ pub const CORE: &str = r##"
   }
 
   // One CheckRule ({condition, message}). Null when it passes, else the
-  // ValidationResult it failed with: the
-  // result's own `message` wins over the rule's, a plain `false` takes the
-  // rule's, and `severity` defaults to "error". Only "error" blocks an action.
+  // ValidationResult it failed with. Message precedence (protocol, "DynamicBoolean
+  // and CheckRule Coercion"): a FunctionCall condition shows the rule's message
+  // first, then the result's, then the function's own default message; an @path
+  // condition shows the result's message first and the rule's as the fallback.
+  // A plain `false` takes the rule's. A condition that throws or reports an error
+  // fails with the rule's message, or the error's when the rule has none
+  // (protocol, "Failure Propagation"). `severity` defaults to "error"; only
+  // "error" blocks an action.
   const A2UI_SEVERITIES = ['error', 'warning', 'info'];
+  const A2UI_CHECK_FALLBACK_MESSAGE = 'Validation failed';
   function a2uiCheckFailure(check, scope) {
     if (!check || typeof check !== 'object') return null;
     const condition = check.condition;
-    const result = a2uiResolveValue(condition, scope);
+    let evaluationError;
+    const outerListener = a2uiErrorListener;
+    a2uiErrorListener = message => { if (evaluationError === undefined) evaluationError = message; };
+    let result;
+    try { result = a2uiResolveValue(condition, scope); } finally { a2uiErrorListener = outerListener; }
     if (a2uiTruthy(result)) return null;
+    const ruleMessage = typeof check.message === 'string' ? check.message : undefined;
+    if (evaluationError !== undefined) {
+      return { message: ruleMessage !== undefined ? ruleMessage : evaluationError, severity: 'error' };
+    }
     const isResult = !!result && typeof result === 'object' && !Array.isArray(result)
       && typeof result.valid === 'boolean';
+    const isCall = !!condition && typeof condition === 'object' && typeof condition['@call'] === 'string';
+    let ownMessage = isResult && result.message != null ? String(result.message) : undefined;
+    if (ownMessage === undefined && isCall) ownMessage = a2uiDefaultMessage(condition, scope);
+    const preferred = isCall ? [ruleMessage, ownMessage] : [ownMessage, ruleMessage];
+    const message = preferred.find(m => m !== undefined);
     return {
-      message: String((isResult && result.message) || check.message || 'validation failed'),
+      message: message !== undefined ? message : A2UI_CHECK_FALLBACK_MESSAGE,
       severity: isResult && A2UI_SEVERITIES.indexOf(result.severity) >= 0 ? result.severity : 'error',
     };
   }
@@ -122,42 +151,71 @@ pub const CORE: &str = r##"
     try { return fn(); } finally { a2uiActivated = false; }
   }
 
-  // Plain stringification for validation/formatting args — unlike a2uiToStr
-  // it never drills into objects looking for something prettier to show.
-  function a2uiValStr(v) {
-    if (v == null) return '';
-    if (typeof v === 'object') {
-      try { return JSON.stringify(v); } catch (e) { return ''; }
-    }
-    return String(v);
-  }
-
   const A2UI_MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June',
     'July', 'August', 'September', 'October', 'November', 'December'];
   const A2UI_MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const A2UI_DAYS_LONG = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
   const A2UI_DAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-  const A2UI_DATE_TOKENS = /yyyy|yy|MMMM|MMM|MM|M|EEEE|E|dd|d|HH|H|hh|h|mm|ss|a/g;
+  const A2UI_DATE_TOKENS = /yyyy|yy|MMMM|MMM|MM|M|EEEE|EEE|EE|E|dd|d|HH|H|hh|h|mm|ss|a/g;
 
-  // Unicode TR35 subset used by the catalog's `formatDate`. An ISO input that
-  // carries a zone ("Z" or ±hh:mm) is read in UTC so the rendered date matches
-  // the instant the agent wrote; a zoneless one is read as local wall time.
+  // An ISO 8601 timestamp: year, month, day, optionally hh:mm[:ss[.fff]], and an
+  // optional "Z" or ±hh[:]mm offset. It is read here rather than by `new Date(string)`
+  // because that parser is not portable: JavaScriptCore reads "2026-01-15Z" as
+  // an invalid date, and a date-only string would otherwise shift with the
+  // viewer's time zone.
+  const A2UI_TIMESTAMP = /^([+-]?\d{4,6})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?)?(Z|[+-]\d{2}:?\d{2})?$/;
+  const A2UI_TIMESTAMP_OFFSET = /^([+-])(\d{2}):?(\d{2})$/;
+  const A2UI_MS_PER_MINUTE = 60000;
+  const A2UI_MINUTES_PER_HOUR = 60;
+  const A2UI_MAX_OFFSET_HOURS = 23;
+  const A2UI_MAX_OFFSET_MINUTES = 59;
+  const A2UI_FRACTION_DIGITS = 3;
+
+  // Parses a timestamp into {instant, shifted}: `shifted` carries the wall clock
+  // as written in its UTC fields, `instant` is the moment it names (a value with
+  // no offset is read as UTC). Null for text that is not a timestamp or whose
+  // fields do not exist, such as 2026-02-30 or minute 60.
+  function a2uiParseTimestamp(value) {
+    const m = A2UI_TIMESTAMP.exec(value);
+    if (!m) return null;
+    const field = group => (m[group] === undefined ? 0 : Number(m[group]));
+    const fraction = m[7] === undefined ? 0 : Number((m[7] + '00').slice(0, A2UI_FRACTION_DIGITS));
+    let offsetMinutes = 0;
+    if (m[8] !== undefined && m[8] !== 'Z') {
+      const offset = A2UI_TIMESTAMP_OFFSET.exec(m[8]);
+      if (Number(offset[2]) > A2UI_MAX_OFFSET_HOURS || Number(offset[3]) > A2UI_MAX_OFFSET_MINUTES) return null;
+      offsetMinutes = (offset[1] === '-' ? -1 : 1) * (Number(offset[2]) * A2UI_MINUTES_PER_HOUR + Number(offset[3]));
+    }
+    const shifted = new Date(0);
+    shifted.setUTCFullYear(Number(m[1]), field(2) - 1, field(3));
+    shifted.setUTCHours(field(4), field(5), field(6), fraction);
+    // Date rolls an impossible field over; a field that did not survive is invalid.
+    const survived = shifted.getUTCFullYear() === Number(m[1]) && shifted.getUTCMonth() === field(2) - 1
+      && shifted.getUTCDate() === field(3) && shifted.getUTCHours() === field(4)
+      && shifted.getUTCMinutes() === field(5) && shifted.getUTCSeconds() === field(6);
+    const instant = new Date(shifted.getTime() - offsetMinutes * A2UI_MS_PER_MINUTE);
+    return survived && !isNaN(instant.getTime()) ? { instant, shifted } : null;
+  }
+
+  // Unicode TR35 subset used by the catalog's `formatDate`. The wall clock the
+  // agent wrote is what renders, whatever the viewer's time zone; only the
+  // "ISO" format reports the instant, in UTC.
   function a2uiFormatDate(value, format) {
-    const raw = a2uiValStr(value);
+    const raw = a2uiToStr(value);
     if (!raw) return '';
-    const d = new Date(raw);
-    if (isNaN(d.getTime())) return '';
+    const parsed = a2uiParseTimestamp(raw);
+    if (!parsed) return '';
     const fmt = format == null || format === '' ? 'yyyy-MM-dd' : String(format);
-    if (fmt === 'ISO') return d.toISOString();
-    const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw);
-    const year   = zoned ? d.getUTCFullYear() : d.getFullYear();
-    const month  = (zoned ? d.getUTCMonth() : d.getMonth()) + 1;
-    const day    = zoned ? d.getUTCDate() : d.getDate();
-    const dow    = zoned ? d.getUTCDay() : d.getDay();
-    const hour   = zoned ? d.getUTCHours() : d.getHours();
-    const minute = zoned ? d.getUTCMinutes() : d.getMinutes();
-    const second = zoned ? d.getUTCSeconds() : d.getSeconds();
+    if (fmt === 'ISO') return parsed.instant.toISOString();
+    const d = parsed.shifted;
+    const year   = d.getUTCFullYear();
+    const month  = d.getUTCMonth() + 1;
+    const day    = d.getUTCDate();
+    const dow    = d.getUTCDay();
+    const hour   = d.getUTCHours();
+    const minute = d.getUTCMinutes();
+    const second = d.getUTCSeconds();
     const pad = n => (n < 10 ? '0' + n : String(n));
     return fmt.replace(A2UI_DATE_TOKENS, tok => {
       switch (tok) {
@@ -168,7 +226,7 @@ pub const CORE: &str = r##"
         case 'MM':   return pad(month);
         case 'M':    return String(month);
         case 'EEEE': return A2UI_DAYS_LONG[dow];
-        case 'E':    return A2UI_DAYS_SHORT[dow];
+        case 'EEE': case 'EE': case 'E': return A2UI_DAYS_SHORT[dow];
         case 'dd':   return pad(day);
         case 'd':    return String(day);
         case 'HH':   return pad(hour);
@@ -186,9 +244,13 @@ pub const CORE: &str = r##"
   // ── regex: the A2UI dialect and its static safety check ─────────────────────────────────
   // A portable subset of ECMAScript patterns in Unicode mode with no flags.
   // The pattern is parsed here, which rejects what the dialect forbids
-  // (backreferences, lookbehind, named groups, \p{}, \c, octal, inline flags),
-  // then checked for catastrophic backtracking, and only then handed to the
-  // engine. Anything rejected is an EXPRESSION_ERROR and the check fails.
+  // (backreferences, lookbehind, nested lookahead, named groups, \p{}, \c, octal,
+  // inline flags), then checked for catastrophic backtracking, and only then
+  // handed to the engine. Anything rejected is an EXPRESSION_ERROR and the check
+  // fails. The backtracking check follows the protocol's four rules; where the
+  // protocol states a work budget (ambiguity across repeats, the cost over a
+  // 4,096-code-point value) this models it as a few small estimates rather than
+  // simulating the engine.
   const A2UI_REGEX_MAX_PATTERN = 256; // code points
   const A2UI_REGEX_MAX_VALUE = 4096;  // code points
   const A2UI_REGEX_CACHE_LIMIT = 200;
@@ -235,7 +297,8 @@ pub const CORE: &str = r##"
 
   // Pattern -> tree. Alternations hold sequences, a sequence holds quantified
   // items {atom, min, max, lazy} (max is Infinity when unbounded), and an atom
-  // is a char set, a group, a lookahead or a zero-width assertion.
+  // is a char set, a group, a lookahead or a zero-width assertion (`start` is
+  // set on "^"). A lookahead cannot hold another lookahead.
   function a2uiParseRegex(pattern) {
     const cps = Array.from(pattern);
     let i = 0;
@@ -243,6 +306,7 @@ pub const CORE: &str = r##"
     const isHex = c => c !== undefined && /^[0-9a-fA-F]$/.test(c);
     const isDigit = c => c !== undefined && /^[0-9]$/.test(c);
     const eat = c => (cps[i] === c ? (i++, true) : false);
+    let insideLookahead = false;
 
     function hexValue(count) {
       let s = '';
@@ -344,7 +408,13 @@ pub const CORE: &str = r##"
         case '(':
           if (eat('?')) {
             if (eat(':')) return { t: 'group', body: groupBody() };
-            if (eat('=') || eat('!')) return { t: 'look', body: groupBody() };
+            if (eat('=') || eat('!')) {
+              if (insideLookahead) fail('nested lookahead is not allowed');
+              insideLookahead = true;
+              const body = groupBody();
+              insideLookahead = false;
+              return { t: 'look', body };
+            }
             if (cps[i] === '<') {
               fail(cps[i + 1] === '=' || cps[i + 1] === '!'
                 ? 'lookbehind is not allowed' : 'named groups are not allowed');
@@ -354,7 +424,8 @@ pub const CORE: &str = r##"
           return { t: 'group', body: groupBody() };
         case '[': return { t: 'char', set: charClass() };
         case '.': return { t: 'char', set: A2UI_SET_DOT };
-        case '^': case '$': return { t: 'assert' };
+        case '^': return { t: 'assert', start: true };
+        case '$': return { t: 'assert' };
         case '\\': {
           const e = escape(false);
           if (e.assert) return { t: 'assert' };
@@ -451,18 +522,145 @@ pub const CORE: &str = r##"
     const branches = atom.body.branches;
     return branches.length === 1 && branches[0].items.length === 1 ? branches[0].items[0] : null;
   }
+  // A bounded repeat this much wider than 1 backtracks like an unbounded one
+  // when it faces an unbounded repeat.
+  const A2UI_REGEX_WIDE_SPAN = 64;
+  const A2UI_REGEX_CHOICE_BUDGET = 4096;      // bounded backtracking choices a pattern may add up to
+  const A2UI_REGEX_MAX_ZERO_WIDTH_REPEAT = 16;
+  const A2UI_REGEX_MAX_WORK_DEGREE = 3;       // worst-case work above ~4 x (4,096 code points)^2
+  function a2uiRxWide(item) {
+    return item.max !== Infinity && item.max - item.min > A2UI_REGEX_WIDE_SPAN;
+  }
   // A repeated plain character set (through any single-item groups), or null.
   function a2uiRxSetItem(item) {
     let it = item;
     let unbounded = it.max === Infinity;
+    let wide = a2uiRxWide(it);
     for (let sole = a2uiRxSoleItem(it.atom); sole; sole = a2uiRxSoleItem(it.atom)) {
       it = sole;
       unbounded = unbounded || it.max === Infinity;
+      wide = wide || a2uiRxWide(it);
     }
-    return it.atom.t === 'char' ? { set: it.atom.set, unbounded } : null;
+    return it.atom.t === 'char' ? { set: it.atom.set, unbounded, wide } : null;
   }
+  // Every code point `n` can consume.
+  function a2uiRxChars(n) {
+    switch (n.t) {
+      case 'char': return n.set;
+      case 'group': case 'look': return a2uiRxChars(n.body);
+      case 'alt': return a2uiSetNormalize([].concat(...n.branches.map(a2uiRxChars)));
+      case 'seq': return a2uiSetNormalize([].concat(...n.items.map(it => a2uiRxChars(it.atom))));
+    }
+    return [];
+  }
+  // What can come right after items[index]: what the following items start
+  // with, through nullable ones, plus the content of a lookahead among them.
+  function a2uiRxFollow(items, index) {
+    let out = [];
+    for (let j = index + 1; j < items.length; j++) {
+      const atom = items[j].atom;
+      out = out.concat(atom.t === 'look' ? a2uiRxChars(atom.body) : a2uiRxFirst(atom));
+      if (!a2uiRxItemNullable(items[j])) break;
+    }
+    return a2uiSetNormalize(out);
+  }
+  function a2uiRxBranchesOverlap(branches) {
+    const firsts = branches.map(a2uiRxFirst);
+    for (let a = 0; a < firsts.length; a++) {
+      for (let b = a + 1; b < firsts.length; b++) {
+        if (a2uiSetsOverlap(firsts[a], firsts[b])) return true;
+      }
+    }
+    return false;
+  }
+
+  function a2uiSatMul(a, b) { return Math.min(a * b, A2UI_REGEX_CHOICE_BUDGET + 1); }
+  function a2uiSatPow(base, exp) {
+    if (base <= 1) return base;
+    let out = 1;
+    for (let k = 0; k < exp && out <= A2UI_REGEX_CHOICE_BUDGET; k++) out = a2uiSatMul(out, base);
+    return out;
+  }
+  // How many ways a repeated alternation can split the same text: the branch
+  // count of every alternation whose branches can start alike, multiplied by
+  // the bounds of the repeats around it. Capped just above the choice budget.
+  function a2uiRxBranchFactor(n) {
+    switch (n.t) {
+      case 'group': return a2uiRxBranchFactor(n.body);
+      case 'alt': {
+        const factors = n.branches.map(a2uiRxBranchFactor);
+        return a2uiRxBranchesOverlap(n.branches)
+          ? Math.min(factors.reduce((sum, f) => sum + f, 0), A2UI_REGEX_CHOICE_BUDGET + 1)
+          : Math.max(...factors);
+      }
+      case 'seq': return n.items.reduce((acc, it) => a2uiSatMul(acc, a2uiSatPow(a2uiRxBranchFactor(it.atom), it.max)), 1);
+    }
+    return 1;
+  }
+  // How many ways one pass of a repeated body can end earlier or later inside
+  // a run of characters that `again` (the next pass) can also start with: each
+  // variable-count repeat over such characters offers its span of lengths.
+  function a2uiRxSplitFactor(n, again) {
+    switch (n.t) {
+      case 'group': return a2uiRxSplitFactor(n.body, again);
+      case 'alt': return Math.max(...n.branches.map(b => a2uiRxSplitFactor(b, again)));
+      case 'seq': return n.items.reduce((acc, it) => {
+        let ways = a2uiSatPow(a2uiRxSplitFactor(it.atom, again), it.max);
+        if (it.min < it.max && a2uiSetsOverlap(a2uiRxChars(it.atom), again)) {
+          ways = a2uiSatMul(ways, it.max - it.min + 1);
+        }
+        return a2uiSatMul(acc, ways);
+      }, 1);
+    }
+    return 1;
+  }
+
+  // Rules 2 and 3 for one quantified item of a sequence; the first one broken,
+  // as text, or null.
+  function a2uiRxRepeatUnsafe(it, items, index) {
+    if (it.max > 1 && a2uiRxHasUnbounded(it.atom)) {
+      return 'a repeat above 1 contains an unbounded repeat';
+    }
+    const repeatedGroup = it.max > 1 && it.atom.t === 'group';
+    if (repeatedGroup) {
+      const body = it.atom.body;
+      const start = a2uiRxFirst(body);
+      if (start.length > 0 && a2uiRxNullable(body)) {
+        return 'a repeat above 1 contains an item that can match nothing and also consume';
+      }
+      if (start.length === 0 && it.max > A2UI_REGEX_MAX_ZERO_WIDTH_REPEAT) {
+        return 'a zero-width item is repeated more than ' + A2UI_REGEX_MAX_ZERO_WIDTH_REPEAT + ' times';
+      }
+      if (a2uiSatPow(a2uiRxSplitFactor(body, start), it.max) > A2UI_REGEX_CHOICE_BUDGET) {
+        return 'a repeat above 1 can split the same text in too many ways';
+      }
+    }
+    if (it.max === Infinity) {
+      let target = it.atom;
+      for (let sole = a2uiRxSoleItem(target); sole && sole.min === 1 && sole.max === 1; sole = a2uiRxSoleItem(target)) {
+        target = sole.atom;
+      }
+      if (target.t === 'group' && target.body.branches.length > 1 && a2uiRxBranchesOverlap(target.body.branches)) {
+        return 'an unbounded repeat of an alternation whose branches start alike';
+      }
+    } else if (repeatedGroup) {
+      const factor = a2uiRxBranchFactor(it.atom);
+      if (factor > 1) {
+        let choices = a2uiSatPow(factor, it.max);
+        if (it.min < it.max && a2uiSetsOverlap(a2uiRxChars(it.atom), a2uiRxFollow(items, index))) {
+          choices = a2uiSatMul(choices, it.max - it.min + 1);
+        }
+        if (choices > A2UI_REGEX_CHOICE_BUDGET) {
+          return 'a bounded repeat of an alternation whose branches start alike tries too many ways';
+        }
+      }
+    }
+    return null;
+  }
+
   // The first safety rule the tree breaks, as text, or null when it is safe.
-  // (The length rule is applied by the parser.)
+  // (The length rule is applied by the parser; a2uiRxUnsafePattern adds the
+  // whole-pattern work estimate.)
   function a2uiRxUnsafe(n) {
     switch (n.t) {
       case 'group': case 'look': return a2uiRxUnsafe(n.body);
@@ -473,35 +671,21 @@ pub const CORE: &str = r##"
         }
         return null;
       case 'seq': {
-        for (const it of n.items) {
-          if (it.max > 1 && a2uiRxHasUnbounded(it.atom)) {
-            return 'a repeat above 1 contains an unbounded repeat';
-          }
-          if (it.max === Infinity) {
-            let target = it.atom;
-            for (let sole = a2uiRxSoleItem(target); sole && sole.min === 1 && sole.max === 1; sole = a2uiRxSoleItem(target)) {
-              target = sole.atom;
-            }
-            if (target.t === 'group' && target.body.branches.length > 1) {
-              const firsts = target.body.branches.map(a2uiRxFirst);
-              for (let a = 0; a < firsts.length; a++) {
-                for (let b = a + 1; b < firsts.length; b++) {
-                  if (a2uiSetsOverlap(firsts[a], firsts[b])) {
-                    return 'an unbounded repeat of an alternation whose branches start alike';
-                  }
-                }
-              }
-            }
-          }
-          const inner = a2uiRxUnsafe(it.atom);
-          if (inner) return inner;
+        for (let index = 0; index < n.items.length; index++) {
+          const it = n.items[index];
+          const reason = a2uiRxRepeatUnsafe(it, n.items, index) || a2uiRxUnsafe(it.atom);
+          if (reason) return reason;
         }
+        // Rule 4: an unbounded repeat facing an unbounded one, or a wide bounded
+        // one, over shared characters, with only items that can match nothing
+        // between them.
         const sets = n.items.map(a2uiRxSetItem);
         for (let a = 0; a < sets.length; a++) {
-          if (!sets[a] || !sets[a].unbounded) continue;
+          if (!sets[a] || !(sets[a].unbounded || sets[a].wide)) continue;
           for (let b = a + 1; b < sets.length; b++) {
-            if (sets[b] && sets[b].unbounded && a2uiSetsOverlap(sets[a].set, sets[b].set)) {
-              return 'two adjacent unbounded repeats match the same characters';
+            const faces = sets[b] && (sets[a].unbounded ? sets[b].unbounded || sets[b].wide : sets[b].unbounded);
+            if (faces && a2uiSetsOverlap(sets[a].set, sets[b].set)) {
+              return 'two adjacent repeats, one unbounded, match the same characters';
             }
             if (!a2uiRxItemNullable(n.items[b])) break;
           }
@@ -512,6 +696,49 @@ pub const CORE: &str = r##"
     return null;
   }
 
+  // Items of a sequence with each plain single-branch group spliced in.
+  function a2uiRxFlatten(seq) {
+    return seq.items.flatMap(it => {
+      const branches = it.atom.t === 'group' ? it.atom.body.branches : null;
+      return it.min === 1 && it.max === 1 && branches && branches.length === 1 ? a2uiRxFlatten(branches[0]) : [it];
+    });
+  }
+  // Worst-case backtracking as a power of the value length, for one position
+  // of the match: each unbounded repeat that can hand characters back to what
+  // follows it multiplies the work by the length; repeats that cannot cost one
+  // pass. Lookaheads are atomic, so they add no more than the largest.
+  function a2uiRxWorkDegree(n) {
+    switch (n.t) {
+      case 'group': case 'look': return a2uiRxWorkDegree(n.body);
+      case 'alt': return Math.max(...n.branches.map(a2uiRxWorkDegree));
+      case 'seq': {
+        const items = a2uiRxFlatten(n);
+        let handBack = 0;
+        let loops = 0;
+        let inner = 0;
+        items.forEach((it, index) => {
+          if (it.max === Infinity) {
+            loops = 1;
+            if (a2uiSetsOverlap(a2uiRxChars(it.atom), a2uiRxFollow(items, index))) handBack++;
+          }
+          inner = Math.max(inner, a2uiRxWorkDegree(it.atom));
+        });
+        return Math.max(handBack, loops, inner);
+      }
+    }
+    return 0;
+  }
+  // Rule 4's work estimate: one more power of the value length when the match
+  // can start at any position. Only a pattern whose every branch begins with
+  // "^" is anchored.
+  function a2uiRxUnsafePattern(tree) {
+    const reason = a2uiRxUnsafe(tree);
+    if (reason) return reason;
+    const anchored = tree.branches.every(b => b.items.length > 0 && b.items[0].atom.start === true);
+    const degree = (anchored ? 0 : 1) + a2uiRxWorkDegree(tree);
+    return degree >= A2UI_REGEX_MAX_WORK_DEGREE ? 'backtracking can take too long on a long value' : null;
+  }
+
   // Parse + check + compile once per pattern; the verdict is cached because a
   // bound regex is re-evaluated on every keystroke.
   const a2uiRegexCache = new Map();
@@ -519,7 +746,7 @@ pub const CORE: &str = r##"
     let entry = a2uiRegexCache.get(pattern);
     if (entry) return entry;
     try {
-      const reason = a2uiRxUnsafe(a2uiParseRegex(pattern));
+      const reason = a2uiRxUnsafePattern(a2uiParseRegex(pattern));
       if (reason) throw new Error('unsafe pattern (' + reason + ')');
       entry = { re: new RegExp(pattern, 'u') };
     } catch (e) {
@@ -530,6 +757,91 @@ pub const CORE: &str = r##"
     return entry;
   }
 
+  // A value longer than 4,096 code points never matches and is not an error.
+  function a2uiRegexValueTooLong(text) {
+    return text.length > A2UI_REGEX_MAX_VALUE && Array.from(text).length > A2UI_REGEX_MAX_VALUE;
+  }
+
+  // What `length` measures: the characters of a string (as the reference counts
+  // them, in UTF-16 units) or the elements of an array. Anything else has none.
+  function a2uiLengthOf(value) {
+    return typeof value === 'string' || Array.isArray(value) ? value.length : 0;
+  }
+
+  // Source of a decimal number literal, shared by numeric strings and the
+  // `formatString` grammar: optional sign, digits with an optional point or a
+  // leading point, optional exponent. No hex, no underscores, no Infinity or NaN.
+  const A2UI_DECIMAL_SOURCE = '[+-]?(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?';
+  const A2UI_DECIMAL_STRING = new RegExp('^' + A2UI_DECIMAL_SOURCE + '$');
+
+  // `decimals` is a number: a string or boolean is a type error, not a value to
+  // coerce. Reports and returns false for one.
+  function a2uiDecimalsValid(name, decimals) {
+    if (decimals == null || typeof decimals === 'number') return true;
+    a2uiReportError('EXPRESSION_ERROR', name + ' needs a number for decimals.');
+    return false;
+  }
+
+  // The reference parseNumericValue: a number as is, a boolean as 1 or 0, a
+  // decimal string (surrounding whitespace allowed) as its value, and anything
+  // else, including a blank string or null, as NaN rather than 0.
+  function a2uiParseNumeric(value) {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return A2UI_DECIMAL_STRING.test(trimmed) ? Number(trimmed) : NaN;
+    }
+    return NaN;
+  }
+
+  // `and` / `or` take at least two values (catalog `minItems`). Reports and
+  // returns null when they do not.
+  const A2UI_MIN_LOGICAL_VALUES = 2;
+  function a2uiLogicalValues(name, values) {
+    if (Array.isArray(values) && values.length >= A2UI_MIN_LOGICAL_VALUES) return values;
+    a2uiReportError('EXPRESSION_ERROR', name + ' requires at least ' + A2UI_MIN_LOGICAL_VALUES + ' values.');
+    return null;
+  }
+
+  // Arguments catalog.json marks `required`, per function. A call that leaves
+  // one out is an EXPRESSION_ERROR; one that passes null or an unset binding
+  // still supplied it.
+  const A2UI_FN_REQUIRED_ARGS = {
+    required: ['value'], regex: ['value', 'pattern'], length: ['value'], numeric: ['value'], email: ['value'],
+    formatString: ['value'], formatNumber: ['value'], formatCurrency: ['value', 'currency'],
+    formatDate: ['value', 'format'], pluralize: ['value', 'other'], openUrl: ['url'],
+    and: ['values'], or: ['values'], not: ['value'],
+  };
+
+  // The message the reference gives a failed validation function, for a check
+  // whose rule has none. Each receives the resolved arguments of the call.
+  const A2UI_DEFAULT_MESSAGES = {
+    required: () => 'This field is required.',
+    email: () => 'Please enter a valid email address (e.g. user@example.com).',
+    regex: ({ value }) => (a2uiRegexValueTooLong(a2uiToStr(value))
+      ? 'Value exceeds the maximum length for pattern matching.'
+      : 'Value does not match required pattern.'),
+    length: ({ value, min, max }) => (min != null && a2uiLengthOf(value) < Number(min)
+      ? 'Minimum length is ' + min + '.'
+      : 'Maximum length is ' + max + '.'),
+    numeric: ({ value, min, max }) => {
+      const n = a2uiParseNumeric(value);
+      if (!isFinite(n)) return 'Value must be a valid number.';
+      return min != null && n < Number(min) ? 'Minimum value is ' + min + '.' : 'Maximum value is ' + max + '.';
+    },
+  };
+  // The default message of a FunctionCall condition, or undefined when its
+  // function has none (the logic and formatting functions).
+  function a2uiDefaultMessage(call, scope) {
+    const name = call['@call'];
+    if (!Object.prototype.hasOwnProperty.call(A2UI_DEFAULT_MESSAGES, name)) return undefined;
+    const args = {};
+    const rawArgs = call.args || {};
+    for (const k in rawArgs) args[k] = a2uiResolveValue(rawArgs[k], scope);
+    return A2UI_DEFAULT_MESSAGES[name](args);
+  }
+
   // Every function the A2UI v1.0 basic catalog defines. Each takes the
   // resolved `args` object plus the surrounding data scope.
   const A2UI_FN = {
@@ -537,43 +849,48 @@ pub const CORE: &str = r##"
     // reference renderer returns a plain boolean and a2uiTruthy takes either.
     required: ({ value }) =>
       value != null && value !== '' && !(Array.isArray(value) && value.length === 0),
-    email: ({ value }) => /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(a2uiValStr(value)),
+    email: ({ value }) => /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(a2uiToStr(value)),
     regex: ({ value, pattern }) => {
-      const compiled = a2uiCompileRegex(a2uiValStr(pattern));
+      const compiled = a2uiCompileRegex(a2uiToStr(pattern));
       if (compiled.error) {
         a2uiReportError('EXPRESSION_ERROR', 'regex pattern rejected: ' + compiled.error);
         return false;
       }
-      const text = a2uiValStr(value);
-      // Longer values never match, and are not an error.
-      if (text.length > A2UI_REGEX_MAX_VALUE && Array.from(text).length > A2UI_REGEX_MAX_VALUE) return false;
+      const text = a2uiToStr(value);
+      if (a2uiRegexValueTooLong(text)) return false;
       return compiled.re.test(text);
     },
     length: ({ value, min, max }) => {
-      const len = a2uiValStr(value).length;
+      const len = a2uiLengthOf(value);
       return (min == null || len >= Number(min)) && (max == null || len <= Number(max));
     },
-    // Range check, not a "looks like a number" check — with neither bound
-    // there is nothing to violate, which is what the reference does too.
+    // The value must parse as a decimal number (see a2uiParseNumeric) even when
+    // no bound is given: blank, null and unparseable values are invalid.
     numeric: ({ value, min, max }) => {
-      if (min == null && max == null) return true;
-      const n = Number(value);
+      const n = a2uiParseNumeric(value);
       if (!isFinite(n)) return false;
       return (min == null || n >= Number(min)) && (max == null || n <= Number(max));
     },
 
     // ── Logic
-    and: ({ values }) => Array.isArray(values) && values.every(a2uiTruthy),
-    or:  ({ values }) => Array.isArray(values) && values.some(a2uiTruthy),
+    and: ({ values }) => {
+      const operands = a2uiLogicalValues('and', values);
+      return operands ? operands.every(a2uiTruthy) : undefined;
+    },
+    or: ({ values }) => {
+      const operands = a2uiLogicalValues('or', values);
+      return operands ? operands.some(a2uiTruthy) : undefined;
+    },
     not: ({ value }) => !a2uiTruthy(value),
 
     // ── Formatting
-    formatString: ({ value }, scope) => a2uiInterpolate(a2uiValStr(value), scope),
+    formatString: ({ value }, scope) => a2uiInterpolate(a2uiToStr(value), scope),
     formatDate: ({ value, format }) => a2uiFormatDate(value, format),
     formatNumber: ({ value, decimals, grouping }) => {
-      const n = Number(value);
+      if (!a2uiDecimalsValid('formatNumber', decimals)) return undefined;
+      const n = a2uiParseNumeric(value);
       if (!isFinite(n)) return '';
-      const opts = { useGrouping: grouping == null ? true : !!grouping };
+      const opts = { useGrouping: grouping == null ? true : a2uiTruthy(grouping) };
       if (decimals != null) {
         opts.minimumFractionDigits = Number(decimals);
         opts.maximumFractionDigits = Number(decimals);
@@ -582,7 +899,8 @@ pub const CORE: &str = r##"
       catch (e) { return decimals != null ? n.toFixed(Number(decimals)) : String(n); }
     },
     formatCurrency: ({ value, currency, decimals, grouping }) => {
-      const n = Number(value);
+      if (!a2uiDecimalsValid('formatCurrency', decimals)) return undefined;
+      const n = a2uiParseNumeric(value);
       if (!isFinite(n)) return '';
       const code = currency == null || currency === '' ? 'USD' : String(currency).toUpperCase();
       const digits = decimals == null ? 2 : Number(decimals);
@@ -590,15 +908,15 @@ pub const CORE: &str = r##"
         return new Intl.NumberFormat(undefined, {
           style: 'currency',
           currency: code,
-          useGrouping: grouping == null ? true : !!grouping,
+          useGrouping: grouping == null ? true : a2uiTruthy(grouping),
           minimumFractionDigits: digits,
           maximumFractionDigits: digits,
         }).format(n);
       } catch (e) { return code + ' ' + n.toFixed(digits); }
     },
     pluralize: (args) => {
-      const n = Number(args.value);
-      if (!isFinite(n)) return a2uiValStr(args.other);
+      const n = a2uiParseNumeric(args.value);
+      if (!isFinite(n)) return a2uiToStr(args.other);
       // Exact 0/1/2 win over the CLDR category so "no items"/"a pair" read
       // naturally in locales that lump them into `other`.
       let cat = null;
@@ -610,7 +928,7 @@ pub const CORE: &str = r##"
         catch (e) { cat = 'other'; }
       }
       const picked = args[cat] != null ? args[cat] : args.other;
-      return a2uiValStr(picked);
+      return a2uiToStr(picked);
     },
 
     // ── Side effects. openUrl routes through Rust so the URL opens as a real
@@ -620,9 +938,13 @@ pub const CORE: &str = r##"
         a2uiReportError('EXPRESSION_ERROR', 'openUrl needs a user click and cannot run from a property or a check.');
         return undefined;
       }
-      const u = a2uiValStr(url);
-      // v1.0 mandates an http(s)-only allowlist: no javascript:, no data:.
-      if (!/^https?:\/\//i.test(u)) return undefined;
+      const u = a2uiToStr(url);
+      // Navigation context of the URL security policy: nothing is opened unless
+      // the URL passes as written, and the report carries only the redacted URL.
+      if (!a2uiNavigationUrlAllowed(u)) {
+        a2uiReportError('URL_BLOCKED', 'URL_BLOCKED: ' + a2uiRedactUrl(u));
+        return undefined;
+      }
       window.ipc.postMessage(JSON.stringify({ type: 'a2ui_open_url', url: u }));
       return undefined;
     },
@@ -643,6 +965,17 @@ pub const CORE: &str = r##"
   // (`fn(name: value, …)`) or a literal. `\${` is an escaped marker. Parsing
   // yields ordinary ValueRef nodes, so resolution reuses a2uiResolveValue.
   const A2UI_MAX_EXPR_DEPTH = 10;
+
+  // Tokens are matched with sticky regexes in Unicode mode, so a non-ASCII
+  // letter or an astral code point is one character, not two halves.
+  // Names (functions and arguments) are XID_Start or "_" then XID_Continue; a
+  // path segment adds "/", "." and "-" and, for `@index`, "@".
+  const A2UI_NUMBER_START = /[+-]?(?:[0-9]|\.[0-9])/y;
+  const A2UI_NUMBER_LITERAL = new RegExp(A2UI_DECIMAL_SOURCE, 'y');
+  const A2UI_PATH_TOKEN = /[\p{XID_Continue}\/.@-]*/uy;
+  const A2UI_NAME = /[\p{XID_Start}_]\p{XID_Continue}*/uy;
+  const A2UI_NAME_CHAR = /\p{XID_Continue}/uy;
+  const A2UI_FUNCTION_NAME = /^@?[\p{XID_Start}_]\p{XID_Continue}*$/u;
 
   // Index of the `}` closing a `${` that opened at `from`. Quoted spans are
   // skipped so a brace inside a string literal doesn't unbalance the scan.
@@ -702,7 +1035,7 @@ pub const CORE: &str = r##"
     const st = { s, i: 0 };
     const node = a2uiParseExprAt(st, depth);
     a2uiSkipWs(st);
-    if (st.i < st.s.length) throw new Error('trailing characters in expression');
+    if (st.i < st.s.length) throw new Error('Unexpected characters in expression');
     return node;
   }
   function a2uiParseExprAt(st, depth) {
@@ -716,26 +1049,31 @@ pub const CORE: &str = r##"
     }
     const c = st.s.charAt(st.i);
     if (c === "'" || c === '"') return a2uiParseStrLit(st);
-    if (/[0-9]/.test(c) || (c === '-' && /[0-9]/.test(st.s.charAt(st.i + 1)))) return a2uiParseNumLit(st);
+    if (a2uiMatchAt(st, A2UI_NUMBER_START) !== null) return a2uiParseNumLit(st);
     if (a2uiKeyword(st, 'true')) return true;
     if (a2uiKeyword(st, 'false')) return false;
     if (a2uiKeyword(st, 'null')) return '';
-    const token = a2uiParsePathTok(st);
+    const token = a2uiMatchAt(st, A2UI_PATH_TOKEN);
+    st.i += token.length;
     a2uiSkipWs(st);
-    if (st.s.charAt(st.i) === '(') return a2uiParseCall(st, token, depth);
+    if (st.s.charAt(st.i) === '(') {
+      if (!A2UI_FUNCTION_NAME.test(token)) throw new Error('Invalid function name "' + token + '"');
+      return a2uiParseCall(st, token, depth);
+    }
     return token ? { '@path': token } : '';
   }
+  // The text a sticky `re` matches at the cursor, or null; does not advance.
+  function a2uiMatchAt(st, re) {
+    re.lastIndex = st.i;
+    const match = re.exec(st.s);
+    return match ? match[0] : null;
+  }
+  // A keyword is not one when more name characters follow: `trueish` is a path.
   function a2uiKeyword(st, kw) {
     if (st.s.substr(st.i, kw.length) !== kw) return false;
-    const next = st.s.charAt(st.i + kw.length);
-    if (next && /[A-Za-z0-9_]/.test(next)) return false;
+    if (a2uiMatchAt({ s: st.s, i: st.i + kw.length }, A2UI_NAME_CHAR) !== null) return false;
     st.i += kw.length;
     return true;
-  }
-  function a2uiParsePathTok(st) {
-    const start = st.i;
-    while (st.i < st.s.length && /[A-Za-z0-9/._@-]/.test(st.s.charAt(st.i))) st.i++;
-    return st.s.slice(start, st.i);
   }
   function a2uiParseStrLit(st) {
     const q = st.s.charAt(st.i++);
@@ -754,21 +1092,25 @@ pub const CORE: &str = r##"
     return out;
   }
   function a2uiParseNumLit(st) {
-    const start = st.i;
-    if (st.s.charAt(st.i) === '-') st.i++;
-    while (st.i < st.s.length && /[0-9.]/.test(st.s.charAt(st.i))) st.i++;
-    return Number(st.s.slice(start, st.i));
+    const text = a2uiMatchAt(st, A2UI_NUMBER_LITERAL);
+    st.i += text.length;
+    // A second point or an exponent with no digits belongs to a malformed
+    // literal, not to a token that follows it.
+    if (/[.eE]/.test(st.s.charAt(st.i))) throw new Error('Invalid number literal');
+    const n = Number(text);
+    if (!isFinite(n)) throw new Error('Number literal out of range');
+    return n;
   }
   function a2uiParseCall(st, name, depth) {
     st.i++; // consume "("
     const args = {};
     a2uiSkipWs(st);
     while (st.i < st.s.length && st.s.charAt(st.i) !== ')') {
-      const start = st.i;
-      while (st.i < st.s.length && /[A-Za-z0-9_]/.test(st.s.charAt(st.i))) st.i++;
-      const argName = st.s.slice(start, st.i);
+      const argName = a2uiMatchAt(st, A2UI_NAME) || '';
+      st.i += argName.length;
       a2uiSkipWs(st);
-      if (st.s.charAt(st.i) !== ':') throw new Error('expected ":" after argument "' + argName + '"');
+      if (st.s.charAt(st.i) !== ':') throw new Error('Expected ":" after argument name');
+      if (argName === '') throw new Error('Expected an argument name before ":"');
       st.i++;
       args[argName] = a2uiParseExprAt(st, depth + 1);
       a2uiSkipWs(st);
@@ -779,11 +1121,17 @@ pub const CORE: &str = r##"
     return { '@call': name, args };
   }
   // A template the parser rejects renders as its own literal text — a broken
-  // expression should look wrong, not blank out the surrounding sentence.
+  // expression should look wrong, not blank out the surrounding sentence — and
+  // is reported as an EXPRESSION_ERROR.
   function a2uiInterpolate(src, scope) {
     const raw = String(src == null ? '' : src);
     let parts;
-    try { parts = a2uiParseTemplate(raw, 0); } catch (e) { return raw; }
+    try {
+      parts = a2uiParseTemplate(raw, 0);
+    } catch (e) {
+      a2uiReportError('EXPRESSION_ERROR', 'formatString: ' + String(e && e.message ? e.message : e));
+      return raw;
+    }
     return parts.map(p => {
       const v = (p && typeof p === 'object') ? a2uiResolveValue(p, scope) : p;
       return v == null ? '' : a2uiToStr(v);
@@ -827,8 +1175,14 @@ pub const CORE: &str = r##"
         a2uiReportError('EXPRESSION_ERROR', 'Unknown function "' + name + '".');
         return undefined;
       }
-      const args = {};
       const rawArgs = v.args || {};
+      const missing = (A2UI_FN_REQUIRED_ARGS[name] || [])
+        .find(k => !Object.prototype.hasOwnProperty.call(rawArgs, k));
+      if (missing !== undefined) {
+        a2uiReportError('EXPRESSION_ERROR', 'Function "' + name + '" is missing its required argument "' + missing + '".');
+        return undefined;
+      }
+      const args = {};
       for (const k in rawArgs) args[k] = a2uiResolveValue(rawArgs[k], scope);
       try {
         return A2UI_FN[name](args, scope || {});
@@ -860,24 +1214,16 @@ pub const CORE: &str = r##"
     return path.charAt(0) === '/' ? path : null;
   }
 
-  // Stringify a resolved value for display in a text/input slot. Avoids the
-  // `String({...})` → "[object Object]" trap when the agent points a text
-  // binding at an object subtree: we drill into common content fields, fall
-  // back to compact JSON, and only ever pass scalars through unchanged.
+  // Stringify a resolved value for display and for function arguments, by the
+  // v1.0 type conversion rule (protocol, "Type conversion"): null and undefined
+  // are empty, scalars use their standard form, and arrays and objects become
+  // compact JSON. Avoids the `String({...})` → "[object Object]" trap.
   function a2uiToStr(v) {
     if (v == null) return '';
     // JSON.parse has already decoded JSON escapes. Any backslash sequences
     // still present are literal user/model data (often code or a regex) and
     // must survive rendering byte-for-byte.
-    if (typeof v === 'string') return v;
-    if (typeof v === 'number' || typeof v === 'boolean') return String(v);
-    if (Array.isArray(v)) return v.map(a2uiToStr).join(', ');
     if (typeof v === 'object') {
-      // Try common text-bearing keys before serializing.
-      const keys = ['text', 'label', 'title', 'name', 'value', 'content'];
-      for (const k of keys) {
-        if (typeof v[k] === 'string') return v[k];
-      }
       try { return JSON.stringify(v); } catch (e) { return ''; }
     }
     return String(v);
@@ -975,16 +1321,170 @@ pub const CORE: &str = r##"
     return Object.prototype.hasOwnProperty.call(A2UI_ICON_PATHS, name) ? A2UI_ICON_PATHS[name] : null;
   }
 
-  // Media URL gate (guide, "Media URLs"): trim whitespace and control
-  // characters, drop the tab/newline/CR a URL parser ignores, then accept only
-  // http(s) written with `//` and a host. Returns '' for anything else. The
-  // guide also allows data: and relative paths; the sidebar has no page base
-  // and takes no inline media, so it stays http(s)-only.
+  // URL security policy (guide, "Media URLs" and `openUrl`; baseline of the URL
+  // security policy proposal). A URL is checked as written and never cleaned up:
+  // URL parsers drop or trim whitespace and control characters and read a
+  // backslash as a slash, so a URL that contains any of them could reach another
+  // scheme or host than the one it shows.
+  const A2UI_URL_UNSAFE = /[\s\\\p{Cc}\p{Cf}]/u;
+  const A2UI_HTTP_URL = /^(https?):\/\/([^\/?#]*)/i;
+  const A2UI_NAVIGATION_SCHEME = /^(?:mailto|tel):/i;
+  const A2UI_URL_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+  const A2UI_KNOWN_URL_SCHEMES = ['javascript', 'vbscript', 'file', 'blob', 'ftp', 'mailto', 'tel'];
+  const A2UI_DEFAULT_PORTS = { http: '80', https: '443' };
+  // A port is digits without a leading zero (but "0" itself is fine) up to 65535.
+  const A2UI_PORT = /^(?:0|[1-9][0-9]{0,4})$/;
+  const A2UI_MAX_PORT = 65535;
+  // The WHATWG forbidden host code points plus controls and space; applied after
+  // percent-decoding, so an encoded "/" or "@" is as forbidden as a literal one.
+  const A2UI_HOST_FORBIDDEN = /[\x00-\x20\x7f#%\/:<>?@\[\\\]^|]/;
+  const A2UI_NON_ASCII = /[^\x00-\x7f]/;
+  const A2UI_MALFORMED_ESCAPE = /%(?![0-9a-fA-F]{2})/;
+  const A2UI_ESCAPE = /%([0-9a-fA-F]{2})/g;
+  // A last label of digits or "0x..." makes a host numeric: browsers read 127.1
+  // and 0x7f.1 as IPv4 addresses, so only a plain dotted quad may have one.
+  const A2UI_NUMERIC_LABEL = /^(?:[0-9]+|0[xX][0-9a-fA-F]*)$/;
+  const A2UI_IPV4_PART = /^(?:0|[1-9][0-9]{0,2})$/;
+  const A2UI_IPV4_PARTS = 4;
+  const A2UI_MAX_IPV4_PART = 255;
+  const A2UI_BYTE_VALUES = 256;
+  const A2UI_IPV6_HEXTETS = 8;
+  const A2UI_IPV6_TEXT = /^[0-9a-fA-F:.]+$/;
+  const A2UI_IPV6_HEXTET = /^[0-9a-fA-F]{1,4}$/;
+  const A2UI_IPV4_TAIL = /(?:^|:)(\d+\.\d+\.\d+\.\d+)$/;
+  // RFC 9110 token characters except "#", for the media type a data: URL shows.
+  const A2UI_DATA_MEDIA_TYPE = /^data:([!$%&'*+.^_\x60|~0-9A-Za-z-]+\/[!$%&'*+.^_\x60|~0-9A-Za-z-]+)[;,]/i;
+
+  // The four numbers of a dotted-decimal IPv4 address written as labels, or null.
+  function a2uiDottedQuad(labels) {
+    if (labels.length !== A2UI_IPV4_PARTS || !labels.every(l => A2UI_IPV4_PART.test(l))) return null;
+    const parts = labels.map(Number);
+    return parts.every(p => p <= A2UI_MAX_IPV4_PART) ? parts : null;
+  }
+  // The eight 16-bit groups of an RFC 4291 IPv6 address (no zone), or null.
+  function a2uiParseIpv6(text) {
+    if (!A2UI_IPV6_TEXT.test(text)) return null;
+    let body = text;
+    const tail = A2UI_IPV4_TAIL.exec(text);
+    if (tail) {
+      const quad = a2uiDottedQuad(tail[1].split('.'));
+      if (!quad) return null;
+      const groups = [quad[0] * A2UI_BYTE_VALUES + quad[1], quad[2] * A2UI_BYTE_VALUES + quad[3]];
+      body = text.slice(0, text.length - tail[1].length) + groups.map(g => g.toString(16)).join(':');
+    }
+    const halves = body.split('::');
+    if (halves.length > 2) return null;
+    const groupsOf = s => (s === '' ? [] : s.split(':'));
+    const head = groupsOf(halves[0]);
+    const rest = halves.length === 2 ? groupsOf(halves[1]) : [];
+    if (!head.concat(rest).every(g => A2UI_IPV6_HEXTET.test(g))) return null;
+    const missing = A2UI_IPV6_HEXTETS - head.length - rest.length;
+    if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+    const zeros = halves.length === 2 ? new Array(missing).fill(0) : [];
+    return head.map(g => parseInt(g, 16)).concat(zeros, rest.map(g => parseInt(g, 16)));
+  }
+  // The compressed text of an IPv6 address: its first longest run of two or
+  // more zero groups becomes "::", as WHATWG writes it (so ::ffff:127.0.0.1
+  // is ::ffff:7f00:1).
+  function a2uiCompressIpv6(groups) {
+    let best = { start: -1, length: 1 };
+    for (let i = 0; i < groups.length; i++) {
+      let end = i;
+      while (end < groups.length && groups[end] === 0) end++;
+      if (end - i > best.length) best = { start: i, length: end - i };
+      if (end > i) i = end - 1;
+    }
+    const text = groups.map(g => g.toString(16));
+    if (best.start < 0) return text.join(':');
+    return text.slice(0, best.start).join(':') + '::' + text.slice(best.start + best.length).join(':');
+  }
+  // The lowercase, percent-decoded host of a hostname, or null when it breaks a
+  // baseline host rule: a malformed escape, a forbidden or non-ASCII character,
+  // an empty label (one trailing dot is dropped first) or a numeric last label
+  // on anything but a dotted-decimal IPv4 address.
+  function a2uiNormalizeHostname(raw) {
+    if (A2UI_MALFORMED_ESCAPE.test(raw)) return null;
+    const decoded = raw.replace(A2UI_ESCAPE, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    if (A2UI_HOST_FORBIDDEN.test(decoded) || A2UI_NON_ASCII.test(decoded)) return null;
+    const host = decoded.toLowerCase().replace(/\.$/, '');
+    const labels = host.split('.');
+    if (labels.some(label => label === '')) return null;
+    if (A2UI_NUMERIC_LABEL.test(labels[labels.length - 1]) && !a2uiDottedQuad(labels)) return null;
+    return host;
+  }
+  // {scheme, host, port} of an http(s) URL written with //, a valid host, an
+  // optional valid port and no userinfo; null for anything else.
+  function a2uiParseHttpUrl(url) {
+    if (url === '' || A2UI_URL_UNSAFE.test(url)) return null;
+    const match = A2UI_HTTP_URL.exec(url);
+    if (!match || match[2].indexOf('@') >= 0) return null;
+    const authority = match[2];
+    let hostText = authority;
+    let port = null;
+    if (authority.charAt(0) === '[') {
+      const close = authority.indexOf(']');
+      if (close < 0) return null;
+      hostText = authority.slice(0, close + 1);
+      const after = authority.slice(close + 1);
+      if (after !== '') {
+        if (after.charAt(0) !== ':') return null;
+        port = after.slice(1);
+      }
+    } else if (authority.indexOf(':') >= 0) {
+      hostText = authority.slice(0, authority.indexOf(':'));
+      port = authority.slice(authority.indexOf(':') + 1);
+    }
+    if (port !== null && !(A2UI_PORT.test(port) && Number(port) <= A2UI_MAX_PORT)) return null;
+    let host;
+    if (hostText.charAt(0) === '[') {
+      const groups = a2uiParseIpv6(hostText.slice(1, -1));
+      host = groups && '[' + a2uiCompressIpv6(groups) + ']';
+    } else {
+      host = a2uiNormalizeHostname(hostText);
+    }
+    return host ? { scheme: match[1].toLowerCase(), host, port } : null;
+  }
+  // The navigation context: http(s) as above, plus mailto: and tel:. Relative
+  // URLs and every other scheme are blocked.
+  function a2uiNavigationUrlAllowed(url) {
+    if (a2uiParseHttpUrl(url)) return true;
+    return url !== '' && !A2UI_URL_UNSAFE.test(url) && A2UI_NAVIGATION_SCHEME.test(url);
+  }
+  // What a blocked URL may show in a report or log: scheme://host[:port] for an
+  // http(s) URL that passes the baseline (host normalized, default port left
+  // out), `data:type/subtype` for a data: URL with a media type, else the scheme
+  // alone, "other:" for an unknown scheme and "relative" for no scheme. Never
+  // userinfo, path, query, fragment or payload.
+  function a2uiRedactUrl(url) {
+    const scheme = A2UI_URL_SCHEME.exec(url);
+    if (!scheme) return 'relative';
+    const name = scheme[1].toLowerCase();
+    if (name === 'http' || name === 'https') {
+      const parsed = a2uiParseHttpUrl(url);
+      if (!parsed) return name + ':';
+      const port = parsed.port !== null && parsed.port !== A2UI_DEFAULT_PORTS[name] ? ':' + parsed.port : '';
+      return name + '://' + parsed.host + port;
+    }
+    if (name === 'data') {
+      const comma = url.indexOf(',');
+      const hash = url.indexOf('#');
+      const type = A2UI_DATA_MEDIA_TYPE.exec(url);
+      const clean = !A2UI_URL_UNSAFE.test(url) && comma >= 0 && (hash < 0 || comma < hash);
+      return clean && type ? 'data:' + type[1].toLowerCase() : 'data:';
+    }
+    return A2UI_KNOWN_URL_SCHEMES.indexOf(name) >= 0 ? name + ':' : 'other:';
+  }
+
+  // Media URL gate: the media context of the policy above, narrowed to http(s).
+  // The guide also allows data: images and relative paths; the sidebar has no
+  // page base and takes no inline media, so both stay blocked on purpose.
+  // Returns '' for a blocked URL, which renders as the empty state; it is logged
+  // locally as URL_BLOCKED with the redacted URL and is not reported to the agent.
   function a2uiMediaUrl(raw) {
-    const url = String(raw == null ? '' : raw)
-      .replace(/^[\s\x00-\x1f\x7f]+|[\s\x00-\x1f\x7f]+$/g, '')
-      .replace(/[\t\n\r]/g, '');
-    return /^https?:\/\/[^\s\/\\?#]/i.test(url) ? url : '';
+    const url = String(raw == null ? '' : raw);
+    if (a2uiParseHttpUrl(url)) return url;
+    if (url !== '') console.warn('URL_BLOCKED media ' + a2uiRedactUrl(url));
+    return '';
   }
 
   // DateTimeInput: the model holds ISO 8601, native inputs hold local wall

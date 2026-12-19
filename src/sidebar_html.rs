@@ -1360,8 +1360,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     padding: 3px 10px;
     background: rgba(0, 0, 0, 0.55);
     color: #fff;
-    border-radius: 999px;
-    font-size: 11px;
+    border-radius: var(--r-capsule);
+    font-size: var(--fs-caption);
     font-weight: 500;
     letter-spacing: 0.02em;
     pointer-events: none;
@@ -1396,10 +1396,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     border-top: 1px solid var(--divider);
     font-size: 10.5px;
     color: var(--text-secondary);
-    background: rgba(0,0,0,0.025);
-  }
-  @media (prefers-color-scheme: dark) {
-    .a2ui-resolved-note { background: rgba(255,255,255,0.04); }
+    background: var(--fill);
   }
   .a2ui-card {
     display: flex;
@@ -1407,11 +1404,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     gap: 8px;
     padding: 9px 10px;
     border-radius: 10px;
-    border: 1px solid var(--md-table-border);
-    background: rgba(0,0,0,0.018);
-  }
-  @media (prefers-color-scheme: dark) {
-    .a2ui-card { background: rgba(255,255,255,0.025); }
+    border: 1px solid var(--hairline);
+    background: var(--fill);
   }
   .a2ui-body > .a2ui-card {
     border: none;
@@ -1421,9 +1415,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   }
   .a2ui-col { display: flex; flex-direction: column; gap: 8px; }
   .a2ui-row { display: flex; flex-direction: row; flex-wrap: wrap; gap: 6px; align-items: center; }
-  .a2ui-text { font-size: 13px; line-height: 1.55; color: var(--text-primary); white-space: pre-wrap; }
+  .a2ui-text { font-size: var(--fs-body); line-height: 1.55; color: var(--text-primary); white-space: pre-wrap; }
   .a2ui-loading { color: var(--text-secondary); font-size: 12px; }
-  .a2ui-md { font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+  .a2ui-md { font-size: var(--fs-body); line-height: 1.55; color: var(--text-primary); }
   .a2ui-md h1, .a2ui-md h2, .a2ui-md h3, .a2ui-md h4 {
     margin: 0 0 4px;
     font-weight: 600;
@@ -1438,7 +1432,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-md p:last-child { margin-bottom: 0; }
   .a2ui-md code,
   .a2ui-md-code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 11.5px;
     background: var(--md-code-bg);
     border: 1px solid var(--md-code-border);
@@ -1449,7 +1443,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-md-pre {
     background: var(--md-pre-bg);
     border: 1px solid var(--md-code-border);
-    border-radius: 8px;
+    border-radius: var(--r-ctl);
     padding: 8px 10px;
     margin: 5px 0;
     overflow-x: auto;
@@ -1478,10 +1472,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: 13px;
+    font-size: var(--fs-body);
   }
   .a2ui-label {
-    font-size: 13px;
+    font-size: var(--fs-body);
     font-weight: 500;
     color: var(--text-secondary);
   }
@@ -1501,23 +1495,23 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     background: var(--input-bg);
     color: var(--text-primary);
     font-family: inherit;
-    font-size: 13px;
+    font-size: var(--fs-body);
     outline: none;
     box-shadow: var(--input-shadow);
-    transition: border-color 0.12s, box-shadow 0.12s;
+    transition: border-color var(--t-fast), box-shadow var(--t-fast);
   }
   .a2ui-field textarea { resize: vertical; min-height: 60px; }
   .a2ui-field input:focus,
   .a2ui-field textarea:focus {
     border-color: var(--input-focus-border);
-    box-shadow: 0 0 0 2.5px rgba(0,122,255,0.13);
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 13%, transparent);
   }
   .a2ui-check {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     cursor: pointer;
-    font-size: 13px;
+    font-size: var(--fs-body);
     color: var(--text-primary);
   }
   .a2ui-check[hidden] { display: none; }
@@ -1527,7 +1521,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-slider-val {
     font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: var(--fs-caption);
     min-width: 24px;
     text-align: right;
   }
@@ -1563,11 +1557,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     font-weight: 500;
     letter-spacing: 0.01em;
   }
-  .a2ui-video, .a2ui-audio audio { width: 100%; max-width: 100%; border-radius: 8px; display: block; }
+  .a2ui-video, .a2ui-audio audio { width: 100%; max-width: 100%; border-radius: var(--r-ctl); display: block; }
   .a2ui-audio { display: flex; flex-direction: column; gap: 4px; }
   /* Text variants (catalog: caption, body) */
-  .a2ui-text-caption { font-size: 11px; color: var(--text-secondary); line-height: 1.4; }
-  .a2ui-text-body { font-size: 13px; line-height: 1.55; color: var(--text-primary); }
+  .a2ui-text-caption { font-size: var(--fs-caption); color: var(--text-secondary); line-height: 1.4; }
+  .a2ui-text-body { font-size: var(--fs-body); line-height: 1.55; color: var(--text-primary); }
   /* Image variants */
   .a2ui-img-icon { width: 16px; height: 16px; }
   .a2ui-img-avatar { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; }
@@ -1581,20 +1575,20 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     flex-direction: column;
     gap: 4px;
     padding: 6px 8px;
-    border-radius: 8px;
+    border-radius: var(--r-ctl);
     border: 1px solid var(--input-border);
     background: var(--input-bg);
   }
   .a2ui-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .a2ui-chip {
     padding: 4px 10px;
-    border-radius: 999px;
+    border-radius: var(--r-capsule);
     border: 1px solid var(--input-border);
     background: var(--input-bg);
     color: var(--text-primary);
-    font-size: 13px;
+    font-size: var(--fs-body);
     cursor: pointer;
-    transition: background 0.12s, border-color 0.12s, color 0.12s;
+    transition: background var(--t-fast), border-color var(--t-fast), color var(--t-fast);
   }
   .a2ui-chip:hover { border-color: var(--input-focus-border); }
   .a2ui-chip.on {
@@ -1608,9 +1602,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     display: flex;
     gap: 2px;
     padding: 2px;
-    border-radius: 8px;
-    background: var(--md-code-bg);
-    border: 1px solid var(--md-code-border);
+    border-radius: var(--r-ctl);
+    background: var(--fill);
+    border: 1px solid var(--hairline);
     overflow-x: auto;
     scrollbar-width: thin;
   }
@@ -1622,20 +1616,17 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     background: transparent;
     color: var(--text-secondary);
     font-family: inherit;
-    font-size: 13px;
+    font-size: var(--fs-body);
     font-weight: 600;
     border-radius: 6px;
     cursor: pointer;
-    transition: background 0.12s, color 0.12s;
+    transition: background var(--t-fast), color var(--t-fast);
   }
   .a2ui-tab:hover { color: var(--text-primary); }
   .a2ui-tab.active {
     background: var(--glass-solid);
     color: var(--text-primary);
-    box-shadow: 0 1px 3px rgba(0,0,0,0.06);
-  }
-  @media (prefers-color-scheme: dark) {
-    .a2ui-tab.active { box-shadow: 0 1px 3px rgba(0,0,0,0.35); }
+    box-shadow: 0 0 0 0.5px var(--hairline), 0 1px 3px rgba(0,0,0,0.08);
   }
   .a2ui-tabs-pane { padding: 4px 2px; }
   /* Modal */
@@ -1685,13 +1676,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-modal-close:hover { background: var(--md-code-bg); color: var(--text-primary); }
   .a2ui-btn {
     padding: 6px 13px;
-    border-radius: 8px;
+    border-radius: var(--r-ctl);
     border: 1px solid transparent;
     font-family: inherit;
-    font-size: 13px;
+    font-size: var(--fs-body);
     font-weight: 600;
     cursor: pointer;
-    transition: filter 0.12s, box-shadow 0.12s, transform 0.08s;
+    transition: filter var(--t-fast), box-shadow var(--t-fast), transform 0.08s;
     color: var(--on-accent);
   }
   .a2ui-btn:active:not(:disabled) { transform: translateY(0.5px); }
@@ -1701,7 +1692,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-btn .a2ui-md p { margin: 0; }
   .a2ui-btn:disabled { opacity: 0.4; cursor: not-allowed; }
   .a2ui-btn.primary { background: var(--accent); }
-  .a2ui-btn.primary:hover:not(:disabled) { filter: brightness(1.07); box-shadow: 0 1px 6px rgba(0,122,255,0.22); }
+  .a2ui-btn.primary:hover:not(:disabled) { filter: brightness(1.07); box-shadow: 0 1px 6px color-mix(in srgb, var(--accent) 22%, transparent); }
   /* The catalog's standard control: a real Tahoe fill, not the flat grey of a
      code block, so an ordinary button never reads as a disabled one. */
   .a2ui-btn.default {
@@ -1741,14 +1732,14 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   .a2ui-check-msg {
     display: block;
     margin-top: 3px;
-    font-size: 11px;
+    font-size: var(--fs-caption);
     line-height: 1.35;
-    color: var(--dot-err);
+    color: var(--error-text);
   }
   .a2ui-choice-filter {
     margin-bottom: 4px;
     font-family: inherit;
-    font-size: 13px;
+    font-size: var(--fs-body);
   }
   /* Text renders Markdown per the v1.0 catalog, so it can't also pre-wrap. */
   .a2ui-text.a2ui-md { white-space: normal; }
@@ -1758,10 +1749,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     align-items: flex-start;
     gap: 7px;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--r-ctl);
     background: var(--error-bg);
     color: var(--error-text);
-    font-size: 13px;
+    font-size: var(--fs-body);
   }
   .a2ui-toast {
     position: fixed;
@@ -1769,7 +1760,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     bottom: 24px;
     transform: translateX(-50%);
     padding: 7px 13px;
-    border-radius: 8px;
+    border-radius: var(--r-ctl);
     background: rgba(0,0,0,0.82);
     color: white;
     font-size: 12px;
@@ -7239,6 +7230,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         // A later createSurface revives the surface: [deleteSurface, createSurface]
         // in one envelope must leave it standing.
         block.deleted = false;
+        // The new surface is a new form: nothing in it has been touched yet.
+        block.touchedState = {};
         if (s.surfaceId != null) block.surfaceId = s.surfaceId;
         if (s.catalogId != null) block.catalogId = s.catalogId;
         // v1.0 gates the data model behind `sendDataModel`, default false. The
@@ -7274,6 +7267,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         if (targetSid == null || targetSid === block.surfaceId) {
           block.componentsMap.clear();
           block.dataModel = {};
+          block.touchedState = {};
           block.deleted = true;
         }
       }
@@ -7488,17 +7482,29 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       }
       return null;
     }
+    // Whether the user has edited or left an input is view state, so it lives
+    // on the block by instance key, like the filter text: the re-render a
+    // data-model change triggers must not forget it.
+    const touchKey = a2uiInstanceKey(def, scope);
+    function markTouched() {
+      block.touchedState = block.touchedState || {};
+      block.touchedState[touchKey] = true;
+    }
     // Inputs surface their failing check inline — the v1.0 guidance is that
     // the message belongs to the check, not to a separate Text component.
-    // Held back while the field is still empty so an untouched form isn't a
-    // wall of red before the user has typed anything.
-    function appendCheckMessage(wrap, always) {
+    // An empty field stays quiet until the user has edited or left it, so an
+    // untouched form isn't a wall of red; after that an empty value shows its
+    // failing check too, which is how a `required` message appears.
+    function appendCheckMessage(wrap) {
       for (const child of Array.from(wrap.children)) {
         if (child.classList && child.classList.contains('a2ui-check-msg')) child.remove();
       }
-      if (!always) {
+      const touched = !!(block.touchedState && block.touchedState[touchKey]);
+      if (!touched) {
         const currentValue = r(def.value);
-        if (currentValue == null || currentValue === '') return;
+        const isEmpty = currentValue == null || currentValue === '' || currentValue === false
+          || (Array.isArray(currentValue) && currentValue.length === 0);
+        if (isEmpty) return;
       }
       const failure = failedCheck(false);
       if (!failure) return;
@@ -7712,7 +7718,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (labelText) field.setAttribute('aria-label', labelText);
       if (placeholder != null) field.placeholder = a2uiToStr(placeholder);
       field.value = a2uiToStr(valueRaw);
-      field.addEventListener('input', e => path && writeBinding(path, e.currentTarget.value));
+      field.addEventListener('input', e => {
+        markTouched();
+        if (path) writeBinding(path, e.currentTarget.value);
+      });
+      field.addEventListener('blur', () => { markTouched(); appendCheckMessage(wrap); });
       wrap.appendChild(field);
       wrap.__a2uiRefresh = () => {
         const next = a2uiToStr(r(def.value));
@@ -7730,11 +7740,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       inp.checked = a2uiTruthy(valueRaw);
       // An unticked box is the untouched state, so its check message waits for
       // the first interaction like a text field's waits for the first input.
-      let touched = false;
       inp.addEventListener('change', e => {
-        touched = true;
+        markTouched();
         if (path) writeBinding(path, e.currentTarget.checked);
       });
+      inp.addEventListener('blur', () => { markTouched(); appendCheckMessage(wrap); });
       const sp = document.createElement('span');
       sp.textContent = a2uiToStr(label);
       wrap.appendChild(inp);
@@ -7742,7 +7752,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       wrap.__a2uiRefresh = () => {
         inp.checked = a2uiTruthy(r(def.value));
         sp.textContent = a2uiToStr(r(def.label));
-        appendCheckMessage(wrap, touched);
+        appendCheckMessage(wrap);
       };
       return wrap;
     }
@@ -7768,7 +7778,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (def.steps != null && Number(def.steps) > 0) inp.step = String((max - min) / Number(def.steps));
       else inp.step = 'any';
       inp.value = valueRaw != null ? String(valueRaw) : String(min);
-      inp.addEventListener('input', e => path && writeBinding(path, Number(e.currentTarget.value)));
+      inp.addEventListener('input', e => {
+        markTouched();
+        if (path) writeBinding(path, Number(e.currentTarget.value));
+      });
+      inp.addEventListener('blur', () => { markTouched(); appendCheckMessage(wrap); });
       const out = document.createElement('output');
       out.className = 'a2ui-slider-val';
       out.textContent = inp.value;
@@ -7847,6 +7861,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         const lblTxt = a2uiToStr(o.label != null ? o.label : o.value);
         const isOn = selected.has(v);
         const toggle = on => {
+          markTouched();
           if (!isMulti) {
             writeSelection(on ? new Set([v]) : new Set());
             return;
@@ -7881,6 +7896,12 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         }
       }
       wrap.appendChild(list);
+      // Focus moving between the group's own options is not leaving the group.
+      wrap.addEventListener('focusout', e => {
+        if (wrap.contains(e.relatedTarget)) return;
+        markTouched();
+        appendCheckMessage(wrap);
+      });
       wrap.__a2uiRefresh = () => {
         const current = currentSelection();
         for (const row of choiceRows) {
@@ -7924,7 +7945,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         inp.max = def.max != null ? toInput(r(def.max)) : '';
       };
       applyLimits();
-      inp.addEventListener('change', e => path && writeBinding(path, a2uiInputToIso(e.currentTarget.value, enableDate, enableTime)));
+      inp.addEventListener('change', e => {
+        markTouched();
+        if (path) writeBinding(path, a2uiInputToIso(e.currentTarget.value, enableDate, enableTime));
+      });
+      inp.addEventListener('blur', () => { markTouched(); appendCheckMessage(wrap); });
       wrap.appendChild(inp);
       wrap.__a2uiRefresh = () => {
         const next = toInput(r(def.value));
