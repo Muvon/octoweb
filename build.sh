@@ -11,8 +11,8 @@
 #      → Sign-In and Security → App-Specific Passwords
 #   2. Store credentials:
 #      xcrun notarytool store-credentials "Muvon-Notarize" \
-#        --apple-id don@muvon.io \
-#        --team-id 34TUP8A7GK \
+#        --apple-id account@muvon.io \
+#        --team-id V69WW3X3QJ \
 #        --password YOUR_APP_SPECIFIC_PASSWORD
 #
 # Google sign-in for Gmail (optional; builds without it offer app passwords
@@ -27,7 +27,7 @@ set -euo pipefail
 APP_NAME="Octoweb"
 BUNDLE_ID="io.muvon.octoweb"
 BINARY_NAME="octoweb"
-SIGN_IDENTITY="Developer ID Application: MUVON COMPANY LIMITED (34TUP8A7GK)"
+SIGN_IDENTITY="Developer ID Application: Muvon Un Limited (V69WW3X3QJ)"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"  # cargo must resolve this project's manifest + config

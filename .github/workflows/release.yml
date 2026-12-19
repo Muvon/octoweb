@@ -7,7 +7,7 @@ on:
 
 env:
   APP_NAME: Octoweb
-  SIGN_IDENTITY: "Developer ID Application: MUVON COMPANY LIMITED (34TUP8A7GK)"
+  SIGN_IDENTITY: "Developer ID Application: Muvon Un Limited (V69WW3X3QJ)"
 
 jobs:
   build:
@@ -70,7 +70,7 @@ jobs:
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-          TEAM_ID: "34TUP8A7GK"
+          TEAM_ID: "V69WW3X3QJ"
         run: |
           xcrun notarytool store-credentials "Muvon-Notarize" \
             --apple-id "$APPLE_ID" \
