@@ -523,7 +523,7 @@ pub fn html(keybindings_json: &str) -> String {
   function newSpace() { return {
     ws: null, accounts: [], ai: false, blockImages: false,
     view: null, scheduled: [], drafts: [],
-    mode: 'inbox', query: '', hits: [], searching: false, searchError: null, aiSearch: null,
+    mode: 'inbox', query: '', hits: [], searching: false, pendingSearch: null, searchError: null, aiSearch: null,
     showTitle: '', showGroups: [], showEmpty: '', briefing: null,
     rows: [], focus: 0, selected: new Set(), selectionLost: false, expanded: new Set(),
     thread: null, fromNotes: false, composer: null, composerError: '', writers: new Map(),
@@ -2764,7 +2764,7 @@ pub fn html(keybindings_json: &str) -> String {
   function askSearch() {
     const q = search.value.trim();
     if (!q) return;
-    clearTimeout(searchTimer);
+    cancelSearchTimer();
     setSearchList(q);
     S.focus = 0;
     S.searching = false; S.searchError = null;
@@ -2802,9 +2802,14 @@ pub fn html(keybindings_json: &str) -> String {
     if (changed) { S.searching = true; S.searchError = null; }
     if (changed || wasAI) render();
   }
-  function requestSearch(q) { ipc({ type: 'search', query: q, server: true }); }
+  let searchId = 0;
+  function requestSearch(query, server = true) {
+    const id = ++searchId;
+    S.pendingSearch = { id, query, server, dirty: false };
+    ipc({ type: 'search', id, query, server });
+  }
   function runSearch() {
-    clearTimeout(searchTimer);
+    cancelSearchTimer();
     const q = search.value.trim();
     if (!q) { backToInbox(); return; }
     S.focus = 0;
@@ -2813,12 +2818,16 @@ pub fn html(keybindings_json: &str) -> String {
     list.focus();
   }
   let searchTimer = 0;
+  function cancelSearchTimer() { clearTimeout(searchTimer); searchTimer = 0; }
   search.addEventListener('input', function() {
-    clearTimeout(searchTimer);
+    cancelSearchTimer();
     const q = search.value.trim();
     if (!q) { backToInbox(); return; }
     showSearch(q);
-    searchTimer = setTimeout(function() { if (S.mode === 'search' && S.query === q) requestSearch(q); }, 220);
+    searchTimer = setTimeout(function() {
+      searchTimer = 0;
+      if (S.mode === 'search' && S.query === q) requestSearch(q);
+    }, 220);
   });
 
   // ── Bar, pane and resize ────────────────────────────────────────────────────
@@ -2875,9 +2884,13 @@ pub fn html(keybindings_json: &str) -> String {
   let refreshTimer = 0;
   function refresh() {
     clearTimeout(refreshTimer);
+    // The reply's cache snapshot may already be stale when Changed arrives.
+    const pending = S.mode === 'search' && S.pendingSearch?.query === S.query ? S.pendingSearch : null;
+    if (pending) pending.dirty = true;
     refreshTimer = setTimeout(function() {
-      if (S.mode === 'search') ipc({ type: 'search', query: S.query, server: true });
-      else ipc({ type: 'inbox' });
+      if (S.mode === 'search') {
+        if (!searchTimer && S.query !== pending?.query && S.query !== S.pendingSearch?.query) requestSearch(S.query);
+      } else ipc({ type: 'inbox' });
       // A redraw, not an open: a thread marked unread stays unread.
       if (S.thread && !S.thread.loading && !S.composer) ipc({ type: 'thread', account: S.thread.account, thread: S.thread.thread, peek: true });
     }, 150);
@@ -2892,11 +2905,12 @@ pub fn html(keybindings_json: &str) -> String {
       const switched = data.ws !== S.ws || scope !== S.scope;
       if (switched) {
         closePreview(); closePopover(); hideUndo();
-        clearTimeout(searchTimer); clearTimeout(refreshTimer); clearTimeout(prefetchTimer);
+        cancelSearchTimer(); clearTimeout(refreshTimer); clearTimeout(prefetchTimer);
         if (S.ws) {
           // Its composer is saved as typed, and waits in its workspace.
           Array.from(S.writers.keys()).forEach(stopWriter);
           S.aiSearch = null;
+          S.pendingSearch = null;
           S.searchText = search.value;
           S.listTop = list.scrollTop; S.detailTop = detail.scrollTop;
           spaces.set(S.ws, S);
@@ -2948,12 +2962,16 @@ pub fn html(keybindings_json: &str) -> String {
       if (!S.thread && r && r.thread) prefetchSoon(r.thread);
     },
     search: function(data) {
+      const pending = S.pendingSearch;
+      if (!pending || data.id !== pending.id || data.query !== pending.query) return;
+      if (!data.searching) S.pendingSearch = null;
       if (S.mode !== 'search' || data.query !== S.query || data.query !== search.value.trim()) return;
       S.hits = data.hits;
       S.searching = data.searching;
-      S.searchError = data.error;
+      if (pending.server) S.searchError = data.error;
       pruneGone();
       render();
+      if (!data.searching && pending.dirty && !searchTimer) requestSearch(data.query, false);
     },
     searchReady: function(data) {
       const s = S.aiSearch;

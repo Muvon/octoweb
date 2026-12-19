@@ -104,7 +104,13 @@ class Element {
     for (const listener of document.listeners.get('keydown')) listener(event);
     return !!event.defaultPrevented;
   }
-  return { nodes, messages, timers, mail: context.window.__mail, document, search, list, keydown };
+  const mail = context.window.__mail;
+  function searchReply(data) {
+    const request = messages.filter(m => m.type === 'search' && m.query === data.query).pop();
+    assert.ok(request, 'A search reply needs a corresponding request');
+    mail.search({ id: request.id, ...data });
+  }
+  return { nodes, messages, timers, mail, document, search, list, keydown, searchReply };
 }
 
 // A workspace account as Rust hands it over, its own address first.
@@ -226,10 +232,10 @@ function checkSelection(html) {
   results.search.value = 'invoice';
   results.keydown({ key: 'Enter' });
   assert.equal(count(results), '0 selected', 'Entering search drops inbox selection before results arrive');
-  results.mail.search({ query: 'invoice', hits: [third], searching: false });
+  results.searchReply({ query: 'invoice', hits: [third], searching: true });
   results.keydown(cmdA);
   assert.equal(count(results), '1 selected');
-  results.mail.search({ query: 'invoice', hits: [first], searching: false });
+  results.searchReply({ query: 'invoice', hits: [first], searching: false });
   assert.equal(count(results), '0 selected', 'A refreshed list drops disappeared selections');
   results.keydown(cmdA);
   checkAction(results, 'e', 'done', [first]);
@@ -237,7 +243,7 @@ function checkSelection(html) {
   pending.search.value = 'invoice';
   pending.search.focus();
   pending.keydown({ key: 'Enter' });
-  pending.mail.search({ query: 'invoice', hits: [third], searching: false });
+  pending.searchReply({ query: 'invoice', hits: [third], searching: false });
   pending.keydown(cmdA);
   pending.search.value = 'new query';
   pending.search.fire('input');
@@ -245,7 +251,7 @@ function checkSelection(html) {
   pending.keydown(cmdA);
   assert.equal(count(pending), '0 selected', 'Pending results cannot select a previous query');
   checkAction(pending, 'e', 'done', []);
-  pending.mail.search({ query: 'new query', hits: [], searching: false });
+  pending.searchReply({ query: 'new query', hits: [], searching: false });
   pending.keydown(cmdA);
   assert.equal(count(pending), '0 selected');
   checkAction(pending, '!', 'spam', []);
@@ -319,18 +325,18 @@ function checkSelection(html) {
   debounce.search.focus();
   debounce.search.value = 'A';
   debounce.keydown({ key: 'Enter' });
-  debounce.mail.search({ query: 'A', hits: [second], searching: false });
+  debounce.searchReply({ query: 'A', hits: [second], searching: true });
   debounce.search.focus();
   debounce.search.value = 'B';
   debounce.search.fire('input');
-  debounce.mail.search({ query: 'A', hits: [second], searching: false });
+  debounce.searchReply({ query: 'A', hits: [second], searching: false });
   assert.deepEqual(debounce.messages.filter(m => m.type === 'search').map(m => m.query), ['A']);
   debounce.keydown({ key: 'ArrowDown' });
   debounce.keydown(cmdA);
   checkAction(debounce, '!', 'spam', []);
   for (const [id, fn] of debounce.timers) { debounce.timers.delete(id); fn(); }
   assert.deepEqual(debounce.messages.filter(m => m.type === 'search').map(m => m.query), ['A', 'B']);
-  debounce.mail.search({ query: 'B', hits: [third], searching: false });
+  debounce.searchReply({ query: 'B', hits: [third], searching: false });
   checkAction(debounce, '!', 'spam', [third]); // Normal unselected shortcut.
   debounce.search.value = 'C';
   debounce.search.fire('input');
@@ -364,35 +370,119 @@ function checkSelection(html) {
   assert.equal(count(composer), '0 selected');
 }
 
+function checkSearchRefresh(html) {
+  const { mail, messages, timers, search, list, keydown, nodes } = boot(html);
+  const flush = () => { for (const [id, fn] of timers) { timers.delete(id); fn(); } };
+  const searches = () => messages.filter(m => m.type === 'search');
+  const lastSearch = () => searches().pop();
+  const setup = ws => mail.setup({ ws, accounts: [identity('acc', 'me@example.com')] });
+  const enter = () => { search.focus(); keydown({ key: 'Enter' }); };
+  const hit = subject => ({ account: 'acc', thread: 't1', subject, key: 1 });
+  function reply(req, hits = [], searching = false, error = null) {
+    mail.search({ id: req.id, query: req.query, hits, searching, error });
+  }
+
+  setup('work');
+  search.value = 'invoice';
+  enter();
+  const old = lastSearch();
+  enter();
+  const current = lastSearch();
+  assert.ok(current.id > old.id);
+  mail.changed();
+  flush(); // Before even the cached reply arrives.
+  assert.equal(searches().length, 2);
+  reply(current, [], true);
+  reply(old, [hit('Ignored old result')]);
+  mail.changed();
+  mail.changed();
+  flush();
+  assert.equal(searches().length, 2, 'An old final reply cannot clear the current search');
+  assert.match(list.innerHTML, /Searching all mail…/);
+  assert.doesNotMatch(list.innerHTML, /Ignored old result/);
+
+  mail.changed();
+  reply(current, [hit('Stale invoice')], false, 'Archive offline');
+  const reread = lastSearch();
+  assert.ok(reread.id > current.id);
+  assert.deepEqual(reread, { ws: 'work', type: 'search', id: reread.id, query: 'invoice', server: false });
+  flush();
+  assert.equal(searches().length, 3, 'Dirty changes coalesce into one cache-only reread');
+  assert.match(list.innerHTML, /Stale invoice/);
+  reply(reread, [hit('Fresh invoice')]);
+  assert.match(list.innerHTML, /Fresh invoice/);
+  assert.doesNotMatch(list.innerHTML, /Stale invoice|Searching all mail…/);
+  assert.match(list.innerHTML, /role="alert">Archive offline/);
+
+  mail.changed();
+  flush();
+  assert.equal(searches().length, 4, 'A change after completion refreshes the results');
+  assert.equal(lastSearch().server, true);
+  const refreshing = lastSearch();
+  mail.changed();
+  search.value = 'receipt';
+  search.fire('input');
+  reply(refreshing, [hit('Wrong query')]);
+  flush(); // The refresh timer runs before the input debounce.
+  assert.deepEqual(searches().slice(4).map(m => [m.query, m.server]), [['receipt', true]]);
+  assert.doesNotMatch(list.innerHTML, /Wrong query/);
+
+  const beforeSwitch = lastSearch();
+  mail.openDraft({ key: 'new:refresh', account: 'acc', mode: 'new', subject: 'Draft subject', body: '', attachments: [] });
+  const subject = nodes.get('c-subject');
+  subject.value = 'Unsent edit'; subject.fire('input');
+  mail.changed();
+  setup('other');
+  const beforeFlush = messages.length;
+  flush();
+  assert.equal(messages.length, beforeFlush, 'Switching workspaces cancels the old refresh timer');
+  setup('work');
+  const restored = lastSearch();
+  assert.equal(restored.query, 'receipt');
+  assert.ok(restored.id > beforeSwitch.id);
+  reply(beforeSwitch, [hit('Wrong workspace generation')]);
+  assert.doesNotMatch(list.innerHTML, /Wrong workspace generation/);
+  mail.changed();
+  reply(restored);
+  assert.equal(lastSearch().server, false);
+  reply(lastSearch(), [hit('Fresh receipt')]);
+  assert.match(list.innerHTML, /Fresh receipt/);
+  assert.match(nodes.get('detail-pane').innerHTML, /value="Unsent edit"/);
+}
+
 function checkSearch(html) {
   checkSelection(html);
+  checkSearchRefresh(html);
   const page = boot(html);
-  const { nodes, messages, timers, mail, search, list } = page;
+  const { nodes, messages, timers, mail, search, list, searchReply } = page;
   const last = () => messages[messages.length - 1];
   function setup(ws) { mail.setup({ ws, ai: true, accounts: [identity('acc', 'me@example.com')] }); }
-  function type(query) {
+  function type(query, finish = true) {
     search.value = query; search.fire('input');
     for (const [id, fn] of timers) { timers.delete(id); fn(); }
-    mail.search({ query, hits: [], searching: false, error: null });
+    if (finish) searchReply({ query, hits: [], searching: false, error: null });
   }
   function ask() { nodes.get('ask-ai').fire('click'); return last(); }
   function ready(request, query = 'from:Anna invoice', ws = 'work') {
     mail.searchReady({ ws, id: request.id, query });
   }
 
-  setup('work'); type('invoice');
-  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'invoice', server: true });
+  setup('work'); type('invoice', false);
+  assert.ok(Number.isSafeInteger(last().id));
+  assert.deepEqual(last(), { ws: 'work', type: 'search', id: last().id, query: 'invoice', server: true });
   assert.match(list.innerHTML, /Results · All mail/);
-  mail.search({ query: 'invoice', hits: [], searching: true, error: null });
+  searchReply({ query: 'invoice', hits: [], searching: true, error: null });
   assert.match(list.innerHTML, /Searching all mail…/);
   assert.doesNotMatch(list.innerHTML, /Nothing found/);
-  mail.search({ query: 'invoice', hits: [], searching: false, error: null });
+  searchReply({ query: 'invoice', hits: [], searching: false, error: null });
   assert.doesNotMatch(list.innerHTML, /Searching all mail…/);
   assert.match(list.innerHTML, /Nothing found/);
-  mail.search({ query: 'invoice', hits: [], searching: false, error: 'Archive <offline>' });
+  mail.changed();
+  for (const [id, fn] of timers) { timers.delete(id); fn(); }
+  searchReply({ query: 'invoice', hits: [], searching: false, error: 'Archive <offline>' });
   assert.match(list.innerHTML, /role="alert">Archive &lt;offline&gt;/);
   search.value = 'new query'; search.fire('input');
-  mail.search({ query: 'invoice', hits: [], searching: false, error: 'Stale failure' });
+  searchReply({ query: 'invoice', hits: [], searching: false, error: 'Stale failure' });
   assert.doesNotMatch(list.innerHTML, /Stale failure/);
 
   type('the invoice Anna sent');
@@ -408,10 +498,11 @@ function checkSearch(html) {
   assert.equal(messages.length, count);
   ready(first);
   assert.equal(search.value, 'from:Anna invoice');
-  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'from:Anna invoice', server: true });
+  assert.ok(Number.isSafeInteger(last().id));
+  assert.deepEqual(last(), { ws: 'work', type: 'search', id: last().id, query: 'from:Anna invoice', server: true });
   ready(first, 'from:Duplicate');
   assert.equal(search.value, 'from:Anna invoice');
-  mail.search({ query: search.value, hits: [], searching: false, error: null });
+  searchReply({ query: search.value, hits: [], searching: false, error: null });
   assert.doesNotMatch(list.innerHTML, /Searching…/);
 
   type('invoice');
@@ -436,7 +527,8 @@ function checkSearch(html) {
   const entered = ask();
   search.focus();
   mail.key({ key: 'Enter', shift: false });
-  assert.deepEqual(last(), { ws: 'work', type: 'search', query: 'invoice', server: true });
+  assert.ok(Number.isSafeInteger(last().id));
+  assert.deepEqual(last(), { ws: 'work', type: 'search', id: last().id, query: 'invoice', server: true });
   ready(entered);
   assert.equal(search.value, 'invoice');
   nodes.get('back-inbox').fire('click');

@@ -7,9 +7,11 @@
 //! `folder` is where a message is on the server as far as octoweb knows:
 //! `inbox`, `sent`, or `archive` for anything that left the inbox.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -25,6 +27,9 @@ pub const SENT: &str = "sent";
 pub const ARCHIVE: &str = "archive";
 /// Reported as spam: on the server's Junk folder, out of the inbox and search.
 pub const JUNK: &str = "junk";
+
+/// An explicit clear stays screened; SQL NULL still allows automatic acceptance.
+const GATE_SCREENED: &str = "screened";
 
 /// One account as the views need it.
 #[derive(Debug, Clone)]
@@ -187,7 +192,11 @@ pub struct QueuedAction {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub enum CopyProgress {
 	Started,
-	Copied { mailbox: String, validity: u32, uids: Vec<u32> },
+	Copied {
+		mailbox: String,
+		validity: u32,
+		uids: Vec<u32>,
+	},
 }
 
 impl ServerRef {
@@ -214,7 +223,25 @@ impl ServerRef {
 
 pub struct Store {
 	conn: Connection,
-	action_revision: Cell<u64>,
+	action_revisions: RefCell<HashMap<String, u64>>,
+	inbox_retries: RefCell<HashMap<String, (u32, Weak<InboxRetryObservation>)>>,
+}
+
+/// Records actions and maintenance results that a live retry must not overwrite.
+#[derive(Debug, Default)]
+pub struct InboxRetryObservation {
+	superseded: AtomicBool,
+	affected_ids: Mutex<HashSet<String>>,
+}
+
+impl InboxRetryObservation {
+	pub fn superseded(&self) -> bool {
+		self.superseded.load(Ordering::Relaxed)
+	}
+
+	pub fn affects(&self, id: &str) -> bool {
+		self.affected_ids.lock().unwrap().contains(id)
+	}
 }
 
 /// A thread's message, as much as its inbox row needs.
@@ -246,7 +273,11 @@ impl Store {
 		}
 		let conn = Connection::open(path)?;
 		conn.pragma_update(None, "journal_mode", "WAL")?;
-		let store = Self { conn, action_revision: Cell::default() };
+		let store = Self {
+			conn,
+			action_revisions: RefCell::default(),
+			inbox_retries: RefCell::default(),
+		};
 		store.migrate()?;
 		Ok(store)
 	}
@@ -255,7 +286,8 @@ impl Store {
 	pub fn in_memory() -> Self {
 		let store = Self {
 			conn: Connection::open_in_memory().unwrap(),
-			action_revision: Cell::default(),
+			action_revisions: RefCell::default(),
+			inbox_retries: RefCell::default(),
 		};
 		store.migrate().unwrap();
 		store
@@ -322,6 +354,13 @@ impl Store {
                 uidvalidity INTEGER NOT NULL,
                 PRIMARY KEY(account, folder)
             );
+            CREATE TABLE IF NOT EXISTS inbox_search_senders(
+                account TEXT NOT NULL,
+                uidvalidity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                addr TEXT NOT NULL,
+                PRIMARY KEY(account, uidvalidity, uid)
+            );
             CREATE TABLE IF NOT EXISTS outbox(
                 id INTEGER PRIMARY KEY,
                 account TEXT NOT NULL,
@@ -372,11 +411,24 @@ impl Store {
 				.execute_batch("ALTER TABLE folders ADD COLUMN sync_mailbox TEXT")?;
 		}
 		if self.conn.prepare("SELECT stale_uid FROM messages LIMIT 0").is_err() {
-			self.conn.execute_batch("ALTER TABLE messages ADD COLUMN stale_uid INTEGER NOT NULL DEFAULT 0")?;
+			self.conn
+				.execute_batch("ALTER TABLE messages ADD COLUMN stale_uid INTEGER NOT NULL DEFAULT 0")?;
 		}
 		if self.conn.prepare("SELECT copy_progress FROM actions LIMIT 0").is_err() {
-			self.conn.execute_batch("ALTER TABLE actions ADD COLUMN copy_progress TEXT")?;
+			self.conn
+				.execute_batch("ALTER TABLE actions ADD COLUMN copy_progress TEXT")?;
 		}
+		// Old Undo and an implicit decision both used NULL. Preserve existing
+		// rows on initialized accounts rather than risk undoing a user's choice.
+		let tx = self.conn.unchecked_transaction()?;
+		if tx.execute("INSERT OR IGNORE INTO meta VALUES('gatekeeper_explicit_clear_v1', '1')", [])? != 0 {
+			tx.execute(
+				"UPDATE senders SET gate = ?1 WHERE gate IS NULL
+				 AND EXISTS (SELECT 1 FROM meta WHERE key = 'gk:' || senders.account)",
+				[GATE_SCREENED],
+			)?;
+		}
+		tx.commit()?;
 		Ok(())
 	}
 
@@ -405,7 +457,7 @@ impl Store {
 				// names that original UID, but only in the original generation.
 				return (self.uidvalidity(account, folder) == Some(generation)
 					&& self.thread_of(account, &r.message_id).is_some())
-					.then_some(generation);
+				.then_some(generation);
 			}
 		}
 		self.conn
@@ -431,9 +483,10 @@ impl Store {
 			)
 			.optional()
 			.expect("read sync checkpoint");
-		let reset = old
-			.as_ref()
-			.is_some_and(|(v, name, _)| *v != validity || name.as_deref().is_some_and(|n| n != server));
+		// Legacy Sent UIDs have no recorded physical mailbox, unlike the fixed Inbox.
+		let reset = old.as_ref().is_some_and(|(v, name, _)| {
+			*v != validity || name.as_deref().map_or(folder == SENT, |n| n != server)
+		});
 		let checkpoint = match old {
 			Some((_, Some(_), checkpoint)) if !reset => checkpoint,
 			_ => {
@@ -444,6 +497,12 @@ impl Store {
 						params![account, folder],
 					)
 					.expect("reset UIDs");
+					if folder == INBOX {
+						tx.execute("DELETE FROM meta WHERE key = ?1", [format!("initial_inbox:{account}")])
+							.expect("reset initial Inbox bound");
+						tx.execute("DELETE FROM inbox_search_senders WHERE account = ?1", [account])
+							.expect("reset Inbox search evidence");
+					}
 				}
 				tx.execute(
 					"INSERT INTO folders(account, folder, uidvalidity, sync_mailbox) VALUES(?1, ?2, ?3, ?4)
@@ -457,18 +516,23 @@ impl Store {
 		};
 		tx.commit().expect("commit UID validity update");
 		if reset {
-			self.bump_action_revision();
+			if folder == INBOX {
+				self.invalidate_inbox_retry(account);
+			}
+			self.bump_action_revision(account);
 		}
 		(checkpoint, reset)
 	}
 
 	pub fn sync_identity_matches(&self, account: &str, folder: &str, mailbox: &str, validity: u32) -> bool {
-		self.conn.query_row(
-			"SELECT EXISTS(SELECT 1 FROM folders WHERE account = ?1 AND folder = ?2
+		self.conn
+			.query_row(
+				"SELECT EXISTS(SELECT 1 FROM folders WHERE account = ?1 AND folder = ?2
                  AND sync_mailbox = ?3 AND uidvalidity = ?4)",
-			params![account, folder, mailbox, validity],
-			|row| row.get(0),
-		).expect("check selected mailbox identity")
+				params![account, folder, mailbox, validity],
+				|row| row.get(0),
+			)
+			.expect("check selected mailbox identity")
 	}
 
 	pub fn stale_message_ids(&self, account: &str, folder: &str) -> Vec<String> {
@@ -491,7 +555,12 @@ impl Store {
 		let tx = self.conn.unchecked_transaction().expect("begin synthetic UID archival");
 		let mut changed = false;
 		for message_id in stale {
-			let reference = ServerRef { uid: None, uid_validity: None, folder: folder.into(), message_id };
+			let reference = ServerRef {
+				uid: None,
+				uid_validity: None,
+				folder: folder.into(),
+				message_id,
+			};
 			if reference.synthetic_uid(account).is_some() && !pending.contains(&reference.message_id) {
 				changed |= self.repair_stale_uid(account, folder, &reference.message_id, None);
 			}
@@ -506,11 +575,14 @@ impl Store {
 			Some((uid, seen)) => (folder, Some(uid), Some(seen)),
 			None => (ARCHIVE, None, None),
 		};
-		self.conn.execute(
-			"UPDATE messages SET stale_uid = 0, folder = ?4, uid = ?5, seen = COALESCE(?6, seen)
+		self.conn
+			.execute(
+				"UPDATE messages SET stale_uid = 0, folder = ?4, uid = ?5, seen = COALESCE(?6, seen)
              WHERE account = ?1 AND folder = ?2 AND message_id = ?3 AND stale_uid = 1 AND uid IS NULL",
-			params![account, folder, id, target, uid, seen],
-		).expect("repair stale UID") != 0
+				params![account, folder, id, target, uid, seen],
+			)
+			.expect("repair stale UID")
+			!= 0
 	}
 
 	/// Only advance after the entire range below next was durably ingested.
@@ -549,20 +621,78 @@ impl Store {
 			.collect()
 	}
 
-	pub fn action_revision(&self) -> u64 {
-		self.action_revision.get()
+	/// The retry worker owns the token. Cancellation drops it without taking the store lock.
+	pub fn observe_inbox_retry(&self, account: &str, uid: u32) -> Arc<InboxRetryObservation> {
+		let observation = Arc::new(InboxRetryObservation {
+			// Include flag refreshes, which do not block normal delivery.
+			affected_ids: Mutex::new(
+				self.actions(account).into_iter().flat_map(|action| action.refs).map(|r| r.message_id).collect(),
+			),
+			..InboxRetryObservation::default()
+		});
+		let previous = self.inbox_retries.borrow_mut().insert(account.to_owned(), (uid, Arc::downgrade(&observation)));
+		if let Some(previous) = previous.and_then(|(_, token)| token.upgrade()) {
+			previous.superseded.store(true, Ordering::Relaxed);
+		}
+		observation
 	}
 
-	fn bump_action_revision(&self) {
-		self.action_revision.set(self.action_revision.get().wrapping_add(1));
+	pub fn note_inbox_reconciliation(&self, account: &str, seen: &[(u32, bool)], gone: &[u32]) {
+		self.supersede_inbox_retry(account, |uid| seen.iter().any(|&(seen_uid, _)| seen_uid == uid) || gone.contains(&uid));
+	}
+
+	/// An unfiltered delivery scan can confirm absence even for an uncached UID.
+	pub fn note_inbox_scan(&self, account: &str, range: std::ops::RangeInclusive<u32>, found: &[u32]) {
+		self.supersede_inbox_retry(account, |uid| range.contains(&uid) && found.binary_search(&uid).is_err());
+	}
+
+	fn supersede_inbox_retry(&self, account: &str, matches: impl FnOnce(u32) -> bool) {
+		if let Some((uid, token)) = self.inbox_retries.borrow().get(account) {
+			if matches(*uid) {
+				if let Some(observation) = token.upgrade() {
+					observation.superseded.store(true, Ordering::Relaxed);
+				}
+			}
+		}
+	}
+
+	fn invalidate_inbox_retry(&self, account: &str) {
+		if let Some(observation) = self.inbox_retries.borrow_mut().remove(account).and_then(|(_, token)| token.upgrade()) {
+			observation.superseded.store(true, Ordering::Relaxed);
+		}
+	}
+
+	pub fn note_inbox_repair(&self, account: &str, id: &str) {
+		if let Some((_, token)) = self.inbox_retries.borrow().get(account) {
+			// Delivery updates by Message-ID even when the repaired UID differs.
+			if let Some(observation) = token.upgrade() {
+				observation.affected_ids.lock().unwrap().insert(id.to_owned());
+			}
+		}
+	}
+
+	pub fn action_revision(&self, account: &str) -> u64 {
+		self.action_revisions.borrow().get(account).copied().unwrap_or(0)
+	}
+
+	fn bump_action_revision(&self, account: &str) {
+		let mut revisions = self.action_revisions.borrow_mut();
+		if let Some(revision) = revisions.get_mut(account) {
+			*revision = revision.wrapping_add(1);
+		} else {
+			revisions.insert(account.to_owned(), 1);
+		}
 	}
 
 	pub fn message_uid(&self, account: &str, folder: &str, id: &str) -> Option<u32> {
-		self.conn.query_row(
-			"SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND message_id = ?3 AND uid IS NOT NULL",
-			params![account, folder, id],
-			|row| row.get(0),
-		).optional().expect("find current message UID")
+		self.conn
+			.query_row(
+				"SELECT uid FROM messages WHERE account = ?1 AND folder = ?2 AND message_id = ?3 AND uid IS NOT NULL",
+				params![account, folder, id],
+				|row| row.get(0),
+			)
+			.optional()
+			.expect("find current message UID")
 	}
 
 	/// Store a synced message, or update where an already stored one is now.
@@ -1330,11 +1460,11 @@ impl Store {
 
 	/// `accepted`, `blocked` or `spam` (GK-2, TRI-7).
 	pub fn gate(&self, account: &str, addr: &str) -> Option<String> {
-		self.sender(account, addr, "gate")
+		self.sender(account, addr, "gate").filter(|gate| gate != GATE_SCREENED)
 	}
 
 	pub fn set_gate(&self, account: &str, addr: &str, gate: Option<&str>) {
-		self.set_sender(account, addr, "gate", gate);
+		self.set_sender(account, addr, "gate", Some(gate.unwrap_or(GATE_SCREENED)));
 	}
 
 	/// `images` is an INTEGER column: read as text it fails on every sender
@@ -1382,10 +1512,19 @@ impl Store {
 			}
 		}
 		for addr in addrs {
-			if self.gate(account, &addr).is_none() {
-				self.set_gate(account, &addr, Some("accepted"));
-			}
+			self.accept_known_sender(account, &addr);
 		}
+	}
+
+	/// Record a known correspondent without changing an explicit Gatekeeper decision.
+	pub fn accept_known_sender(&self, account: &str, addr: &str) -> bool {
+		self.conn
+			.execute(
+				"INSERT INTO senders(account, addr, gate) VALUES(?1, ?2, 'accepted')
+				 ON CONFLICT(account, addr) DO UPDATE SET gate = excluded.gate WHERE senders.gate IS NULL",
+				params![account, addr],
+			)
+			.expect("accept known sender") != 0
 	}
 
 	// ── Outbox, drafts, queued actions, meta ────────────────────────────────
@@ -1539,7 +1678,12 @@ impl Store {
 				params![account, kind, json(&refs)],
 			)
 			.expect("queue action");
-		self.bump_action_revision();
+		if let Some((_, token)) = self.inbox_retries.borrow().get(account) {
+			if let Some(observation) = token.upgrade() {
+				observation.affected_ids.lock().unwrap().extend(refs.into_iter().map(|r| r.message_id));
+			}
+		}
+		self.bump_action_revision(account);
 	}
 
 	pub fn actions(&self, account: &str) -> Vec<QueuedAction> {
@@ -1552,9 +1696,9 @@ impl Store {
 				id: r.get(0)?,
 				kind: r.get(1)?,
 				refs: from_json(&r.get::<_, String>(2)?),
-				copy: r.get::<_, Option<String>>(3)?.map(|progress| {
-					serde_json::from_str(&progress).expect("saved IMAP COPY progress")
-				}),
+				copy: r
+					.get::<_, Option<String>>(3)?
+					.map(|progress| serde_json::from_str(&progress).expect("saved IMAP COPY progress")),
 			})
 		})
 		.expect("actions")
@@ -1562,16 +1706,21 @@ impl Store {
 		.collect()
 	}
 
-	pub fn action_done(&self, id: i64) {
-		self.conn
-			.execute("DELETE FROM actions WHERE id = ?1", params![id])
-			.expect("action done");
-		self.bump_action_revision();
+	pub fn action_done(&self, account: &str, id: i64) {
+		if self.conn
+			.execute("DELETE FROM actions WHERE id = ?1 AND account = ?2", params![id, account])
+			.expect("action done") != 0
+		{
+			self.bump_action_revision(account);
+		}
 	}
 
 	pub fn record_copy(&self, id: i64, progress: &CopyProgress) {
 		self.conn
-			.execute("UPDATE actions SET copy_progress = ?2 WHERE id = ?1", params![id, json(progress)])
+			.execute(
+				"UPDATE actions SET copy_progress = ?2 WHERE id = ?1",
+				params![id, json(progress)],
+			)
 			.expect("record IMAP COPY progress");
 	}
 
@@ -1580,10 +1729,15 @@ impl Store {
 		let mut changed = false;
 		if matches!(action.kind.as_str(), "archive" | "spam") {
 			let validity = self.uidvalidity(account, INBOX);
-			let lower = action.refs.iter().map(|r| {
-				let bound = r.uid_validity.or_else(|| self.bound_uid_validity(account, r));
-				r.uid.filter(|_| validity.is_some() && bound == validity).unwrap_or(1)
-			}).min().unwrap_or(1);
+			let lower = action
+				.refs
+				.iter()
+				.map(|r| {
+					let bound = r.uid_validity.or_else(|| self.bound_uid_validity(account, r));
+					r.uid.filter(|_| validity.is_some() && bound == validity).unwrap_or(1)
+				})
+				.min()
+				.unwrap_or(1);
 			// The pending move hid these messages locally. Rescan their server
 			// range even if delivery had already checkpointed past it.
 			tx.execute(
@@ -1619,13 +1773,99 @@ impl Store {
 			}
 		}
 		if matches!(action.kind.as_str(), "seen" | "unseen") {
-			tx.execute("UPDATE actions SET kind = 'refresh_flags' WHERE id = ?1", params![action.id])
-				.expect("queue rejected flag refresh");
+			tx.execute(
+				"UPDATE actions SET kind = 'refresh_flags' WHERE id = ?1",
+				params![action.id],
+			)
+			.expect("queue rejected flag refresh");
 		} else {
-			tx.execute("DELETE FROM actions WHERE id = ?1", params![action.id]).expect("drop rejected action");
+			tx.execute("DELETE FROM actions WHERE id = ?1", params![action.id])
+				.expect("drop rejected action");
 		}
 		tx.commit().expect("commit rejected action repair");
-		self.bump_action_revision();
+		self.bump_action_revision(account);
+		changed
+	}
+
+	/// Older databases have only the online marker; do not restart their initial import.
+	pub fn initial_inbox_pending(&self, account: &str) -> bool {
+		self.meta(&format!("initial_inbox_import:{account}"))
+			.map_or_else(|| self.meta(&format!("synced:{account}")).is_none(), |state| state == "pending")
+	}
+
+	pub fn finish_initial_inbox(&self, account: &str, validity: u32, covered_through: u32) {
+		if self.initial_inbox_upper(account, validity).is_some_and(|upper| upper <= covered_through)
+			&& self.initial_inbox_pending(account)
+			&& self.sync_identity_matches(account, INBOX, "INBOX", validity)
+		{
+			self.set_meta(&format!("initial_inbox_import:{account}"), "complete");
+		}
+	}
+
+	/// The first observable Inbox snapshot, kept until the UID generation changes.
+	pub fn initial_inbox_upper(&self, account: &str, validity: u32) -> Option<u32> {
+		let value = self.meta(&format!("initial_inbox:{account}"))?;
+		let (generation, upper) = value.split_once(':')?;
+		if generation.parse::<u32>().ok()? != validity {
+			return None;
+		}
+		upper.parse().ok()
+	}
+
+	/// Keep verified evidence even if triage moves the message before the first snapshot.
+	pub fn remember_inbox_search_sender(&self, account: &str, validity: u32, uid: u32, addr: &str) {
+		if self.initial_inbox_pending(account) && self.initial_inbox_upper(account, validity).is_none() {
+			self.conn
+				.execute(
+					"INSERT OR IGNORE INTO inbox_search_senders VALUES(?1, ?2, ?3, ?4)",
+					params![account, validity, uid, addr],
+				)
+				.expect("record Inbox search evidence");
+		}
+	}
+
+	/// A verified UID moved out before delivery SEARCH still bounds prior history.
+	pub fn inbox_search_upper(&self, account: &str, validity: u32) -> Option<u32> {
+		self.conn
+			.query_row(
+				"SELECT MAX(uid) FROM inbox_search_senders WHERE account = ?1 AND uidvalidity = ?2",
+				params![account, validity],
+				|row| row.get(0),
+			)
+			.expect("read Inbox search bound")
+	}
+
+	/// Record the frozen cutoff and report whether Gatekeeper decisions changed.
+	pub fn remember_initial_inbox(&self, account: &str, validity: u32, upper: u32, gatekeeper: bool) -> bool {
+		if !self.sync_identity_matches(account, INBOX, "INBOX", validity)
+			|| !self.initial_inbox_pending(account)
+			|| self.initial_inbox_upper(account, validity).is_some()
+		{
+			return false;
+		}
+		let mut changed = false;
+		if gatekeeper {
+			// Search may already have cached these UIDs, so delivery won't publish them again.
+			let mut stmt = self
+				.conn
+				.prepare(
+					"SELECT from_addr FROM messages WHERE account = ?1 AND folder = ?2 AND uid <= ?3
+					 UNION SELECT addr FROM inbox_search_senders WHERE account = ?1 AND uidvalidity = ?4 AND uid <= ?3",
+				)
+				.expect("cached historical senders");
+			let rows = stmt
+				.query_map(params![account, INBOX, upper, validity], |row| row.get::<_, String>(0))
+				.expect("cached historical senders");
+			for addr in rows {
+				changed |= self.accept_known_sender(account, &addr.expect("historical sender"));
+			}
+		}
+		// Unlike the UID bound, import progress survives a UIDVALIDITY reset.
+		self.set_meta(&format!("initial_inbox_import:{account}"), "pending");
+		self.set_meta(&format!("initial_inbox:{account}"), &format!("{validity}:{upper}"));
+		self.conn
+			.execute("DELETE FROM inbox_search_senders WHERE account = ?1", [account])
+			.expect("clear Inbox search evidence after first snapshot");
 		changed
 	}
 
@@ -1654,7 +1894,7 @@ impl Store {
 				params![account],
 			)
 			.expect("forget fts");
-		for table in ["messages", "threads", "senders", "folders", "outbox", "actions"] {
+		for table in ["messages", "threads", "senders", "folders", "outbox", "actions", "inbox_search_senders"] {
 			self.conn
 				.execute(&format!("DELETE FROM {table} WHERE account = ?1"), params![account])
 				.expect("forget account");
@@ -1662,6 +1902,9 @@ impl Store {
 		self.conn
 			.execute("DELETE FROM meta WHERE key LIKE ?1", params![format!("%:{account}")])
 			.expect("forget meta");
+		self.invalidate_inbox_retry(account);
+		// An in-flight read must not publish if this account is removed and re-added.
+		self.bump_action_revision(account);
 	}
 }
 
@@ -1740,6 +1983,30 @@ fn day_start(date: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn legacy_sent_uid_without_a_physical_mailbox_is_invalidated_even_at_same_validity() {
+		let store = Store::in_memory();
+		store
+			.conn
+			.execute(
+				"INSERT INTO folders (account, folder, uidvalidity) VALUES ('a', 'sent', 7)",
+				[],
+			)
+			.unwrap();
+		let cached = Parsed {
+			message_id: "old@example.test".into(),
+			..Default::default()
+		};
+		store.insert("a", SENT, Some(20), true, true, &cached);
+		let revision = store.action_revision("a");
+
+		assert_eq!(store.sync_checkpoint("a", SENT, "Sent", 7), (None, true));
+		assert_ne!(store.action_revision("a"), revision);
+		assert_eq!(store.message_uid("a", SENT, &cached.message_id), None);
+		assert_eq!(store.stale_message_ids("a", SENT), [cached.message_id]);
+		assert_eq!(store.sync_checkpoint("a", SENT, "Sent", 7), (None, false));
+	}
 
 	fn msg(id: &str, parents: &[&str], from: &str, subject: &str, date: i64, bulk: bool) -> Parsed {
 		Parsed {
@@ -1980,6 +2247,26 @@ mod tests {
 	}
 
 	#[test]
+	fn gatekeeper_upgrade_preserves_ambiguous_legacy_null_decisions_once() {
+		let store = Store::in_memory();
+		store.conn.execute("DELETE FROM meta WHERE key = 'gatekeeper_explicit_clear_v1'", []).unwrap();
+		store.set_meta("gk:a", "1");
+		store.set_sender("a", "legacy@example.test", "gate", None);
+		store.set_sender("b", "legacy@example.test", "gate", None);
+		store.migrate().unwrap();
+
+		store.accept_known_sender("a", "legacy@example.test");
+		store.accept_known_sender("b", "legacy@example.test");
+		assert_eq!(store.gate("a", "legacy@example.test"), None);
+		assert_eq!(store.gate("b", "legacy@example.test").as_deref(), Some("accepted"));
+
+		store.set_sender_class("a", "new@example.test", Some("other"));
+		store.migrate().unwrap();
+		store.accept_known_sender("a", "new@example.test");
+		assert_eq!(store.gate("a", "new@example.test").as_deref(), Some("accepted"));
+	}
+
+	#[test]
 	fn gatekeeper_holds_only_senders_new_since_it_was_turned_on() {
 		let s = Store::in_memory();
 		s.insert(
@@ -2134,7 +2421,7 @@ mod tests {
 		s.queue_action("a", "archive", std::slice::from_ref(&r));
 		assert_eq!(s.pending_ids("a"), HashSet::from(["m".to_string()]));
 		let a = s.actions("a");
-		s.action_done(a[0].id);
+		s.action_done("a", a[0].id);
 		assert!(s.actions("a").is_empty());
 	}
 }

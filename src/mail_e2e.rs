@@ -476,6 +476,7 @@ fn mail_e2e() {
 	// Search covers archived mail too (SRCH-1).
 	h.page(PageRequest::Search {
 		query: "tuesday from:anna".into(),
+		id: None,
 		server: false,
 	});
 	let hits = h.page_reply("search")["hits"].clone();
@@ -485,6 +486,7 @@ fn mail_e2e() {
 	file_old("me@local.test", "Archive", "Ancientinvoice");
 	h.page(PageRequest::Search {
 		query: "ancientinvoice".into(),
+		id: None,
 		server: true,
 	});
 	assert!(

@@ -19,17 +19,17 @@ use base64::Engine;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use crate::config::{MailAccount, MailAlias, MailAuth, MailProvider, SmtpSecurity};
 use crate::mail_parse::{self, Parsed};
 use crate::mail_store::{
-	AccountRef, CopyProgress, MessageView, QueuedAction, ServerRef, Store, ARCHIVE, INBOX, JUNK, SENT,
+	AccountRef, CopyProgress, InboxRetryObservation, MessageView, QueuedAction, ServerRef, Store, ARCHIVE, INBOX, JUNK, SENT,
 };
 
 #[path = "mail_sync_state.rs"]
 mod sync_state;
-use sync_state::{jittered_delay, next_delay, uid_interval, MAX_BACKOFF, MIN_BACKOFF, POLL_MAX, POLL_MIN};
+use sync_state::{jittered_delay, next_delay, uid_interval, DeliveryRetry, MAX_BACKOFF, MIN_BACKOFF, POLL_MAX, POLL_MIN};
 
 const KEYCHAIN_SERVICE: &str = "octoweb.mail";
 /// Spec SYN-2: how far back the first sync reaches.
@@ -525,6 +525,8 @@ pub enum PageRequest {
 	Inbox,
 	Search {
 		query: String,
+		/// Echoed in replies; older callers do not send an ID.
+		id: Option<u64>,
 		/// Also search the server for mail older than the local window (SYN-2).
 		#[serde(default)]
 		server: bool,
@@ -964,7 +966,9 @@ impl Job {
 	/// left waiting.
 	pub fn same_slot(&self, other: &Job) -> bool {
 		match (self, other) {
-			(Job::Draft { key: a, .. }, Job::Draft { key: b, .. }) | (Job::Prep { key: a }, Job::Prep { key: b }) => a == b,
+			(Job::Draft { key: a, .. }, Job::Draft { key: b, .. }) | (Job::Prep { key: a }, Job::Prep { key: b }) => {
+				a == b
+			}
 			(Job::MeetingTasks { key: a, .. }, Job::MeetingTasks { key: b, .. })
 			| (Job::FollowUp { key: a, .. }, Job::FollowUp { key: b, .. }) => a == b,
 			(Job::Event { item: a, .. }, Job::Event { item: b, .. }) => a == b,
@@ -1467,6 +1471,7 @@ struct Arrival {
 	thread: String,
 	parsed: Parsed,
 	seen: bool,
+	notify: bool,
 }
 
 /// async-imap's SEARCH and FETCH readers discard the tagged completion status.
@@ -1515,7 +1520,9 @@ async fn command_rows<T>(
 }
 
 async fn checked_search(session: &mut Session, query: &str, flags: &mut bool) -> Result<Vec<u32>, String> {
-	search_rows(session, query, flags).await?.ok_or_else(|| "UID SEARCH: command rejected".into())
+	search_rows(session, query, flags)
+		.await?
+		.ok_or_else(|| "UID SEARCH: command rejected".into())
 }
 
 async fn search_rows(session: &mut Session, query: &str, flags: &mut bool) -> Result<Option<Vec<u32>>, String> {
@@ -1548,11 +1555,12 @@ async fn delivery_rows<T>(
 	flags: &mut bool,
 	project: impl Fn(u32, &[AttributeValue<'_>]) -> Option<T>,
 	mut publish: impl FnMut(Vec<(u32, T)>),
+	retry: &mut DeliveryRetry,
 ) -> Result<(), String> {
 	let mut work = vec![uids];
 	while let Some(chunk) = work.pop() {
 		let command = format!("UID FETCH {} {query}", uid_set(chunk));
-		match command_rows(session, "FETCH delivery", &command, |response| {
+		let result = command_rows(session, "FETCH delivery", &command, |response| {
 			if let Some((uid, attrs)) = fetch_attrs(response) {
 				if chunk.binary_search(&uid).is_ok() {
 					return project(uid, attrs).map(|row| (uid, row));
@@ -1560,13 +1568,19 @@ async fn delivery_rows<T>(
 			}
 			*flags |= matches!(response, Response::Expunge(_) | Response::Fetch(..));
 			None
-		}).await? {
-			Some(rows) => publish(rows),
-			None if chunk.len() > 1 => {
+		})
+		.await;
+		match result {
+			Err(error) => {
+				retry.lost(chunk);
+				return Err(error);
+			}
+			Ok(Some(rows)) => publish(rows),
+			Ok(None) if chunk.len() > 1 => {
 				let (left, right) = chunk.split_at(chunk.len() / 2);
 				work.extend([right, left]);
 			}
-			None => {}
+			Ok(None) => {}
 		}
 	}
 	Ok(())
@@ -1608,43 +1622,76 @@ async fn confirmed_absent(session: &mut Session, missing: &[u32]) -> Result<Vec<
 	let Some(present) = search_rows(session, &format!("UID {}", uid_set(missing)), &mut false).await? else {
 		return Ok(Vec::new());
 	};
-	Ok(missing.iter().copied().filter(|uid| present.binary_search(uid).is_err()).collect())
+	Ok(missing
+		.iter()
+		.copied()
+		.filter(|uid| present.binary_search(uid).is_err())
+		.collect())
+}
+
+#[derive(Clone, Copy)]
+struct DeliveryPublication<'a> {
+	selected: SelectedMailbox<'a>,
+	retry: Option<&'a InboxRetryObservation>,
+}
+
+fn discover_gatekeeper_sender(store: &Store, account: &Account, folder: &str, historical: bool, parsed: &Parsed) -> bool {
+	if !account.gatekeeper || !(folder == SENT || (folder == INBOX && historical)) {
+		return false;
+	}
+	let mut changed = store.accept_known_sender(&account.key, &parsed.from.addr);
+	if folder == SENT {
+		for recipient in parsed.to.iter().chain(&parsed.cc) {
+			changed |= store.accept_known_sender(&account.key, &recipient.addr);
+		}
+	}
+	changed
 }
 
 /// Insert and publish each completed group before the next network operation.
 fn publish_group(
 	shared: &Shared,
 	account: &Account,
-	folder: &str,
+	DeliveryPublication { selected, retry }: DeliveryPublication<'_>,
 	full: bool,
 	messages: Vec<(u32, bool, Parsed)>,
 ) -> (Option<u32>, bool) {
 	let key = &account.key;
 	let store = shared.store();
-	let first = folder == INBOX && store.meta(&format!("synced:{key}")).is_none();
+	if !selected.matches(&store, key) || retry.is_some_and(InboxRetryObservation::superseded) {
+		return (messages.iter().map(|(uid, _, _)| *uid).min(), false);
+	}
+	let folder = selected.folder;
+	let historical_upper = selected.initial_inbox_upper(&store, key);
+	let before_first_sync = folder == INBOX && store.meta(&format!("synced:{key}")).is_none();
 	let pending = store.pending_ids(key);
 	let mut arrivals = Vec::new();
 	let mut deferred = None;
 	let mut inserted_any = false;
 	for (uid, seen, parsed) in messages {
-		if pending.contains(&parsed.message_id) {
+		if pending.contains(&parsed.message_id) || retry.is_some_and(|observation| observation.affects(&parsed.message_id))
+		{
 			deferred = earliest_uid(deferred, Some(uid));
 			continue;
 		}
+		let historical = historical_upper.is_some_and(|upper| uid <= upper);
 		let inserted = store.insert(key, folder, Some(uid), seen, full, &parsed);
 		inserted_any = true;
-		if inserted.new && folder == INBOX && !first {
+		discover_gatekeeper_sender(&store, account, folder, historical, &parsed);
+		if inserted.new && folder == INBOX && (!before_first_sync || (!historical && historical_upper.is_some())) {
 			arrivals.push(Arrival {
 				uid,
 				thread: inserted.thread,
 				parsed,
 				seen,
+				notify: !historical,
 			});
 		}
 	}
-	drop(store);
-	if !arrivals.is_empty() {
-		arrive(shared, account, arrivals);
+	if arrivals.is_empty() {
+		drop(store);
+	} else {
+		arrive(shared, account, store, arrivals);
 	}
 	if inserted_any {
 		changed(shared, vec![key.clone()]);
@@ -1671,8 +1718,20 @@ impl SelectedMailbox<'_> {
 		store.sync_identity_matches(key, self.folder, self.server, self.validity)
 	}
 
+	fn initial_inbox_upper(self, store: &Store, key: &str) -> Option<u32> {
+		if self.folder == INBOX {
+			store.initial_inbox_upper(key, self.validity)
+		} else {
+			None
+		}
+	}
+
 	fn synthetic_id(self, key: &str, uid: u32) -> String {
-		let Self { folder, server, validity } = self;
+		let Self {
+			folder,
+			server,
+			validity,
+		} = self;
 		if folder == INBOX {
 			format!("{uid}.{validity}.{folder}@{key}")
 		} else {
@@ -1696,23 +1755,36 @@ async fn sync_new(
 	shared: &Shared,
 	session: &mut Session,
 	account: &Account,
-	folder: &str,
-	server: &str,
+	(folder, server): (&str, &str),
 	mailbox: &async_imap::types::Mailbox,
 	flags: &mut bool,
+	retry: &mut DeliveryRetry,
 ) -> Result<bool, String> {
 	let validity = mailbox
 		.uid_validity
 		.filter(|v| *v != 0)
 		.ok_or("SELECT: missing UIDVALIDITY")?;
 	let key = &account.key;
-	let selected = SelectedMailbox { folder, server, validity };
+	let selected = SelectedMailbox {
+		folder,
+		server,
+		validity,
+	};
+	retry.select(server, validity);
 	let (checkpoint, reset) = shared.store().sync_checkpoint(key, folder, server, validity);
 	if reset {
 		tracing::info!(account = %key, folder, validity, "IMAP UIDVALIDITY changed");
 		changed(shared, vec![key.clone()]);
 	}
-	let Some((lower, upper)) = uid_interval(checkpoint, mailbox.uid_next)? else {
+	let interval = uid_interval(checkpoint, mailbox.uid_next)?;
+	if let Some(next) = mailbox.uid_next.filter(|_| folder == INBOX) {
+		record_initial_inbox(shared, account, validity, next - 1);
+	}
+	let Some((lower, upper)) = interval else {
+		if folder == INBOX {
+			shared.store().finish_initial_inbox(key, validity, checkpoint.unwrap_or(1) - 1);
+		}
+		retry.complete();
 		archive_rebuilt_synthetic(shared, key, selected);
 		return Ok(false);
 	};
@@ -1722,74 +1794,147 @@ async fn sync_new(
 	} else {
 		range
 	};
-	let known = shared.store().sync_uids(key, folder, lower, upper, None);
-	let new: Vec<u32> = checked_search(session, &query, flags)
-		.await?
+	let (known, prior_upper) = {
+		let store = shared.store();
+		let prior_upper = (folder == INBOX
+			&& mailbox.uid_next.is_none()
+			&& store.initial_inbox_upper(key, validity).is_none()
+			&& store.initial_inbox_pending(key))
+		.then(|| store.inbox_search_upper(key, validity).unwrap_or(0));
+		(store.sync_uids(key, folder, lower, upper, None), prior_upper)
+	};
+	let found = checked_search(session, &query, flags).await?;
+	if folder == INBOX && checkpoint.is_some() {
+		let store = shared.store();
+		if selected.matches(&store, key) {
+			store.note_inbox_scan(key, lower..=upper, &found);
+		}
+	}
+	if let Some(prior_upper) = prior_upper {
+		// Search evidence arriving while this command is in flight cannot raise the cutoff.
+		let upper = found.iter().rev().copied().find(|uid| (lower..=upper).contains(uid)).unwrap_or(0);
+		record_initial_inbox(shared, account, validity, upper.max(prior_upper));
+	}
+	let mut new: Vec<u32> = found
 		.into_iter()
 		.filter(|uid| (lower..=upper).contains(uid) && known.binary_search(uid).is_err())
 		.collect();
 	tracing::debug!(account = %key, folder, ?checkpoint, next = ?mailbox.uid_next, new = new.len(), "IMAP delivery scan");
-	let mut deferred = None;
+	let batched = retry.order(&mut new);
+	let (batched, isolated) = new.split_at(batched);
+	let offloaded = retry.defer(isolated);
+	let inline = if offloaded.is_some() { &[] } else { isolated };
+	let mut deferred = offloaded;
 	let mut delivered = false;
-	for chunk in new.chunks(FETCH_CHUNK) {
-		let mut sizes = HashMap::new();
-		delivery_rows(
-			session, chunk, "(UID RFC822.SIZE)", flags,
-			|_, attrs| attrs.iter().find_map(|a| match a {
-				AttributeValue::Rfc822Size(size) => Some(*size),
-				_ => None,
-			}),
-			|rows| sizes.extend(rows),
-		)
-		.await?;
-		let (small, large): (Vec<_>, Vec<_>) = chunk
-			.iter()
-			.copied()
-			.filter(|u| sizes.contains_key(u))
-			.partition(|u| sizes[u] <= FULL_FETCH_MAX_BYTES);
-		for (uids, query, full) in [
-			(small, "(UID FLAGS BODY.PEEK[])", true),
-			(large, "(UID FLAGS BODY.PEEK[HEADER])", false),
-		] {
-			if uids.is_empty() {
-				continue;
-			}
-			let mut found = HashSet::new();
-			delivery_rows(
-				session, &uids, query, flags,
-				|uid, attrs| {
-					let raw = body_bytes(attrs, full)?;
-					let parsed = mail_parse::parse(raw, &selected.synthetic_id(key, uid))?;
-					Some((seen_flag(attrs)?, parsed))
-				},
-				|rows| {
-					let mut messages: Vec<_> = rows.into_iter().map(|(uid, (seen, parsed))| {
-						found.insert(uid);
-						(uid, seen, parsed)
-					}).collect();
-					messages.sort_unstable_by_key(|(uid, _, p)| (p.date, *uid));
-					let (pending, published) = publish_group(shared, account, folder, full, messages);
-					delivered |= published;
-					deferred = earliest_uid(deferred, pending);
-				},
-			)
-			.await?;
-			let missing: Vec<_> = uids.into_iter().filter(|u| !found.contains(u)).collect();
-			deferred = earliest_uid(deferred, delivery_gap(session, flags, &missing).await?);
-		}
-		let missing: Vec<_> = chunk.iter().copied().filter(|u| !sizes.contains_key(u)).collect();
-		deferred = earliest_uid(deferred, delivery_gap(session, flags, &missing).await?);
+	let publication = DeliveryPublication { selected, retry: None };
+	for chunk in batched.chunks(FETCH_CHUNK).chain(inline.chunks(1)) {
+		let (gap, published) = deliver_chunk(shared, session, account, publication, chunk, flags, retry).await?;
+		deferred = earliest_uid(deferred, gap);
+		delivered |= published;
+	}
+	if offloaded.is_none() {
+		retry.complete();
 	}
 	if let Some(uid) = deferred {
 		tracing::debug!(account = %key, folder, uid, "IMAP delivery left a retryable gap");
 	}
-	if let Some(next) = deferred.or(mailbox.uid_next) {
-		shared.store().advance_sync_checkpoint(key, folder, validity, next);
+	{
+		let store = shared.store();
+		if let Some(next) = deferred.or(mailbox.uid_next) {
+			store.advance_sync_checkpoint(key, folder, validity, next);
+		}
+		if folder == INBOX {
+			// Without UIDNEXT the successful SEARCH still covers the frozen historical range.
+			store.finish_initial_inbox(key, validity, deferred.map_or(upper, |uid| uid - 1));
+		}
 	}
 	if deferred.is_none() {
 		archive_rebuilt_synthetic(shared, key, selected);
 	}
 	Ok(delivered)
+}
+
+fn record_initial_inbox(shared: &Shared, account: &Account, validity: u32, upper: u32) {
+	let gate_changed = shared.store().remember_initial_inbox(&account.key, validity, upper, account.gatekeeper);
+	if gate_changed {
+		changed(shared, vec![account.key.clone()]);
+	}
+}
+
+async fn deliver_chunk(
+	shared: &Shared,
+	session: &mut Session,
+	account: &Account,
+	publication: DeliveryPublication<'_>,
+	chunk: &[u32],
+	flags: &mut bool,
+	retry: &mut DeliveryRetry,
+) -> Result<(Option<u32>, bool), String> {
+	let selected = publication.selected;
+	let key = &account.key;
+	let mut deferred = None;
+	let mut delivered = false;
+	let mut sizes = HashMap::new();
+	delivery_rows(
+		session,
+		chunk,
+		"(UID RFC822.SIZE)",
+		flags,
+		|_, attrs| {
+			attrs.iter().find_map(|a| match a {
+				AttributeValue::Rfc822Size(size) => Some(*size),
+				_ => None,
+			})
+		},
+		|rows| sizes.extend(rows),
+		retry,
+	)
+	.await?;
+	let (small, large): (Vec<_>, Vec<_>) = chunk
+		.iter()
+		.copied()
+		.filter(|u| sizes.contains_key(u))
+		.partition(|u| sizes[u] <= FULL_FETCH_MAX_BYTES);
+	for (uids, query, full) in [
+		(small, "(UID FLAGS BODY.PEEK[])", true),
+		(large, "(UID FLAGS BODY.PEEK[HEADER])", false),
+	] {
+		if uids.is_empty() {
+			continue;
+		}
+		let mut found = HashSet::new();
+		delivery_rows(
+			session,
+			&uids,
+			query,
+			flags,
+			|uid, attrs| {
+				let raw = body_bytes(attrs, full)?;
+				let parsed = mail_parse::parse(raw, &selected.synthetic_id(key, uid))?;
+				Some((seen_flag(attrs)?, parsed))
+			},
+			|rows| {
+				let mut messages: Vec<_> = rows
+					.into_iter()
+					.map(|(uid, (seen, parsed))| {
+						found.insert(uid);
+						(uid, seen, parsed)
+					})
+					.collect();
+				messages.sort_unstable_by_key(|(uid, _, p)| (p.date, *uid));
+				let (pending, published) = publish_group(shared, account, publication, full, messages);
+				delivered |= published;
+				deferred = earliest_uid(deferred, pending);
+			},
+			retry,
+		)
+		.await?;
+		let missing: Vec<_> = uids.into_iter().filter(|u| !found.contains(u)).collect();
+		deferred = earliest_uid(deferred, delivery_gap(session, flags, &missing).await?);
+	}
+	let missing: Vec<_> = chunk.iter().copied().filter(|u| !sizes.contains_key(u)).collect();
+	deferred = earliest_uid(deferred, delivery_gap(session, flags, &missing).await?);
+	Ok((deferred, delivered))
 }
 
 fn body_bytes<'a>(attrs: &'a [AttributeValue<'_>], full: bool) -> Option<&'a [u8]> {
@@ -1818,17 +1963,31 @@ fn body_bytes<'a>(attrs: &'a [AttributeValue<'_>], full: bool) -> Option<&'a [u8
 	})
 }
 
-async fn rebind_stale(shared: &Shared, session: &mut Session, key: &str, selected: SelectedMailbox<'_>) -> Result<(), String> {
+async fn rebind_stale(
+	shared: &Shared,
+	session: &mut Session,
+	key: &str,
+	selected: SelectedMailbox<'_>,
+) -> Result<(), String> {
 	let folder = selected.folder;
 	let (revision, stale, pending) = {
 		let store = shared.store();
 		if !selected.matches(&store, key) {
 			return Ok(());
 		}
-		(store.action_revision(), store.stale_message_ids(key, folder), store.pending_ids(key))
+		(
+			store.action_revision(key),
+			store.stale_message_ids(key, folder),
+			store.pending_ids(key),
+		)
 	};
 	for id in stale {
-		let reference = ServerRef { uid: None, uid_validity: None, folder: folder.into(), message_id: id };
+		let reference = ServerRef {
+			uid: None,
+			uid_validity: None,
+			folder: folder.into(),
+			message_id: id,
+		};
 		if pending.contains(&reference.message_id) || reference.synthetic_uid(key).is_some() {
 			continue;
 		}
@@ -1844,7 +2003,9 @@ async fn rebind_stale(shared: &Shared, session: &mut Session, key: &str, selecte
 				let Some(seen) = command_rows(session, "FETCH FLAGS", &format!("UID FETCH {uid} (UID FLAGS)"), |row| {
 					let (found, attrs) = fetch_attrs(row)?;
 					(found == uid).then(|| seen_flag(attrs)).flatten()
-				}).await?.and_then(|rows| rows.last().copied()) else {
+				})
+				.await?
+				.and_then(|rows| rows.last().copied()) else {
 					continue;
 				};
 				Some((uid, seen))
@@ -1852,10 +2013,13 @@ async fn rebind_stale(shared: &Shared, session: &mut Session, key: &str, selecte
 			_ => continue,
 		};
 		let store = shared.store();
-		if store.action_revision() != revision || !selected.matches(&store, key) {
+		if store.action_revision(key) != revision || !selected.matches(&store, key) {
 			return Ok(());
 		}
 		let updated = store.repair_stale_uid(key, folder, id, binding);
+		if updated && folder == INBOX {
+			store.note_inbox_repair(key, id);
+		}
 		drop(store);
 		if updated {
 			changed(shared, vec![key.to_string()]);
@@ -1864,7 +2028,12 @@ async fn rebind_stale(shared: &Shared, session: &mut Session, key: &str, selecte
 	Ok(())
 }
 
-async fn reconcile_flags(shared: &Shared, session: &mut Session, key: &str, selected: SelectedMailbox<'_>) -> Result<bool, String> {
+async fn reconcile_flags(
+	shared: &Shared,
+	session: &mut Session,
+	key: &str,
+	selected: SelectedMailbox<'_>,
+) -> Result<bool, String> {
 	let folder = selected.folder;
 	let (revision, mut known, refreshes, pending) = {
 		let store = shared.store();
@@ -1876,15 +2045,20 @@ async fn reconcile_flags(shared: &Shared, session: &mut Session, key: &str, sele
 		let known = store.sync_uids(key, folder, 1, u32::MAX, Some(now() - SYNC_DAYS * 86_400));
 		if folder == INBOX {
 			for action in store.actions(key).into_iter().filter(|a| a.kind == "refresh_flags") {
-				let uids = action.refs.iter()
+				let uids = action
+					.refs
+					.iter()
 					.filter(|r| !pending.contains(&r.message_id))
 					.filter_map(|r| store.message_uid(key, folder, &r.message_id))
 					.collect::<Vec<_>>();
 				refreshes.push((action, uids));
 			}
 		}
-		let protected: HashSet<_> = pending.into_iter().filter_map(|id| store.message_uid(key, folder, &id)).collect();
-		(store.action_revision(), known, refreshes, protected)
+		let protected: HashSet<_> = pending
+			.into_iter()
+			.filter_map(|id| store.message_uid(key, folder, &id))
+			.collect();
+		(store.action_revision(key), known, refreshes, protected)
 	};
 	known.extend(refreshes.iter().flat_map(|(_, uids)| uids.iter().copied()));
 	known.sort_unstable();
@@ -1911,7 +2085,7 @@ async fn reconcile_flags(shared: &Shared, session: &mut Session, key: &str, sele
 		complete &= gone.len() == missing.len();
 		let seen: Vec<(u32, bool)> = chunk.iter().filter_map(|uid| Some((*uid, *seen.get(uid)?))).collect();
 		let store = shared.store();
-		if store.action_revision() != revision || !selected.matches(&store, key) {
+		if store.action_revision(key) != revision || !selected.matches(&store, key) {
 			return Ok(false);
 		}
 		unresolved.extend(missing.into_iter().filter(|uid| gone.binary_search(uid).is_err()));
@@ -1920,13 +2094,17 @@ async fn reconcile_flags(shared: &Shared, session: &mut Session, key: &str, sele
 			store.left_folder(key, folder, &gone);
 			updated = true;
 		}
+		if folder == INBOX {
+			// Even an unchanged flag can be newer than the held retry's FETCH.
+			store.note_inbox_reconciliation(key, &seen, &gone);
+		}
 		drop(store);
 		if updated {
 			changed(shared, vec![key.to_string()]);
 		}
 	}
 	let store = shared.store();
-	if store.action_revision() != revision || !selected.matches(&store, key) {
+	if store.action_revision(key) != revision || !selected.matches(&store, key) {
 		return Ok(false);
 	}
 	let stale: HashSet<_> = store.stale_message_ids(key, folder).into_iter().collect();
@@ -1934,7 +2112,7 @@ async fn reconcile_flags(shared: &Shared, session: &mut Session, key: &str, sele
 		if !uids.iter().any(|uid| unresolved.contains(uid))
 			&& !action.refs.iter().any(|r| stale.contains(&r.message_id))
 		{
-			store.action_done(action.id);
+			store.action_done(key, action.id);
 		}
 	}
 	Ok(complete)
@@ -1975,7 +2153,7 @@ async fn run_actions(
 			Err(format!("unknown action {}", action.kind))
 		};
 		match result {
-			Ok(()) => shared.store().action_done(action.id),
+			Ok(()) => shared.store().action_done(key, action.id),
 			Err(e) => {
 				let uncertain_copy = e.starts_with("connection: COPY:");
 				let connection_lost = e.starts_with("connection:");
@@ -2059,7 +2237,12 @@ async fn move_refs(
 	} else {
 		ARCHIVE
 	};
-	let set = if let Some(CopyProgress::Copied { mailbox, validity: copied_validity, uids }) = &action.copy {
+	let set = if let Some(CopyProgress::Copied {
+		mailbox,
+		validity: copied_validity,
+		uids,
+	}) = &action.copy
+	{
 		if mailbox != from || validity != Some(*copied_validity) {
 			return Err("The source mailbox changed after COPY; no source messages were deleted on retry".into());
 		}
@@ -2067,7 +2250,8 @@ async fn move_refs(
 	} else {
 		let uids = locate(session, key, &action.refs, local, |r| {
 			validity.is_some() && r.uid_validity == validity
-		}).await?;
+		})
+		.await?;
 		if uids.is_empty() {
 			return Ok(());
 		}
@@ -2078,7 +2262,14 @@ async fn move_refs(
 		let validity = validity.ok_or("COPY: missing source UIDVALIDITY")?;
 		shared.store().record_copy(action.id, &CopyProgress::Started);
 		action_timed("COPY", session.uid_copy(&set, to)).await?;
-		shared.store().record_copy(action.id, &CopyProgress::Copied { mailbox: from.to_owned(), validity, uids });
+		shared.store().record_copy(
+			action.id,
+			&CopyProgress::Copied {
+				mailbox: from.to_owned(),
+				validity,
+				uids,
+			},
+		);
 		set
 	};
 	action_timed(
@@ -2149,14 +2340,16 @@ enum SessionEnd {
 async fn account_task(shared: Arc<Shared>, account: Account, wake: Arc<Notify>, reconnect: Arc<Notify>) {
 	let key = &account.key;
 	let mut backoff = MIN_BACKOFF;
+	let mut inbox_retry = DeliveryRetry::inbox();
+	let mut sent_retry = DeliveryRetry::default();
 	let mut idle_rejected = false;
 	loop {
 		shared.status(key, "connecting", "");
 		let connected = Notify::new();
 		let result = tokio::select! {
 			biased;
-			result = session_loop(&shared, &account, &wake, &reconnect, &connected, &mut backoff, idle_rejected) => result,
-			() = maintain_sent(&shared, &account, &connected) => unreachable!("Sent maintenance does not exit"),
+			result = session_loop(&shared, &account, &wake, &reconnect, &connected, (&mut backoff, &mut inbox_retry), idle_rejected) => result,
+			() = maintain_sent(&shared, &account, &connected, &mut sent_retry) => unreachable!("Sent maintenance does not exit"),
 		};
 		let message = match result {
 			Ok(SessionEnd::Reconnect) => {
@@ -2195,7 +2388,7 @@ async fn account_task(shared: Arc<Shared>, account: Account, wake: Arc<Notify>, 
 
 /// Sent and folder discovery use a short-lived connection; neither can put
 /// the Inbox worker into backoff or hold it out of IDLE.
-async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify) {
+async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify, retry: &mut DeliveryRetry) {
 	connected.notified().await;
 	loop {
 		let result = async {
@@ -2212,9 +2405,16 @@ async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify) {
 			}
 			if let Some(sent) = folders.sent {
 				let mailbox = timed("SELECT Sent", session.select(&sent)).await?;
-				sync_new(shared, &mut session, account, SENT, &sent, &mailbox, &mut false).await?;
-				let validity = mailbox.uid_validity.filter(|v| *v != 0).ok_or("SELECT Sent: missing UIDVALIDITY")?;
-				let selected = SelectedMailbox { folder: SENT, server: &sent, validity };
+				sync_new(shared, &mut session, account, (SENT, &sent), &mailbox, &mut false, retry).await?;
+				let validity = mailbox
+					.uid_validity
+					.filter(|v| *v != 0)
+					.ok_or("SELECT Sent: missing UIDVALIDITY")?;
+				let selected = SelectedMailbox {
+					folder: SENT,
+					server: &sent,
+					validity,
+				};
 				rebind_stale(shared, &mut session, &account.key, selected).await?;
 				reconcile_flags(shared, &mut session, &account.key, selected).await?;
 			}
@@ -2341,7 +2541,11 @@ async fn maintain_inbox(shared: &Shared, account: &Account, requested: &Notify) 
 			let Some(validity) = mailbox.uid_validity.filter(|v| *v != 0) else {
 				return Err("EXAMINE Inbox: missing UIDVALIDITY".to_string());
 			};
-			let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity };
+			let selected = SelectedMailbox {
+				folder: INBOX,
+				server: INBOX_NAME,
+				validity,
+			};
 			rebind_stale(shared, &mut session, key, selected).await?;
 			reconcile_flags(shared, &mut session, key, selected).await?;
 			Ok(())
@@ -2354,20 +2558,90 @@ async fn maintain_inbox(shared: &Shared, account: &Account, requested: &Notify) 
 	}
 }
 
+#[derive(Clone, Copy)]
+struct InboxRetryUid {
+	validity: u32,
+	uid: u32,
+}
+
+async fn retry_inbox_uid(shared: &Shared, account: &Account, job: InboxRetryUid) -> Result<bool, String> {
+	let selected = SelectedMailbox { folder: INBOX, server: INBOX_NAME, validity: job.validity };
+	let observation = {
+		let store = shared.store();
+		if !selected.matches(&store, &account.key)
+			|| !store.sync_uids(&account.key, INBOX, job.uid, job.uid, None).is_empty()
+		{
+			return Ok(true);
+		}
+		store.observe_inbox_retry(&account.key, job.uid)
+	};
+	let mut session = connect(account).await?;
+	let mailbox = timed("EXAMINE Inbox retry", session.examine(INBOX_NAME)).await?;
+	if mailbox.uid_validity != Some(job.validity) || !selected.matches(&shared.store(), &account.key) {
+		return Ok(true);
+	}
+	let (gap, _) = deliver_chunk(
+		shared,
+		&mut session,
+		account,
+		DeliveryPublication { selected, retry: Some(&observation) },
+		&[job.uid],
+		&mut false,
+		&mut DeliveryRetry::default(),
+	)
+	.await?;
+	Ok(gap.is_none())
+}
+
+/// Keep the slot occupied through the attempt and its cooldown. The worker
+/// never owns the delivery checkpoint or changes the live connection status.
+async fn recover_inbox(
+	shared: &Shared,
+	account: &Account,
+	wake: &Notify,
+	slot: &watch::Sender<Option<InboxRetryUid>>,
+	mut requests: watch::Receiver<Option<InboxRetryUid>>,
+) {
+	let mut backoff = MIN_BACKOFF;
+	while requests.changed().await.is_ok() {
+		let job = *requests.borrow_and_update();
+		let Some(job) = job else { continue };
+		// Each connection step and command has its own deadline; their total can exceed one command budget.
+		let resolved = match retry_inbox_uid(shared, account, job).await {
+			Ok(resolved) => resolved,
+			Err(error) => {
+				tracing::debug!(account = %account.key, uid = job.uid, %error, "Inbox retry failed");
+				false
+			}
+		};
+		if resolved {
+			backoff = MIN_BACKOFF;
+		} else {
+			tokio::time::sleep(jitter(backoff, MIN_BACKOFF, MAX_BACKOFF)).await;
+			backoff = next_delay(backoff, MAX_BACKOFF);
+		}
+		let _ = slot.send_replace(None);
+		wake.notify_one();
+	}
+}
+
 async fn session_loop(
 	shared: &Shared,
 	account: &Account,
 	wake: &Notify,
 	reconnect: &Notify,
 	connected: &Notify,
-	backoff: &mut Duration,
+	recovery: (&mut Duration, &mut DeliveryRetry),
 	idle_rejected: bool,
 ) -> Result<SessionEnd, String> {
 	let requested = Notify::new();
+	let (slot, requests) = watch::channel(None);
+	let (backoff, retry) = recovery;
 	tokio::select! {
 		biased;
-		result = delivery_loop(shared, account, wake, reconnect, (connected, &requested), backoff, idle_rejected) => result,
+		result = delivery_loop(shared, account, wake, reconnect, (connected, &requested), (backoff, retry, &slot), idle_rejected) => result,
 		() = maintain_inbox(shared, account, &requested) => unreachable!("Inbox maintenance does not exit"),
+		() = recover_inbox(shared, account, wake, &slot, requests) => unreachable!("Inbox retry slot stays open"),
 	}
 }
 
@@ -2377,7 +2651,7 @@ async fn delivery_loop(
 	wake: &Notify,
 	reconnect: &Notify,
 	(connected, requested): (&Notify, &Notify),
-	backoff: &mut Duration,
+	(backoff, retry, slot): (&mut Duration, &mut DeliveryRetry, &watch::Sender<Option<InboxRetryUid>>),
 	idle_rejected: bool,
 ) -> Result<SessionEnd, String> {
 	let key = &account.key;
@@ -2386,6 +2660,14 @@ async fn delivery_loop(
 		_ = reconnect.notified() => return Ok(SessionEnd::Reconnect),
 		result = connect(account) => result?,
 	};
+	if account.gatekeeper {
+		let store = shared.store();
+		if store.meta(&format!("gk:{key}")).is_none() {
+			// Seed only the existing cache, before either delivery worker starts.
+			store.accept_known_senders(key);
+			store.set_meta(&format!("gk:{key}"), "1");
+		}
+	}
 	connected.notify_one();
 	let mut can_idle = !idle_rejected;
 	let mut poll = POLL_MIN;
@@ -2396,11 +2678,11 @@ async fn delivery_loop(
 	loop {
 		let folders = shared.folders.lock().unwrap().get(key).cloned();
 		if let Some(folders) = &folders {
-			let revision = shared.store().action_revision();
+			let revision = shared.store().action_revision(key);
 			if run_actions(shared, &mut session, account, folders, reconnect).await? {
 				return Ok(SessionEnd::Reconnect);
 			}
-			reconcile |= shared.store().action_revision() != revision;
+			reconcile |= shared.store().action_revision(key) != revision;
 		}
 		// Recovery may discard a read-only cycle, never an in-flight mailbox mutation.
 		let refresh = async {
@@ -2424,22 +2706,29 @@ async fn delivery_loop(
 				shared,
 				&mut session,
 				account,
-				INBOX,
-				INBOX_NAME,
+				(INBOX, INBOX_NAME),
 				&mailbox,
 				&mut reconcile,
+				retry,
 			)
 			.await?
 			{
 				poll = POLL_MIN;
 			}
 			*backoff = MIN_BACKOFF;
-			let first = shared.store().meta(&format!("synced:{key}")).is_none();
-			if account.gatekeeper && shared.store().meta(&format!("gk:{key}")).is_none() {
-				let store = shared.store();
-				store.accept_known_senders(key);
-				store.set_meta(&format!("gk:{key}"), "1");
+			if let Some((validity, uid)) = retry.candidate() {
+				if slot.send_if_modified(|pending| {
+					if pending.is_some() {
+						return false;
+					}
+					*pending = Some(InboxRetryUid { validity, uid });
+					true
+				}) {
+					retry.submitted(uid);
+				}
 			}
+			// Going online does not imply that offloaded history has been imported.
+			let first = shared.store().meta(&format!("synced:{key}")).is_none();
 			if first {
 				shared.store().set_meta(&format!("synced:{key}"), "1");
 				changed(shared, vec![key.clone()]);
@@ -2501,12 +2790,10 @@ async fn delivery_loop(
 	}
 }
 
-/// On-arrival rules for new inbox mail: mute and block archive it, spam goes
-/// to Junk, the rest may notify (TRI-6, TRI-7, NTF-1, NTF-2).
-fn arrive(shared: &Shared, account: &Account, arrivals: Vec<Arrival>) {
+/// Triage newly published inbox mail; only nonhistorical arrivals may notify.
+fn arrive(shared: &Shared, account: &Account, store: std::sync::MutexGuard<'_, Store>, arrivals: Vec<Arrival>) {
 	let key = &account.key;
 	let aref = account.as_ref();
-	let store = shared.store();
 	let mut archive: Vec<ServerRef> = Vec::new();
 	let mut junk: Vec<ServerRef> = Vec::new();
 	let mut seen: Vec<ServerRef> = Vec::new();
@@ -2533,7 +2820,7 @@ fn arrive(shared: &Shared, account: &Account, arrivals: Vec<Arrival>) {
 			}
 			continue;
 		}
-		if a.seen || aref.owns(from) {
+		if !a.notify || a.seen || aref.owns(from) {
 			continue;
 		}
 		let gatekept = account.gatekeeper && store.gate(key, from).is_none();
@@ -2689,13 +2976,16 @@ async fn fetch_raw(shared: &Shared, account: &Account, r: &ServerRef) -> Result<
 			let Some(validity) = validity.filter(|v| Some(*v) == mailbox.uid_validity) else {
 				return false;
 			};
-			if local != SENT || r.synthetic_uid(&account.key).is_none() {
+			if local != SENT {
 				return true;
 			}
-			let selected = SelectedMailbox { folder: local, server: &server, validity };
+			let selected = SelectedMailbox {
+				folder: local,
+				server: &server,
+				validity,
+			};
 			let store = shared.store();
-			selected.matches(&store, &account.key)
-				&& store.message_uid(&account.key, local, &r.message_id) == r.uid
+			selected.matches(&store, &account.key) && store.message_uid(&account.key, local, &r.message_id) == r.uid
 		})
 		.await?;
 		let Some(uid) = uids.first() else {
@@ -2799,10 +3089,16 @@ async fn server_search(
 		.await?;
 		let store = shared.store();
 		let validity = mailbox.uid_validity.filter(|v| *v != 0);
-		let selected = validity.map(|validity| SelectedMailbox { folder: local, server: &server, validity });
+		let selected = validity.map(|validity| SelectedMailbox {
+			folder: local,
+			server: &server,
+			validity,
+		});
 		if local != ARCHIVE && !selected.is_some_and(|s| s.matches(&store, &account.key)) {
 			continue;
 		}
+		let historical_upper = selected.and_then(|s| s.initial_inbox_upper(&store, &account.key));
+		let mut gate_changed = false;
 		for f in fetched {
 			let (Some(uid), Some(raw)) = (f.uid, f.body()) else {
 				continue;
@@ -2822,12 +3118,23 @@ async fn server_search(
 			let Some(parsed) = mail_parse::parse(raw, &fallback) else {
 				continue;
 			};
+			gate_changed |=
+				discover_gatekeeper_sender(&store, account, local, historical_upper.is_some_and(|upper| uid <= upper), &parsed);
+			if account.gatekeeper && local == INBOX && historical_upper.is_none() {
+				if let Some(selected) = selected {
+					store.remember_inbox_search_sender(&account.key, selected.validity, uid, &parsed.from.addr);
+				}
+			}
 			if store.thread_of(&account.key, &parsed.message_id).is_some() {
 				continue;
 			}
-			// Only inbox and sent UIDs are tracked; archived mail is found by Message-ID.
+			// Only verified delivery UIDs are tracked; archive uses Message-ID.
 			let uid = (local != ARCHIVE).then_some(uid);
 			store.insert(&account.key, local, uid, seen, true, &parsed);
+		}
+		drop(store);
+		if gate_changed {
+			changed(shared, vec![account.key.clone()]);
 		}
 	}
 	let _ = timed("LOGOUT", session.logout()).await;
@@ -2897,13 +3204,17 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				&serde_json::json!({ "view": view, "scheduled": scheduled, "drafts": drafts }),
 			));
 		}
-		PageRequest::Search { query, server } => {
+		PageRequest::Search { query, id, server } => {
+			let reply = |hits, searching, error| {
+				let mut data = serde_json::json!({ "query": query, "hits": hits, "searching": searching, "error": error });
+				if let Some(id) = id {
+					data["id"] = id.into();
+				}
+				to_page(script("search", &data));
+			};
 			let refs = shared.refs_for(&accounts);
 			let hits = shared.store().search(&refs, &query, SEARCH_LIMIT);
-			to_page(script(
-				"search",
-				&serde_json::json!({ "query": query, "hits": hits, "searching": server, "error": null }),
-			));
+			reply(hits, server, None);
 			if !server {
 				return;
 			}
@@ -2925,10 +3236,7 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				)
 			});
 			let hits = shared.store().search(&refs, &query, SEARCH_LIMIT);
-			to_page(script(
-				"search",
-				&serde_json::json!({ "query": query, "hits": hits, "searching": false, "error": error }),
-			));
+			reply(hits, false, error);
 		}
 		PageRequest::Thread { account, thread, peek } => {
 			if !accounts.contains(&account) {
@@ -3090,7 +3398,11 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 					Err("Choose another From: this address is no longer available.".into())
 				}
 			};
-			shared.emit(Event::DraftPrepared { key, request_id, prompt });
+			shared.emit(Event::DraftPrepared {
+				key,
+				request_id,
+				prompt,
+			});
 		}
 		PageRequest::Ai {
 			kind, item: Some(item), ..
@@ -4108,7 +4420,12 @@ fn publish_sent(shared: &Shared, account: Account, out: crate::mail_store::Outgo
 		let inserted = store.insert(&account.key, SENT, None, true, true, &parsed);
 		if let Some(after) = out.remind_after {
 			let sent_at = now();
-			store.set_reminder(&account.key, &inserted.thread, sent_at + after, parsed.date.max(sent_at - 5));
+			store.set_reminder(
+				&account.key,
+				&inserted.thread,
+				sent_at + after,
+				parsed.date.max(sent_at - 5),
+			);
 		}
 		drop(store);
 		shared.wake(&account.key);
@@ -4117,7 +4434,12 @@ fn publish_sent(shared: &Shared, account: Account, out: crate::mail_store::Outgo
 	// WRT-8: Gmail files SMTP mail itself. Other providers get one APPEND
 	// attempt, independent of the clock and never retried as an SMTP send.
 	if account.provider != MailProvider::Gmail {
-		let cached = shared.folders.lock().unwrap().get(&account.key).and_then(|f| f.sent.clone());
+		let cached = shared
+			.folders
+			.lock()
+			.unwrap()
+			.get(&account.key)
+			.and_then(|f| f.sent.clone());
 		tokio::spawn(async move {
 			if let Err(e) = timed("file Sent", file_sent(&account, cached, &out.raw)).await {
 				tracing::warn!(account = %account.key, error = %e, "could not file sent message");
@@ -4130,7 +4452,10 @@ async fn file_sent(account: &Account, cached: Option<String>, raw: &[u8]) -> Res
 	let mut session = connect(account).await?;
 	let folder = match cached {
 		Some(folder) => folder,
-		None => list_folders(&mut session, account.provider).await?.sent.ok_or("No Sent mailbox found")?,
+		None => list_folders(&mut session, account.provider)
+			.await?
+			.sent
+			.ok_or("No Sent mailbox found")?,
 	};
 	// An ambiguous APPEND failure discards the session, not the sent message.
 	timed("APPEND", session.append(&folder, Some("(\\Seen)"), None, raw)).await?;
@@ -6324,6 +6649,7 @@ mod tests {
 			vec!["a".into()],
 			PageRequest::Search {
 				query: "from:anna".into(),
+				id: Some(7),
 				server: true,
 			},
 		)
@@ -6345,6 +6671,8 @@ mod tests {
 			})
 			.collect();
 		assert_eq!(replies.len(), 2);
+		assert_eq!(replies[0]["id"], 7);
+		assert_eq!(replies[1]["id"], 7);
 		assert_eq!(replies[0]["searching"], true);
 		assert_eq!(replies[0]["hits"], serde_json::json!([]));
 		assert_eq!(replies[1]["searching"], false);
@@ -6364,6 +6692,7 @@ mod tests {
 			vec!["a".into()],
 			PageRequest::Search {
 				query: "from:anna".into(),
+				id: Some(8),
 				server: true,
 			},
 		)
@@ -6374,6 +6703,31 @@ mod tests {
 		assert!(script.contains("Not connected yet"));
 		assert!(script.contains("Old budget"));
 		assert!(script.contains(r#""searching":false"#));
+
+		for (request, expected_id) in [
+			(r#"{"type":"search","query":"from:anna"}"#, None),
+			(
+				r#"{"type":"search","query":"from:anna","id":9,"server":false}"#,
+				Some(9),
+			),
+		] {
+			let req = serde_json::from_str(request).unwrap();
+			page(&shared, "work".into(), vec!["a".into()], req).await;
+			let Event::ToPage { script, .. } = rx.try_recv().unwrap() else {
+				panic!("search reply")
+			};
+			let json = script
+				.strip_prefix("window.__mail && window.__mail.search(")
+				.unwrap()
+				.strip_suffix(')')
+				.unwrap();
+			let reply: serde_json::Value = serde_json::from_str(json).unwrap();
+			assert_eq!(reply.get("id").cloned(), expected_id.map(serde_json::Value::from));
+			assert_eq!(reply["searching"], false);
+			assert!(reply["error"].is_null());
+			assert_eq!(reply["hits"][0]["subject"], "Old budget");
+			assert!(rx.try_recv().is_err());
+		}
 	}
 
 	#[test]
