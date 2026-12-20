@@ -79,11 +79,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/octoweb-profile"
           # OCTOWEB_BACKGROUND keeps it off the Dock and stops it stealing focus;
           # the port and config dir isolate it from anything else on the runner.
+          # Smart quotes and dashes are switched on whatever the runner's own
+          # setting, so the suite proves typed text still lands as sent.
           OCTOWEB_BACKGROUND=1 \
           OCTOWEB_MCP_PORT=3435 \
           OCTOWEB_CONFIG_DIR="$RUNNER_TEMP/octoweb-profile" \
           RUST_LOG=info \
-          ./target/release/octoweb > "$RUNNER_TEMP/octoweb.log" 2>&1 &
+          ./target/release/octoweb \
+            -WebAutomaticQuoteSubstitutionEnabled YES \
+            -WebAutomaticDashSubstitutionEnabled YES \
+            > "$RUNNER_TEMP/octoweb.log" 2>&1 &
           echo "OCTOWEB_PID=$!" >> $GITHUB_ENV
           for _ in $(seq 1 60); do
             if curl -sf -o /dev/null -X POST http://127.0.0.1:3435/mcp \

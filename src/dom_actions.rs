@@ -765,6 +765,22 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
       }
       return true;
     }
+    // Smart quotes, smart dashes and autocorrect rewrite what is typed key by
+    // key. WebKit skips them on a field with spellcheck off, so the field has
+    // it off while the keys arrive and gets its own setting back at the readback.
+    function typeAsSent(n) {
+      var undo = window.__octoweb_spellcheck, was = n.getAttribute('spellcheck');
+      n.setAttribute('spellcheck', 'false');
+      window.__octoweb_spellcheck = function () {
+        if (undo) undo();
+        if (was === null) n.removeAttribute('spellcheck'); else n.setAttribute('spellcheck', was);
+      };
+    }
+    function typedAsSent() {
+      var undo = window.__octoweb_spellcheck;
+      try { delete window.__octoweb_spellcheck; } catch (e) {}
+      if (undo) undo();
+    }
     function armPaced(field) {
       var id = window.__octoweb_typing_run = (window.__octoweb_typing_run || 0) + 1;
       window.__octoweb_typing = { id: id, check: function () {
@@ -773,6 +789,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
         var a = field.isConnected ? field.getRootNode().activeElement : null;
         if (a && a.tagName === 'INPUT' && field.maxLength > 0 && field.value.length >= field.maxLength) {
           field = a; advanced = true;
+          typeAsSent(a);
           return 'ok';
         }
         // The rest is not coming: the readback must not wait for it.
@@ -786,6 +803,9 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
     // drops; Array.from counts code points, as Rust's chars() does. Absolute
     // target, not a reset, so a stray keyup cannot uncount it.
     function armKeys() {
+      // A run the watchdog answered never reached its readback.
+      typedAsSent();
+      typeAsSent(el.isContentEditable ? host : el);
       var k = window.__octoweb_keys;
       if (!k) return;
       // A keyup for a field inside an iframe lands in that frame's document,
@@ -870,6 +890,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
       // silently mangled one.
       function armVerify() {
         window.__octoweb_verify = function () {
+          typedAsSent();
           var live = host.isConnected;
           var now = live ? norm(host.textContent) : '';
           var stale = !!oldProbe && want.indexOf(oldProbe) === -1 && now.indexOf(oldProbe) !== -1;
@@ -949,6 +970,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
     var IE = W.InputEvent || Event;
     function armFieldVerify() {
       window.__octoweb_verify = function () {
+        typedAsSent();
         var live = el.isConnected;
         var now = live ? String(el.value == null ? '' : el.value) : '';
         var k = window.__octoweb_keys;

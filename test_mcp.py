@@ -829,6 +829,20 @@ def type_is_paced_like_a_person():
 
 
 @test
+def typed_text_is_not_rewritten_by_smart_quotes_or_dashes():
+    """Keys land as sent on a Mac with smart quotes and dashes on, and the field keeps its own spellcheck setting."""
+    with fixture_tab("textarea.html") as tab:
+        words = 'It\'s "quoted" -- as sent.'
+        for mode in ({}, {"mode": "keys"}):
+            text = tool_text("browser_type", {"tab_id": tab, "selector": "#ta", "text": words, **mode}, timeout=30)
+            expect("DID NOT" not in text and "stopped" not in text, f"typing failed: {text!r}")
+            value = json.loads(json.loads(exec_js(tab, "JSON.stringify(document.getElementById('ta').value)")))
+            expect(value == words, f"the text was rewritten: {value!r}")
+            kept = exec_js(tab, "String(document.getElementById('ta').getAttribute('spellcheck'))")
+            expect("null" in kept, f"the field's spellcheck setting was not put back: {kept}")
+
+
+@test
 def paced_typing_follows_code_boxes_and_stops_when_focus_leaves():
     """One-character code boxes hand over to the next; a focus jump elsewhere stops the typing and says so."""
     with fixture_tab("textarea.html") as tab:
