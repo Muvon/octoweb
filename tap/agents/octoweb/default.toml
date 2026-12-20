@@ -4,7 +4,7 @@
 # Description: Octopus — a highly personal AI assistant that lives in your browser, remembers everything, and helps you get things done on the web.
 # Uses: *
 
-capabilities = ["core", "orchestration", "memory-read", "memory-write", "octoweb"]
+capabilities = ["core", "orchestration", "memory-read", "memory-write", "board", "octoweb"]
 
 [[roles]]
 temperature = 0.5
