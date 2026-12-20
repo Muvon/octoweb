@@ -124,15 +124,19 @@ pub fn sources() -> Vec<Source> {
 	found
 }
 
-/// Script that fills the settings panel's browser picker.
-pub fn settings_script() -> String {
-	let browsers: Vec<serde_json::Value> = sources()
+/// The browsers offered for import, as `[{id, name}]`.
+pub fn sources_json() -> serde_json::Value {
+	sources()
 		.iter()
 		.map(|s| serde_json::json!({ "id": s.id, "name": s.name }))
-		.collect();
+		.collect()
+}
+
+/// Script that fills the settings panel's browser picker.
+pub fn settings_script() -> String {
 	format!(
 		"window.__setImportSources && window.__setImportSources({})",
-		serde_json::Value::Array(browsers)
+		sources_json()
 	)
 }
 

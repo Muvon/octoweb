@@ -54,6 +54,7 @@ mod notes;
 mod notes_html;
 mod notification_html;
 mod octomind_server;
+mod onboarding_html;
 mod overlay_html;
 mod page_index;
 mod progress_bar_html;
@@ -72,6 +73,7 @@ mod site_proxy;
 mod snapshot_js;
 mod specialist;
 mod ssh_tunnel;
+mod system_permissions;
 mod tab_nav;
 mod tab_stats;
 mod terminal;
@@ -124,6 +126,8 @@ enum AppEvent {
 	SitePermissions(usize), // (wv_ptr) — a page asked for camera/microphone/location
 	SitePermissionAction(site_permissions::Action), // address-bar permission popover changed something
 	SitePermissionPopover(u32), // permission popover height in logical px (0 = closed)
+	PermissionAction(system_permissions::Action), // Settings → Permissions asked for something
+	PermissionsChanged,     // macOS answered a permission prompt, or a status changed
 	UrlEditRequest,         // Cmd+E — trigger URL edit on the address bar (no shift)
 	SwitchTab(usize),
 	CloseTab(usize),
@@ -328,6 +332,7 @@ enum InternalPageAction {
 	QuickSlotRemove(usize),
 	LaterOpen(String),
 	LaterRemove(String),
+	Onboarding(onboarding_html::Action),
 }
 
 #[derive(Clone, Copy)]
@@ -1049,6 +1054,13 @@ fn main() {
 			let _ = p.send_event(AppEvent::SitePermissions(wv_ptr));
 		}
 	});
+	system_permissions::set_wake({
+		// macOS answers on its own threads; the Mutex makes the proxy shareable.
+		let p = std::sync::Mutex::new(proxy.clone());
+		move || {
+			let _ = p.lock().unwrap().send_event(AppEvent::PermissionsChanged);
+		}
+	});
 	// Before the first tab WebView: a tab gets the extension controller in
 	// its configuration at creation and can never gain it afterwards.
 	extensions::init({
@@ -1341,6 +1353,17 @@ fn main() {
 										tab_id,
 										InternalPageAction::Navigate(url.to_string()),
 									));
+								}
+							}
+							Some("onboarding") => {
+								match serde_json::from_value::<onboarding_html::Action>(v["action"].clone()) {
+									Ok(action) => {
+										let _ = p3.send_event(AppEvent::InternalPageIpc(
+											tab_id,
+											InternalPageAction::Onboarding(action),
+										));
+									}
+									Err(e) => tracing::warn!(error = %e, "bad first-run page action"),
 								}
 							}
 							Some("later_open") => {
@@ -1696,6 +1719,15 @@ fn main() {
 	let mut all_quick_slots = quickslots::load_all();
 	let mut all_later = later::load_all();
 
+	// A new profile opens on the first-run page instead of the home page.
+	let show_onboarding = !cfg.first_run_completed && session.is_none();
+	let start_url = if show_onboarding {
+		"about:blank".to_string()
+	} else {
+		home.clone()
+	};
+	let mut onboarding_tab: Option<usize> = None;
+
 	// Restore previous session if available, otherwise open home page.
 	// `session` was already loaded above (before the workspace was built) —
 	// reused here for every workspace's own tab list, not just the overall
@@ -1710,7 +1742,7 @@ fn main() {
 		.and_then(|s| s.workspaces.iter().find(|ws| ws.id == overall_active_workspace_id))
 		.map(|ws| ws.active_tab_url.as_str())
 		.filter(|s| !s.is_empty())
-		.unwrap_or(&home)
+		.unwrap_or(&start_url)
 		.to_string();
 
 	let mut first_id: Option<usize> = None;
@@ -1727,7 +1759,7 @@ fn main() {
 			.map(|sw| sw.tabs.clone())
 			.unwrap_or_else(|| {
 				vec![config::SessionTab {
-					url: home.clone(),
+					url: start_url.clone(),
 					title: String::new(),
 					block_autoplay: false,
 				}]
@@ -1762,7 +1794,12 @@ fn main() {
 					site_proxy::rule_for(&st.url),
 				);
 				if st.url == "about:blank" {
-					let html = newtab_html::html(&quickslots::to_json(&ws.quick_slots), &later::to_json(&ws.later));
+					let html = if show_onboarding {
+						onboarding_tab = Some(tab_id);
+						onboarding_html::html()
+					} else {
+						newtab_html::html(&quickslots::to_json(&ws.quick_slots), &later::to_json(&ws.later))
+					};
 					let _ = wv.load_html(&html);
 				}
 				let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
@@ -1789,6 +1826,12 @@ fn main() {
 				first_id = Some(tab_id);
 			}
 		}
+	}
+	// Set as soon as the page is up, so it shows once per profile: everything
+	// on it stays reachable from Settings.
+	if !cfg.first_run_completed {
+		cfg.first_run_completed = true;
+		cfg.save();
 	}
 
 	// Active tab is the one we just created (or first if no match) —
@@ -1993,6 +2036,14 @@ fn main() {
 						Some("import_history") => {
 							if let Some(source) = v["source"].as_str() {
 								let _ = p.send_event(AppEvent::ImportHistory(source.to_string()));
+							}
+						}
+						Some("permission_action") => {
+							match serde_json::from_value::<system_permissions::Action>(v["action"].clone()) {
+								Ok(action) => {
+									let _ = p.send_event(AppEvent::PermissionAction(action));
+								}
+								Err(e) => tracing::warn!(error = %e, "bad permission action"),
 							}
 						}
 						Some("reload_assistant_server") => {
@@ -2542,9 +2593,10 @@ fn main() {
 							let _ = p.send_event(AppEvent::Reload(false));
 						}
 						Some("perm_system_settings") => {
-							macos::open_external_url(
-								"x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
-							);
+							match serde_json::from_value::<site_permissions::Kind>(v["kind"].clone()) {
+								Ok(kind) => system_permissions::open_settings(kind.into()),
+								Err(e) => tracing::warn!(error = %e, "bad site permission kind"),
+							}
 						}
 						Some("navigate") => {
 							// Submitted URL/query from the address bar edit field.
@@ -2777,14 +2829,10 @@ fn main() {
 	);
 	let mut proactive_hiber_next_at = std::time::Instant::now() + std::time::Duration::from_secs(60);
 
-	// First-run welcome toast: fires once 1.5 s after launch (gives the notif
-	// webview time to load), then flips first_run_completed so it never shows
-	// again on this profile.
-	let mut welcome_toast_at: Option<std::time::Instant> = if !cfg.first_run_completed {
-		Some(std::time::Instant::now() + std::time::Duration::from_millis(1500))
-	} else {
-		None
-	};
+	// Set when a meeting alert was refused macOS notifications: the user is
+	// told once, ever, where they turn back on.
+	const NOTIFICATION_HINT_MS: u32 = 8000;
+	let mut notification_hint_due = false;
 
 	// ── Notification toast WebView (Tahoe-style banner at top-center) ─────
 	const NOTIF_W_LOGICAL: f64 = 360.0;
@@ -4791,6 +4839,23 @@ fn main() {
 		}};
 	}
 
+	/// The first-run page's WebView, while its tab still shows that page.
+	macro_rules! onboarding_webview {
+		() => {{
+			let ws = workspace_manager.active();
+			onboarding_tab
+				.filter(|id| {
+					ws.tabs
+						.lock()
+						.unwrap()
+						.tabs()
+						.iter()
+						.any(|t| t.id == *id && t.url == "about:blank")
+				})
+				.and_then(|id| ws.webviews.get(&id))
+		}};
+	}
+
 	/// Tell the address bar how many tabs agents are working in and whether
 	/// the user paused them. Agents work in background tabs, so this chip is
 	/// the one place their activity shows without opening the palette.
@@ -5890,25 +5955,21 @@ fn main() {
             }
         }
 
-        // ── First-run welcome toast: one-shot ─────────────────────────────
-        if let Some(at) = welcome_toast_at {
-            if now >= at {
-                welcome_toast_at = None;
-                notif_origin = None;
-                let _ = notification_wv.set_visible(true);
-                notification_visible = true;
-                // text, icon, title, autoDismissMs — reuse the existing toast API
-                let _ = notification_wv.evaluate_script(
-                    r#"window.__show && window.__show(
-                        'Press ⌘⇧P to search, ⌘/ for shortcuts.',
-                        '🐙',
-                        'Welcome to Octoweb',
-                        6000
-                    )"#,
-                );
-                cfg.first_run_completed = true;
-                cfg.save();
-            }
+        // ── Notifications refused: say once where they turn back on ───────
+        // Held while another toast is up (the meeting alert that asked for
+        // them) and until the user is back in the app to read it.
+        if notification_hint_due && !notification_visible && is_app_active() {
+            notification_hint_due = false;
+            notif_origin = None;
+            mail_toast = None;
+            meeting_toast = None;
+            let _ = notification_wv.set_visible(true);
+            notification_visible = true;
+            let _ = notification_wv.evaluate_script(&format!(
+                "window.__show && window.__show(`Meeting notifications are off in macOS. Settings → Permissions turns them on.`, `🐙`, `Notifications are off`, {NOTIFICATION_HINT_MS})"
+            ));
+            cfg.notification_hint_shown = true;
+            cfg.save();
         }
 
         // ── Proactive hibernation: freeze idle / cold tabs every 60 s ────────
@@ -8517,6 +8578,25 @@ fn main() {
                 let _ = address_bar_wv.set_bounds(address_bar_bounds!());
             }
 
+            // ── macOS permissions (Settings → Permissions, first-run page) ────
+            Event::UserEvent(AppEvent::PermissionAction(action)) => {
+                system_permissions::apply(action);
+                // Forgetting a site changes what the address bar shows for it.
+                push_site_permissions!();
+                let _ = settings_wv.evaluate_script(&system_permissions::settings_script());
+            }
+            // macOS answered a prompt, or a status changed outside the app.
+            Event::UserEvent(AppEvent::PermissionsChanged) => {
+                let _ = settings_wv.evaluate_script(&system_permissions::settings_script());
+                push_site_permissions!();
+                if let Some(wv) = onboarding_webview!() {
+                    let _ = wv.evaluate_script(&onboarding_html::state_script());
+                }
+                if system_permissions::take_notification_refusal() && !cfg.notification_hint_shown {
+                    notification_hint_due = true;
+                }
+            }
+
             // ── Cmd+E: trigger URL edit (same as clicking the pencil) ─────────
             // Move keyboard first-responder to the address bar webview FIRST so
             // ⌃A / ⌃E / typing reach the URL input. Without this, the input is
@@ -8586,6 +8666,8 @@ fn main() {
                     }
                     let _ = settings_wv.evaluate_script(&updates::settings_script());
                     let _ = settings_wv.evaluate_script(&history_import::settings_script());
+                    system_permissions::refresh();
+                    let _ = settings_wv.evaluate_script(&system_permissions::settings_script());
                     settings_win.set_visible(true);
                     settings_win.set_focus();
                     settings_visible = true;
@@ -9169,6 +9251,9 @@ fn main() {
                     }
                     Err(message) => message,
                 };
+                if let Some(wv) = onboarding_webview!() {
+                    let _ = wv.evaluate_script(&onboarding_html::import_done_script(&outcome));
+                }
                 let _ = settings_wv.evaluate_script(&format!(
                     "window.__importDone && window.__importDone({})",
                     serde_json::Value::String(outcome)
@@ -11106,6 +11191,33 @@ fn main() {
                     }
                     InternalPageAction::LaterRemove(url) => {
                         let _ = proxy.send_event(AppEvent::LaterRemove(url));
+                    }
+                    InternalPageAction::Onboarding(action) => {
+                        // These act on the whole app, so only the first-run
+                        // page's own tab may send them.
+                        if onboarding_tab != Some(tab_id) {
+                            tracing::warn!(tab_id, ?action, "ignoring first-run action from another tab");
+                            return;
+                        }
+                        match action {
+                            onboarding_html::Action::DefaultBrowser => {
+                                system_permissions::request(system_permissions::Permission::DefaultBrowser);
+                            }
+                            onboarding_html::Action::Import { source } => {
+                                let _ = proxy.send_event(AppEvent::ImportHistory(source));
+                            }
+                            onboarding_html::Action::Permissions => {
+                                let _ = settings_wv
+                                    .evaluate_script("window.__showTab && window.__showTab('tab-permissions')");
+                                if !settings_visible {
+                                    let _ = proxy.send_event(AppEvent::ToggleSettings);
+                                }
+                            }
+                            onboarding_html::Action::Done => {
+                                onboarding_tab = None;
+                                let _ = proxy.send_event(AppEvent::NavigateTo(cfg.home_page.clone(), false));
+                            }
+                        }
                     }
                 }
             }
@@ -16556,6 +16668,7 @@ mod chrome_js_syntax_tests {
 			("find_bar", crate::find_bar_html::html()),
 			("inline_edit", crate::inline_edit_html::html()),
 			("newtab", crate::newtab_html::html("[]", "[]")),
+			("onboarding", crate::onboarding_html::html()),
 			("notes", crate::notes_html::html("null")),
 			("mail", crate::mail_html::html("null")),
 			("calendar", crate::calendar_html::html("null")),

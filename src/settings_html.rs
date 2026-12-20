@@ -268,6 +268,9 @@ pub fn html() -> String {
   #tab-mcp .row-hint { max-width: none; color: var(--label); }
   #tab-mcp .kb-reset-all { background: var(--fill-hover); color: var(--label); }
   #tab-mcp button:disabled { opacity: .45; cursor: default; }
+  #tab-permissions .row-hint { max-width: none; }
+  #tab-permissions .perm-state { flex-shrink: 0; }
+  #tab-permissions .row-label { overflow-wrap: anywhere; }
   #mcp-command { width: 100%; font-family: monospace; }
 
   /* Keybindings */
@@ -480,6 +483,7 @@ pub fn html() -> String {
       <button class="tab" data-pane="tab-proxies">Proxies</button>
       <button class="tab" data-pane="tab-extensions">Extensions</button>
       <button class="tab" data-pane="tab-mail">Mail</button>
+      <button class="tab" data-pane="tab-permissions">Permissions</button>
     </div>
 
     <div id="tab-general" class="tab-pane active">
@@ -875,6 +879,18 @@ pub fn html() -> String {
         <div id="feed-list"></div>
       </div>
     </div>
+
+    <div id="tab-permissions" class="tab-pane">
+      <div class="section">
+        <div class="section-title">macOS</div>
+        <div class="row"><span class="kb-note">Octoweb browses without any of these. Each is asked for when a feature first needs it, and macOS keeps the answer.</span></div>
+        <div id="perm-system"></div>
+      </div>
+      <div class="section">
+        <div class="section-title">Sites</div>
+        <div id="perm-sites"></div>
+      </div>
+    </div>
   </div>
 </div>
 <script>
@@ -1132,6 +1148,52 @@ pub fn html() -> String {
     importRun.disabled = false;
     importHint.textContent = outcome;
   };
+
+  // ── Permissions ──────────────────────────────────────────────────────────
+  var permSystem = document.getElementById('perm-system');
+  var permSites = document.getElementById('perm-sites');
+  var PERM_KIND_NAMES = { camera: 'Camera', microphone: 'Microphone', location: 'Location' };
+  function permissionAction(action) {
+    ipc({ type: 'permission_action', action: action });
+  }
+  // Sent when settings opens and whenever macOS reports a change:
+  // {system: [{id, name, why, state, action}], sites: {origin: {kind: decision}}}.
+  window.__setPermissions = function(data) {
+    permSystem.innerHTML = data.system.map(function(p) {
+      return '<div class="row with-hint"><div class="row-label-stack">' +
+        '<span class="row-label">' + esc(p.name) + '</span>' +
+        '<span class="row-hint">' + esc(p.why) + '</span></div>' +
+        '<span class="kb-note perm-state">' + esc(p.state) + '</span>' +
+        (p.action ? '<button class="kb-reset-all" data-perm="' + esc(p.id) + '" data-op="' + esc(p.action.op) + '">' +
+          esc(p.action.label) + '</button>' : '') +
+        '</div>';
+    }).join('');
+    var origins = Object.keys(data.sites);
+    permSites.innerHTML = origins.length ? origins.map(function(origin) {
+      var rules = data.sites[origin];
+      var answers = Object.keys(rules).map(function(kind) {
+        return PERM_KIND_NAMES[kind] + (rules[kind] === 'allow' ? ' allowed' : ' blocked');
+      }).join(', ');
+      return '<div class="row with-hint"><div class="row-label-stack">' +
+        '<span class="row-label">' + esc(origin) + '</span>' +
+        '<span class="row-hint">' + esc(answers) + '</span></div>' +
+        '<button class="proxy-link" data-site="' + esc(origin) + '" aria-label="Reset permissions for ' + esc(origin) + '">Reset</button>' +
+        '</div>';
+    }).join('') : '<div class="proxy-empty"><div class="row-label">No site has a saved answer</div>' +
+      '<span class="kb-note">A site asks for the camera, microphone or location when it needs one. An answer you choose to remember shows here.</span></div>';
+  };
+  permSystem.addEventListener('click', function(e) {
+    var button = e.target.closest('button[data-perm]');
+    if (button) permissionAction({ op: button.dataset.op, permission: button.dataset.perm });
+  });
+  permSites.addEventListener('click', function(e) {
+    var button = e.target.closest('button[data-site]');
+    if (button) permissionAction({ op: 'forget_site', origin: button.dataset.site });
+  });
+  // The user may have just come back from System Settings: read again.
+  function refreshPermissions() { permissionAction({ op: 'refresh' }); }
+  window.addEventListener('focus', refreshPermissions);
+  document.querySelector('[data-pane="tab-permissions"]').addEventListener('click', refreshPermissions);
 
   // Assistant server actions share a status line and cannot run together.
   var serverReload = document.getElementById('assistant-reload');

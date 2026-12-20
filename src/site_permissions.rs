@@ -218,11 +218,10 @@ pub fn state_json(wv_ptr: usize) -> String {
 				CAPTURE_MUTED => Some("muted"),
 				_ => None,
 			};
-			// macOS can withhold location from the whole app; only asked once the
+			// macOS can withhold a device from the whole app; only asked once the
 			// site has it, as the CoreLocation query is not free.
-			let system_denied = kind == Kind::Location
-				&& rules.get(&kind) == Some(&Decision::Allow)
-				&& crate::geolocation::system_denied();
+			let system_denied = rules.get(&kind) == Some(&Decision::Allow)
+				&& crate::system_permissions::status(kind.into()) == crate::system_permissions::Status::Denied;
 			serde_json::json!({
 				"kind": kind,
 				"decision": rules.get(&kind),
@@ -278,6 +277,21 @@ pub fn apply(wv_ptr: usize, action: Action) {
 		}
 	}
 	settle(wv_ptr);
+}
+
+/// Every site with a saved answer, as `{origin: {kind: decision}}`.
+pub fn sites() -> serde_json::Value {
+	with_store(|s| serde_json::to_value(&*s).expect("site permissions serialize to JSON"))
+}
+
+/// Drop every saved answer of `origin`, from the Permissions tab in Settings.
+pub fn forget_origin(origin: &str) {
+	with_store(|s| {
+		if s.remove(origin).is_some() {
+			save(s);
+		}
+	});
+	REFUSED.with_borrow_mut(|r| r.retain(|_, (refused_origin, _)| refused_origin != origin));
 }
 
 extern "C-unwind" fn media_request(

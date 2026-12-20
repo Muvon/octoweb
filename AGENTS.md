@@ -30,6 +30,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── updates.rs            ← Sparkle auto-updates: framework loaded at runtime, delegate, settings (docs/auto-updates.md)
    ├── nav_error_patch.rs    ← WKWebView navigation error callbacks (ObjC runtime patch)
    ├── site_permissions.rs   ← Camera/mic/location: per-origin decisions, held prompts, live capture pause/stop
+   ├── system_permissions.rs ← macOS-level permissions (default browser, notifications, location, camera, mic, Full Disk Access): live status, ask, System Settings links
    ├── geolocation.rs        ← CoreLocation → WebKit geolocation provider (WKWebView on macOS has none)
    ├── content_rules.rs      ← WKContentRuleList (ad/tracker blocking)
    ├── crash_report.rs       ← WebContent process termination tracking
@@ -50,6 +51,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── settings_html.rs      ← Settings modal (⌘,)
    ├── shortcuts_html.rs     ← Keyboard shortcuts overlay (⌘/)
    ├── newtab_html.rs        ← New tab page (quick slots, search)
+   ├── onboarding_html.rs    ← First-run page: default browser, history import, key shortcuts (no macOS prompts)
    ├── find_bar_html.rs      ← Find-in-page bar (⌘F)
    ├── quickslots_html.rs    ← Quick slots footer bar UI
    ├── notification_html.rs  ← Toast notification UI

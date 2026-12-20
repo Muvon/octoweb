@@ -143,6 +143,7 @@ define_class!(
 		fn did_change_authorization(&self, _manager: &AnyObject) {
 			let denied = system_denied();
 			tracing::debug!(denied, "Location Services authorization changed");
+			crate::system_permissions::changed();
 			if denied {
 				fail_watchers();
 			}
@@ -177,16 +178,36 @@ pub fn install(wv_ptr: usize) {
 	}
 }
 
-/// Location Services is off, or macOS denied Octoweb access to it.
-pub fn system_denied() -> bool {
+/// macOS's answer for Octoweb as a whole: `None` until it has asked the user,
+/// `Some(false)` when Location Services is off or access was refused.
+pub fn system_access() -> Option<bool> {
 	unsafe {
 		let enabled: bool = msg_send![class!(CLLocationManager), locationServicesEnabled];
 		if !enabled {
-			return true;
+			return Some(false);
 		}
 		let status = STATE.with_borrow(|s| s.location.clone()).map(|m| authorization(&m));
 		let status = status.unwrap_or_else(|| msg_send![class!(CLLocationManager), authorizationStatus]);
-		status == AUTH_DENIED || status == AUTH_RESTRICTED
+		match status {
+			AUTH_NOT_DETERMINED => None,
+			AUTH_DENIED | AUTH_RESTRICTED => Some(false),
+			_ => Some(true),
+		}
+	}
+}
+
+/// Location Services is off, or macOS denied Octoweb access to it.
+pub fn system_denied() -> bool {
+	system_access() == Some(false)
+}
+
+/// Have macOS ask for location access now, from Settings, without waiting
+/// for a page to want a position.
+pub fn request_system_access() {
+	if let Some(location) = location_manager() {
+		unsafe {
+			let _: () = msg_send![&*location, requestWhenInUseAuthorization];
+		}
 	}
 }
 

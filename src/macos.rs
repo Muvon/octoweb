@@ -477,7 +477,7 @@ extern "C" {}
 
 /// Whether this process runs from an app bundle: the notification center
 /// throws for a bare binary (`cargo run`).
-fn bundled() -> bool {
+pub fn bundled() -> bool {
 	use objc2::runtime::AnyObject;
 	use objc2::{class, msg_send};
 	// SAFETY: NSBundle mainBundle and its accessors have no preconditions.
@@ -525,7 +525,7 @@ pub static SAFARI_USER_AGENT: std::sync::LazyLock<String> = std::sync::LazyLock:
 /// in-app alert with its Join button is waiting.
 pub fn notify(id: &str, title: &str, body: &str) {
 	use block2::RcBlock;
-	use objc2::runtime::{AnyObject, Bool};
+	use objc2::runtime::AnyObject;
 	use objc2::{class, msg_send};
 	use objc2_foundation::NSString;
 
@@ -540,11 +540,7 @@ pub fn notify(id: &str, title: &str, body: &str) {
 		if center.is_null() {
 			return;
 		}
-		ASKED.call_once(|| {
-			let done = RcBlock::new(|_granted: Bool, _error: *mut AnyObject| {});
-			// UNAuthorizationOptionSound | UNAuthorizationOptionAlert
-			let _: () = msg_send![center, requestAuthorizationWithOptions: 6usize, completionHandler: &*done];
-		});
+		ASKED.call_once(|| crate::system_permissions::request_notifications(true));
 		let content: *mut AnyObject = msg_send![class!(UNMutableNotificationContent), new];
 		let title = NSString::from_str(title);
 		let body = NSString::from_str(body);

@@ -705,9 +705,12 @@ pub struct Config {
 	/// Its page text remains searchable in page memory. 0 keeps items forever.
 	#[serde(default = "default_later_days")]
 	pub later_days: usize,
-	/// Whether the first-run welcome toast has been shown. Internal flag.
+	/// Whether the first-run page has been shown. Internal flag.
 	#[serde(default)]
 	pub first_run_completed: bool,
+	/// Whether the user was told once that macOS has notifications off. Internal flag.
+	#[serde(default)]
+	pub notification_hint_shown: bool,
 	/// Hold back remote images in mail until allowed per message or sender.
 	/// Off by default: mail renders as its sender designed it.
 	#[serde(default)]
@@ -1062,6 +1065,7 @@ impl Default for Config {
 			max_tabs: 500,
 			later_days: 14,
 			first_run_completed: false,
+			notification_hint_shown: false,
 			mail_ai: false,
 			mail_ai_summaries: false,
 			mail_block_images: false,

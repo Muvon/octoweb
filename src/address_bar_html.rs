@@ -1630,7 +1630,7 @@ pub fn html() -> String {
         var sys = document.createElement('div');
         sys.className = 'pp-live';
         sys.appendChild(permButton('Open macOS Settings', 'pp-btn', function() {
-          window.ipc.postMessage(JSON.stringify({ type: 'perm_system_settings' }));
+          window.ipc.postMessage(JSON.stringify({ type: 'perm_system_settings', kind: k }));
           closePermPop();
         }));
         row.appendChild(sys);
