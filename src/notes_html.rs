@@ -189,7 +189,10 @@ pub fn html(keybindings_json: &str) -> String {
   .tab.active { background: var(--card); color: var(--label); box-shadow: 0 0 0 0.5px var(--hairline), 0 1px 3px rgba(0, 0, 0, 0.08); }
   .badge { min-width: 16px; padding: 0 5px; box-sizing: border-box; border-radius: var(--r-capsule); background: var(--accent); color: var(--on-accent); font-size: 10px; font-weight: 600; line-height: 16px; text-align: center; }
   .badge:empty { display: none; }
-  #bar > .pane-controls { flex: 1; min-width: 0; }
+  #bar > .pane-controls { flex: 1; min-width: 0; container-type: inline-size; }
+  /* The three buttons take 84px; below 60px more the workspace name is a
+     clipped letter or two, so it gives way. */
+  @container (max-width: 144px) { #space { visibility: hidden; } }
   #space { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   #reveal-btn, #fullscreen-btn, #close-btn {
     flex-shrink: 0;
@@ -205,8 +208,9 @@ pub fn html(keybindings_json: &str) -> String {
     cursor: pointer;
     transition: background var(--t-fast), color var(--t-fast);
   }
-  #reveal-btn svg, #fullscreen-btn svg, #close-btn svg { width: 14px; height: 14px; }
-  #reveal-btn:hover, #fullscreen-btn:hover, #close-btn:hover { background: var(--fill-hover); }
+  #reveal-btn svg, #fullscreen-btn svg { width: 14px; height: 14px; }
+  #close-btn svg { width: 8px; height: 8px; }
+  #reveal-btn:hover, #fullscreen-btn:hover, #close-btn:hover { background: var(--fill-hover); color: var(--label); }
   #reveal-btn:active, #fullscreen-btn:active, #close-btn:active { background: var(--fill-press); }
   #fullscreen-btn.active {
     color: var(--accent);
@@ -324,14 +328,8 @@ pub fn html(keybindings_json: &str) -> String {
         </svg>
       </button>
       <button id="fullscreen-btn" type="button" title="Toggle fullscreen" aria-label="Toggle notes fullscreen">
-        <svg class="ic-enter" width="10" height="10" viewBox="0 0 10 10" fill="none">
-          <path d="M1 4V1h3M9 4V1H6M1 6v3h3M9 6v3H6"
-                stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-        <svg class="ic-exit" width="10" height="10" viewBox="0 0 10 10" fill="none" style="display:none">
-          <path d="M4 1v3H1M6 1v3h3M4 9V6H1M6 9V6h3"
-                stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+        <svg class="ic-enter" viewBox="0 0 14 14" fill="none"><path d="M2 5.5V2h3.5M12 5.5V2H8.5M2 8.5V12h3.5M12 8.5V12H8.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <svg class="ic-exit" viewBox="0 0 14 14" fill="none" style="display:none"><path d="M5.5 2v3.5H2M8.5 2v3.5H12M5.5 12V8.5H2M8.5 12V8.5H12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       </button>
       <button id="close-btn" type="button" title="Hide notes" aria-label="Hide notes">
         <svg width="8" height="8" viewBox="0 0 8 8" fill="none">
