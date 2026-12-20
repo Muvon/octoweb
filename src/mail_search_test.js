@@ -39,16 +39,31 @@ class Element {
       this.markup = value;
       this.children.forEach(id => nodes.delete(id));
       this.children = [];
+      this.parts = [];
       for (const m of value.matchAll(/<([a-zA-Z][\w:-]*)([^>]*)>/g)) {
         const id = /\bid="([^"]+)"/.exec(m[2]);
         if (!id) continue;
         const child = new Element();
-        if (!VOID.has(m[1]) && !/\/>$/.test(m[0])) child.markup = innerHtml(value, { name: m[1], end: m.index + m[0].length });
+        if (!VOID.has(m[1]) && !/\/>$/.test(m[0])) {
+          const start = m.index + m[0].length;
+          child.markup = innerHtml(value, { name: m[1], end: start });
+          this.parts.push({ child, start, end: start + child.markup.length, markup: child.markup });
+        }
         nodes.set(id[1], child);
         this.children.push(id[1]);
       }
     }
-    get innerHTML() { return this.markup; }
+    // As in a browser, a descendant redrawn on its own shows in this element's markup.
+    get innerHTML() {
+      let html = '', from = 0;
+      for (const part of this.parts || []) {
+        // Inside a descendant already taken whole, or untouched since this markup was set.
+        if (part.start < from || part.child.markup === part.markup) continue;
+        html += this.markup.slice(from, part.start) + part.child.innerHTML;
+        from = part.end;
+      }
+      return from ? html + this.markup.slice(from) : this.markup;
+    }
     addEventListener(type, listener) {
       if (!this.listeners.has(type)) this.listeners.set(type, []);
       this.listeners.get(type).push(listener);

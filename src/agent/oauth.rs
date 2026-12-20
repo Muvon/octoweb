@@ -400,6 +400,71 @@ impl Client {
 	}
 }
 
+fn unique_query(url: &Url, key: &str) -> Option<Option<String>> {
+	let mut values = url.query_pairs().filter(|(name, _)| name == key);
+	let first = values.next().map(|(_, value)| value.into_owned());
+	values.next().is_none().then_some(first)
+}
+
+fn authorization(raw: &str, redirect: &str) -> Option<(String, String)> {
+	if raw.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'\\') {
+		return None;
+	}
+	let url = Url::parse(raw).ok()?;
+	let host = url.host_str()?;
+	let loopback = host == "localhost"
+		|| host
+			.trim_matches(['[', ']'])
+			.parse::<IpAddr>()
+			.is_ok_and(|ip| ip.is_loopback());
+	if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+		|| unique_query(&url, "redirect_uri")?? != redirect
+	{
+		return None;
+	}
+	let state = unique_query(&url, "state")??;
+	(!state.is_empty() && state.len() <= 512).then(|| (host.into(), state))
+}
+
+async fn callback(State(broker): State<&'static Broker>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+	// axum routes HEAD through GET too; the callback must only consume a GET.
+	let result = || {
+		if method != Method::GET || uri.scheme().is_some() || headers.get("host")?.to_str().ok()? != broker.authority {
+			return None;
+		}
+		let url = Url::parse(&format!("{}?{}", broker.redirect, uri.query()?)).ok()?;
+		let state = unique_query(&url, "state")??;
+		let answer = match (unique_query(&url, "code")?, unique_query(&url, "error")?) {
+			(Some(code), None) if !code.is_empty() && code.len() <= 8192 => Answer::Code(code),
+			(None, Some(error)) if !error.is_empty() && error.len() <= 256 => Answer::Error(error),
+			_ => return None,
+		};
+		(!state.is_empty() && state.len() <= 512 && broker.accept(&state, answer)).then_some(())
+	};
+	if result().is_some() {
+		(
+			[("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
+			Redirect::to(DONE),
+		)
+			.into_response()
+	} else {
+		(
+			StatusCode::BAD_REQUEST,
+			page("This sign-in response does not match an open request."),
+		)
+			.into_response()
+	}
+}
+
+fn page(message: &'static str) -> impl IntoResponse {
+	(
+		[("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
+		message,
+	)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
 	use super::*;
@@ -559,69 +624,4 @@ pub(super) mod tests {
 		assert_eq!(first, reopened);
 		assert!(client.poll(&events).is_empty());
 	}
-}
-
-fn unique_query(url: &Url, key: &str) -> Option<Option<String>> {
-	let mut values = url.query_pairs().filter(|(name, _)| name == key);
-	let first = values.next().map(|(_, value)| value.into_owned());
-	values.next().is_none().then_some(first)
-}
-
-fn authorization(raw: &str, redirect: &str) -> Option<(String, String)> {
-	if raw.bytes().any(|b| b.is_ascii_control() || b == b' ' || b == b'\\') {
-		return None;
-	}
-	let url = Url::parse(raw).ok()?;
-	let host = url.host_str()?;
-	let loopback = host == "localhost"
-		|| host
-			.trim_matches(['[', ']'])
-			.parse::<IpAddr>()
-			.is_ok_and(|ip| ip.is_loopback());
-	if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
-		|| !url.username().is_empty()
-		|| url.password().is_some()
-		|| unique_query(&url, "redirect_uri")?? != redirect
-	{
-		return None;
-	}
-	let state = unique_query(&url, "state")??;
-	(!state.is_empty() && state.len() <= 512).then(|| (host.into(), state))
-}
-
-async fn callback(State(broker): State<&'static Broker>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
-	// axum routes HEAD through GET too; the callback must only consume a GET.
-	let result = || {
-		if method != Method::GET || uri.scheme().is_some() || headers.get("host")?.to_str().ok()? != broker.authority {
-			return None;
-		}
-		let url = Url::parse(&format!("{}?{}", broker.redirect, uri.query()?)).ok()?;
-		let state = unique_query(&url, "state")??;
-		let answer = match (unique_query(&url, "code")?, unique_query(&url, "error")?) {
-			(Some(code), None) if !code.is_empty() && code.len() <= 8192 => Answer::Code(code),
-			(None, Some(error)) if !error.is_empty() && error.len() <= 256 => Answer::Error(error),
-			_ => return None,
-		};
-		(!state.is_empty() && state.len() <= 512 && broker.accept(&state, answer)).then_some(())
-	};
-	if result().is_some() {
-		(
-			[("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
-			Redirect::to(DONE),
-		)
-			.into_response()
-	} else {
-		(
-			StatusCode::BAD_REQUEST,
-			page("This sign-in response does not match an open request."),
-		)
-			.into_response()
-	}
-}
-
-fn page(message: &'static str) -> impl IntoResponse {
-	(
-		[("cache-control", "no-store"), ("referrer-policy", "no-referrer")],
-		message,
-	)
 }
