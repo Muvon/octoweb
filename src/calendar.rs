@@ -28,8 +28,6 @@ const WINDOW_BACK_DAYS: i64 = 14;
 const WINDOW_AHEAD_DAYS: i64 = 62;
 /// The longest range one browse request may pull in.
 const MAX_EXTRA_DAYS: i64 = 120;
-/// Keychain slot (beside the mail password) for a calendar refresh token.
-const KEYCHAIN_SERVICE: &str = "octoweb.mail";
 
 // ── Model ─────────────────────────────────────────────────────────────────────
 
@@ -252,19 +250,15 @@ fn token_slot(id: &[u8; 16]) -> String {
 }
 
 pub fn save_token(id: &[u8; 16], token: &str) -> Result<(), String> {
-	security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &token_slot(id), token.as_bytes())
-		.map_err(|e| e.to_string())
+	crate::mail::save_secret(&token_slot(id), token)
 }
 
 pub fn forget_token(id: &[u8; 16]) {
-	// No stored item is fine — nothing to forget.
-	let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &token_slot(id));
+	crate::mail::forget_secret(&token_slot(id));
 }
 
 fn token(id: &[u8; 16]) -> Option<String> {
-	security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, &token_slot(id))
-		.ok()
-		.and_then(|b| String::from_utf8(b).ok())
+	crate::mail::secret(&token_slot(id))
 }
 
 /// Where CalDAV starts for a provider; `None` for the OAuth providers.

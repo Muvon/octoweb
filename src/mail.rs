@@ -17,6 +17,8 @@ use async_imap::imap_proto::{AttributeValue, MailboxDatum, MessageSection, Respo
 use async_imap::types::{Capability, UnsolicitedResponse};
 use base64::Engine;
 use futures::{FutureExt, StreamExt, TryStreamExt};
+use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -35,6 +37,12 @@ use sync_state::{
 };
 
 const KEYCHAIN_SERVICE: &str = "octoweb.mail";
+/// The one Keychain item that holds every mail and calendar secret, as a JSON
+/// object of slot → secret. macOS asks for access item by item, so one item
+/// means one question, however many accounts there are.
+const KEYCHAIN_ACCOUNT: &str = "secrets";
+/// `errSecItemNotFound`.
+const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
 /// Spec SYN-2: how far back the first sync reaches.
 const SYNC_DAYS: i64 = 90;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -333,14 +341,108 @@ pub fn hex(id: &[u8; 16]) -> String {
 	id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+type Secrets = HashMap<String, String>;
+
+/// The secrets as the Keychain gave them, read once and kept while the app
+/// runs. A refused read is kept too: "Deny" is not asked again, and a later
+/// save cannot overwrite secrets that were never read.
+static SECRETS: Mutex<Option<Result<Secrets, String>>> = Mutex::new(None);
+
+fn read_secrets() -> Result<Secrets, String> {
+	match get_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
+		Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+		Err(e) if e.code() == KEYCHAIN_ITEM_NOT_FOUND => adopt_separate_items(),
+		Err(e) => Err(e.to_string()),
+	}
+}
+
+/// Earlier builds kept one Keychain item per secret, and macOS asked about
+/// each. This moves them into the single item. If one cannot be read, all of
+/// them stay where they are for the next start.
+fn adopt_separate_items() -> Result<Secrets, String> {
+	let found = ItemSearchOptions::new()
+		.class(ItemClass::generic_password())
+		.service(KEYCHAIN_SERVICE)
+		.load_attributes(true)
+		.limit(Limit::All)
+		.search();
+	let items = match found {
+		Ok(items) => items,
+		Err(e) if e.code() == KEYCHAIN_ITEM_NOT_FOUND => return Ok(Secrets::new()),
+		Err(e) => return Err(e.to_string()),
+	};
+	let mut secrets = Secrets::new();
+	for slot in items.iter().filter_map(|item| item.simplify_dict()?.remove("acct")) {
+		let bytes = get_generic_password(KEYCHAIN_SERVICE, &slot).map_err(|e| e.to_string())?;
+		secrets.insert(slot, String::from_utf8(bytes).map_err(|e| e.to_string())?);
+	}
+	if secrets.is_empty() {
+		return Ok(secrets);
+	}
+	write_secrets(&secrets)?;
+	for slot in secrets.keys() {
+		// macOS may refuse to delete an item saved by a build another team
+		// signed. It is not read again either way.
+		let _ = delete_generic_password(KEYCHAIN_SERVICE, slot);
+	}
+	Ok(secrets)
+}
+
+fn write_secrets(secrets: &Secrets) -> Result<(), String> {
+	let json = serde_json::to_vec(secrets).map_err(|e| e.to_string())?;
+	set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, &json).map_err(|e| e.to_string())
+}
+
+fn with_secrets<R>(f: impl FnOnce(&mut Secrets) -> Result<R, String>) -> Result<R, String> {
+	let mut state = SECRETS.lock().unwrap();
+	let secrets = state.get_or_insert_with(|| {
+		read_secrets().map_err(|e| {
+			tracing::warn!(error = %e, "mail secrets not read from the Keychain");
+			e
+		})
+	});
+	match secrets {
+		Ok(secrets) => f(secrets),
+		Err(e) => Err(e.clone()),
+	}
+}
+
+pub fn secret(slot: &str) -> Option<String> {
+	with_secrets(|secrets| Ok(secrets.get(slot).cloned())).ok().flatten()
+}
+
+pub fn save_secret(slot: &str, value: &str) -> Result<(), String> {
+	with_secrets(|secrets| {
+		let mut next = secrets.clone();
+		next.insert(slot.to_string(), value.to_string());
+		write_secrets(&next)?;
+		*secrets = next;
+		Ok(())
+	})
+}
+
+pub fn forget_secret(slot: &str) {
+	let forgotten = with_secrets(|secrets| {
+		let mut next = secrets.clone();
+		// Nothing stored is fine — nothing to forget.
+		if next.remove(slot).is_none() {
+			return Ok(());
+		}
+		write_secrets(&next)?;
+		*secrets = next;
+		Ok(())
+	});
+	if let Err(e) = forgotten {
+		tracing::warn!(error = %e, "failed to remove a mail secret from the Keychain");
+	}
+}
+
 pub fn save_password(id: &[u8; 16], password: &str) -> Result<(), String> {
-	security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &hex(id), password.as_bytes())
-		.map_err(|e| e.to_string())
+	save_secret(&hex(id), password)
 }
 
 pub fn forget_password(id: &[u8; 16]) {
-	// No stored item is fine — nothing to forget.
-	let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &hex(id));
+	forget_secret(&hex(id));
 }
 
 fn client_key(id: &[u8; 16]) -> String {
@@ -348,25 +450,19 @@ fn client_key(id: &[u8; 16]) -> String {
 }
 
 pub fn save_client_secret(id: &[u8; 16], secret: &str) -> Result<(), String> {
-	security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &client_key(id), secret.as_bytes())
-		.map_err(|e| e.to_string())
+	save_secret(&client_key(id), secret)
 }
 
 pub fn forget_client_secret(id: &[u8; 16]) {
-	// No stored item is fine — nothing to forget.
-	let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, &client_key(id));
+	forget_secret(&client_key(id));
 }
 
 pub fn client_secret(id: &[u8; 16]) -> Option<String> {
-	security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, &client_key(id))
-		.ok()
-		.and_then(|bytes| String::from_utf8(bytes).ok())
+	secret(&client_key(id))
 }
 
 pub fn password(id: &[u8; 16]) -> Option<String> {
-	security_framework::passwords::get_generic_password(KEYCHAIN_SERVICE, &hex(id))
-		.ok()
-		.and_then(|bytes| String::from_utf8(bytes).ok())
+	secret(&hex(id))
 }
 
 // ── Messages across the boundary ──────────────────────────────────────────────
