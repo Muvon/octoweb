@@ -2157,22 +2157,7 @@ pub fn html() -> String {
     });
   }
 
-  // JS KeyboardEvent.code → the physical key token the Rust keymap understands.
-  function codeToToken(code) {
-    if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
-    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-    if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();
-    var m = {
-      Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
-      Backspace: 'delete', Delete: 'forwarddelete',
-      Minus: 'minus', Equal: 'equal', BracketLeft: 'bracketleft', BracketRight: 'bracketright',
-      Backslash: 'backslash', Semicolon: 'semicolon', Quote: 'quote', Comma: 'comma',
-      Period: 'period', Slash: 'slash', Backquote: 'backquote', Enter: 'return',
-      Space: 'space', Tab: 'tab', Escape: 'escape',
-      ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down'
-    };
-    return m[code] || null;
-  }
+/*@@KEY_CHORD@@*/
 
   var lastData = null;     // most recent bindings snapshot, for cancel re-render
   var recordingId = null;  // action id currently capturing a chord
@@ -2342,19 +2327,14 @@ pub fn html() -> String {
       cancelRecord();
       return;
     }
-    var token = codeToToken(e.code);
-    if (!token) return; // unsupported physical key — keep waiting
-    var mods = [];
-    if (e.metaKey) mods.push('cmd');
-    if (e.ctrlKey) mods.push('ctrl');
-    if (e.altKey) mods.push('opt');
-    if (e.shiftKey) mods.push('shift');
+    var chord = chordOf(e);
+    if (!chord) return; // unsupported physical key — keep waiting
     var id = recordingId;
     recordingId = null;
     recordingBtn = null;
     setRecordingStatus('');
     pendingFocusId = id;
-    ipc({ type: 'keybind_record', action: id, chord: mods.concat([token]).join('+') });
+    ipc({ type: 'keybind_record', action: id, chord: chord });
     ipc({ type: 'keybind_capture', on: false });
   }, true);
 })();
@@ -2362,6 +2342,7 @@ pub fn html() -> String {
 </body>
 </html>"#
     .replace("/*@@THEME@@*/", crate::theme::CSS)
+    .replace("/*@@KEY_CHORD@@*/", include_str!("key_chord.js"))
     .replace(
         "/*@@GOOGLE_BUILT_IN@@*/false",
         if crate::mail_oauth::bundled_google().is_some() {

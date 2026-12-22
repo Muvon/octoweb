@@ -78,6 +78,10 @@ pub enum Action {
 	Inbox,
 	Calendar,
 	JoinMeeting,
+	SplitLeft,
+	SplitDown,
+	SplitUp,
+	SplitRight,
 }
 
 /// `(action, stable id, human label, group, default chord)`.
@@ -320,6 +324,30 @@ const ACTION_TABLE: &[(Action, &str, &str, &str, &str)] = &[
 		"AI & Panels",
 		"cmd+j",
 	),
+	// Terminal. Matched by the terminal page, not dispatched from `main.rs`: with
+	// one pane there is no split to move to, and the key belongs to the shell.
+	(
+		Action::SplitLeft,
+		"split_left",
+		"Terminal split to the left",
+		"Terminal",
+		"opt+h",
+	),
+	(
+		Action::SplitDown,
+		"split_down",
+		"Terminal split below",
+		"Terminal",
+		"opt+j",
+	),
+	(Action::SplitUp, "split_up", "Terminal split above", "Terminal", "opt+k"),
+	(
+		Action::SplitRight,
+		"split_right",
+		"Terminal split to the right",
+		"Terminal",
+		"opt+l",
+	),
 ];
 
 impl Action {
@@ -501,6 +529,11 @@ impl Chord {
 		token_to_keycode(&self.token)
 	}
 
+	/// The one spelling of this chord: modifiers in fixed order, then the key.
+	fn canonical(&self) -> String {
+		format!("{}{}", mod_prefix(self.mods), self.token)
+	}
+
 	/// Modifier + key symbols in Apple's canonical order (⌃⌥⇧⌘ then key).
 	pub fn symbols(&self) -> Vec<String> {
 		let mut v = Vec::new();
@@ -589,7 +622,7 @@ impl Keymap {
 				return Err(format!("Already used by “{}”", other.label()));
 			}
 		}
-		let canonical = format!("{}{}", mod_prefix(chord.mods), chord.token);
+		let canonical = chord.canonical();
 		// Rebinding back to the compiled-in default just clears the override, so
 		// the action is reported as "default" (no reset affordance shown).
 		if canonical == action.default_chord() {
@@ -642,18 +675,20 @@ impl Keymap {
 	}
 
 	/// Per-action binding data for the settings panel and help overlay.
-	/// `{ actions: [{id,label,group,keys,is_default,default_keys}] }`
+	/// `{ actions: [{id,label,group,chord,keys,is_default,default_keys}] }`
 	pub fn ui_json(&self) -> serde_json::Value {
 		let actions: Vec<serde_json::Value> = ACTION_TABLE
 			.iter()
 			.map(|&(action, id, label, group, default)| {
-				let keys = self.effective_chord(action).map(|c| c.symbols()).unwrap_or_default();
+				let chord = self.effective_chord(action);
+				let keys = chord.as_ref().map(Chord::symbols).unwrap_or_default();
 				let default_keys = Chord::parse(default).map(|c| c.symbols()).unwrap_or_default();
 				let is_default = !self.overrides.contains_key(id);
 				serde_json::json!({
 					"id": id,
 					"label": label,
 					"group": group,
+					"chord": chord.map(|c| c.canonical()),
 					"keys": keys,
 					"is_default": is_default,
 					"default_keys": default_keys,
@@ -724,6 +759,24 @@ mod tests {
 			let chord = Chord::parse(&format!("cmd+{token}")).unwrap();
 			assert_eq!(chord.symbols(), ["⌘", symbol], "{token}");
 		}
+	}
+
+	#[test]
+	fn split_keys_reach_the_terminal_page_as_chords_and_follow_overrides() {
+		let mut km = Keymap {
+			overrides: HashMap::from([("split_left".to_string(), "shift+cmd+left".to_string())]),
+			lookup: HashMap::new(),
+		};
+		km.rebuild();
+		let ui = km.ui_json();
+		let chord = |id: &str| {
+			let actions = ui["actions"].as_array().unwrap();
+			actions.iter().find(|a| a["id"] == id).unwrap()["chord"].clone()
+		};
+		assert_eq!(chord("split_left"), "cmd+shift+left");
+		assert_eq!(chord("split_down"), "opt+j");
+		assert_eq!(chord("split_up"), "opt+k");
+		assert_eq!(chord("split_right"), "opt+l");
 	}
 
 	#[test]

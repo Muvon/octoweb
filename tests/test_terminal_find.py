@@ -129,7 +129,8 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
                    textarea(id).closest('.pane').classList.contains('focused'), `expected focus on pane ${id}`);
           }
           const keyCodes = {BracketLeft: 219, BracketRight: 221, ArrowLeft: 37,
-                            ArrowUp: 38, ArrowRight: 39, ArrowDown: 40};
+                            ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+                            KeyH: 72, KeyJ: 74, KeyK: 75, KeyL: 76};
           function terminalKey(code, key, modifiers) {
             const event = new KeyboardEvent('keydown', {code, key, keyCode: keyCodes[code],
                                                        bubbles: true, cancelable: true, ...modifiers});
@@ -144,8 +145,8 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
             return step > 0 ? terminalKey('BracketRight', ']', ctrl) : terminalKey('BracketLeft', '[', ctrl);
           }
           function move(direction, id) {
-            const code = 'Arrow' + direction;
-            assert(terminalKey(code, code, alt), `Option+${direction} not consumed in split`);
+            const key = {Left: 'h', Down: 'j', Up: 'k', Right: 'l'}[direction];
+            assert(terminalKey('Key' + key.toUpperCase(), key, alt), `Option+${key} not consumed in split`);
             focused(id);
           }
           function cycle(step, order) {
@@ -154,6 +155,10 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
               focused(id);
             }
           }
+          const splitKeys = (left, down, up, right) => window.__setShortcuts({actions: [
+            {id: 'split_left', chord: left, keys: []}, {id: 'split_down', chord: down, keys: []},
+            {id: 'split_up', chord: up, keys: []}, {id: 'split_right', chord: right, keys: []}]});
+          splitKeys('opt+h', 'opt+j', 'opt+k', 'opt+l');
           showLayout('grid', 4, split('column', split('row', pane(4), pane(5)),
                                               split('row', pane(6), pane(7))));
           const navigationStart = messages.length;
@@ -190,6 +195,23 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
           terminalKey('ArrowRight', 'ArrowRight', {altKey: true, shiftKey: true});
           focused(15);
 
+          // Option+arrows belong to the shell in a split too.
+          const wordStart = messages.length;
+          terminalKey('ArrowLeft', 'ArrowLeft', alt);
+          terminalKey('ArrowRight', 'ArrowRight', alt);
+          focused(15);
+          assert(messages.slice(wordStart).filter(m => m.type === 'input' && m.id === 15)
+                   .map(m => m.data).join('') === '\x1bb\x1bf', 'word jumps in a split');
+
+          splitKeys('ctrl+opt+left', 'opt+j', 'opt+k', 'cmd+shift+l');
+          terminalKey('KeyL', 'l', alt);
+          focused(15); // The old chord is the shell's again.
+          assert(terminalKey('KeyL', 'l', {metaKey: true, shiftKey: true}), 'remapped chord not consumed');
+          focused(16);
+          assert(terminalKey('ArrowLeft', 'ArrowLeft', {altKey: true, ctrlKey: true}), 'remapped arrow not consumed');
+          focused(15);
+          splitKeys('opt+h', 'opt+j', 'opt+k', 'opt+l');
+
           showLayout('single', 14, pane(14));
           const singleStart = messages.length;
           bracket(-1);
@@ -197,6 +219,7 @@ fn main() {{ print!("{{}}", terminal_html::html("{{}}", "null", false, false)); 
           terminalKey('ArrowLeft', 'ArrowLeft', alt);
           terminalKey('ArrowRight', 'ArrowRight', alt);
           terminalKey('ArrowUp', 'ArrowUp', alt);
+          assert(!terminalKey('KeyH', 'h', alt), 'single pane must leave Option+H to the shell');
           focused(14);
           const input = messages.slice(singleStart).filter(m => m.type === 'input');
           assert(input.length === 5 && input.every(m => m.id === 14), 'single-pane keys did not reach xterm');

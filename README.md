@@ -280,6 +280,7 @@ Every shortcut is configurable in Settings (`⌘,`) — remaps persist to `~/.co
 | `⌘⇧R` | Hard reload (bypass cache) |
 | `⌘[` | Back / previous terminal split |
 | `⌘]` | Forward / next terminal split |
+| `⌥H` / `⌥J` / `⌥K` / `⌥L` | Terminal split to the left / below / above / to the right |
 | `⌘N` | New tab |
 | `⌘⇧T` | Reopen last closed tab |
 | `⌘.` | Stop loading |

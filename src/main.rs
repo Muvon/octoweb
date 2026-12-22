@@ -504,7 +504,8 @@ fn keybind_to_event(
 /// Map a keybinding while the terminal panel has the keyboard. `None` hands
 /// the key to the terminal: any chord not listed means something to the shell
 /// or the panel there (⌃D, ⌃U, ⌃P, ⌘1…). Tab and fullscreen keys follow
-/// focus, as they do for the sidebar's sessions.
+/// focus, as they do for the sidebar's sessions. The split keys (⌥H/J/K/L) go
+/// to the panel's page, which leaves them to the shell when there is one pane.
 fn terminal_keybind_to_event(action: keybindings::Action) -> Option<AppEvent> {
 	use keybindings::Action as A;
 	Some(match action {
@@ -16216,7 +16217,9 @@ mod keybinding_dispatch_tests {
 			(false, false, false, true, false, false),  // sidebar owns the keyboard
 			(false, true, false, false, false, false),  // find bar open
 		];
-		for action in A::all() {
+		// The terminal page matches the split keys itself.
+		let page_matched = [A::SplitLeft, A::SplitDown, A::SplitUp, A::SplitRight];
+		for action in A::all().into_iter().filter(|a| !page_matched.contains(a)) {
 			assert!(
 				CONTEXTS
 					.iter()
@@ -16314,10 +16317,14 @@ mod keybinding_dispatch_tests {
 			A::ScrollBottom,
 			A::PrevTab,
 			A::NextTab,
+			A::SplitLeft,
+			A::SplitDown,
+			A::SplitUp,
+			A::SplitRight,
 		] {
 			assert!(
 				terminal_keybind_to_event(action).is_none(),
-				"{} must reach the shell",
+				"{} must reach the terminal page",
 				action.id()
 			);
 		}

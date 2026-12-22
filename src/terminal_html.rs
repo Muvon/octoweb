@@ -15,7 +15,7 @@
 //!   window.__termShow(fullscreen)     — panel took focus
 //!   window.__termOpened(id, error)    — a shell started, or failed to
 //!   window.__termNew() / __termClose() / __termPane(step) — keymap actions
-//!   window.__setShortcuts(data)       — update control titles
+//!   window.__setShortcuts(data)       — update control titles and split keys
 //!   window.__termOptionAsMeta(on)     — ⌥ sends Meta, or types ⌥ characters
 
 const XTERM_JS: &str = include_str!("../assets/lib/xterm.min.js");
@@ -618,11 +618,9 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     return order[(order.indexOf(current) + step + order.length) % order.length];
   }
 
-  const PANE_ARROWS = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
-
-  function neighborPane(order, current, code) {
-    const horizontal = code === 'ArrowLeft' || code === 'ArrowRight';
-    const forward = code === 'ArrowRight' || code === 'ArrowDown';
+  function neighborPane(order, current, direction) {
+    const horizontal = direction === 'left' || direction === 'right';
+    const forward = direction === 'right' || direction === 'down';
     const [start, end, crossStart, crossEnd] = horizontal
       ? ['left', 'right', 'top', 'bottom'] : ['top', 'bottom', 'left', 'right'];
     const origin = current.rect;
@@ -643,19 +641,24 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     return best;
   }
 
-  function navigateSplit(tab, code, step) {
+  function navigateSplit(tab, direction, step) {
     const elements = tab.el.querySelectorAll('.pane');
     if (elements.length < 2) return false;
     const order = Array.from(elements, paneBounds);
     const current = order.find(p => p.el === tab.focused.el);
-    const next = step ? cyclePane(tab, order, current, step) : neighborPane(order, current, code);
+    const next = step ? cyclePane(tab, order, current, step) : neighborPane(order, current, direction);
     // The textarea's focusin updates focusPane (title, highlight, saved layout).
     if (next) panes.get(Number(next.el.dataset.pane)).term.focus();
     return true;
   }
 
-  // In one pane, ⌥← / ⌥→ jump words as in Terminal.app; xterm.js sends CSI
-  // 1;3D/C, which zsh and readline leave unbound.
+/*@@KEY_CHORD@@*/
+
+  // Chord → direction, from the keymap's split_* actions (⌥H/J/K/L by default).
+  let splitChords = new Map();
+
+  // ⌥← / ⌥→ jump words as in Terminal.app; xterm.js sends CSI 1;3D/C, which
+  // zsh and readline leave unbound.
   const WORD_KEYS = { ArrowLeft: '\x1bb', ArrowRight: '\x1bf' };
 
   // Positional keys the keymap doesn't hold: ⌘1–⌘9 pick a tab (like the
@@ -663,18 +666,20 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   // clears. New, close and cycling come from Rust's keymap.
   function shortcut(e) {
     if (e.type !== 'keydown') return true;
+    const direction = splitChords.get(chordOf(e));
+    if (direction && navigateSplit(space.active, direction, 0)) {
+      e.preventDefault();
+      return false;
+    }
     if (!e.metaKey && !e.shiftKey) {
       if (e.ctrlKey && !e.altKey && (e.code === 'BracketLeft' || e.code === 'BracketRight')) {
         const step = e.code === 'BracketRight' ? 1 : -1;
-        if (!navigateSplit(space.active, e.code, step)) return true;
+        if (!navigateSplit(space.active, null, step)) return true;
         e.preventDefault();
         return false;
       }
-      if (e.altKey && !e.ctrlKey && PANE_ARROWS.includes(e.code)) {
-        if (!navigateSplit(space.active, e.code, 0)) {
-          if (!WORD_KEYS[e.code]) return true;
-          ipc({ type: 'input', id: space.active.focused.id, data: WORD_KEYS[e.code] });
-        }
+      if (e.altKey && !e.ctrlKey && WORD_KEYS[e.code]) {
+        ipc({ type: 'input', id: space.active.focused.id, data: WORD_KEYS[e.code] });
         e.preventDefault();
         return false;
       }
@@ -953,9 +958,12 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     p.term.focus();
   };
 
-  // Control titles follow the effective keymap rather than compiled defaults.
+  // Control titles and split keys follow the effective keymap rather than
+  // compiled defaults.
   window.__setShortcuts = function(data) {
     const actions = data && Array.isArray(data.actions) ? data.actions : [];
+    splitChords = new Map(actions.filter(function(a) { return a.id.startsWith('split_') && a.chord; })
+      .map(function(a) { return [a.chord, a.id.slice('split_'.length)]; }));
     const chordFor = function(id) {
       const action = actions.find(function(item) { return item.id === id; });
       return action && Array.isArray(action.keys) ? action.keys.join('') : '';
@@ -991,6 +999,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
         .replace("/*@@COPY_ON_SELECTION@@*/", &copy_on_selection.to_string())
         .replace("/*@@OPTION_AS_META@@*/", &option_as_meta.to_string())
         .replace("/*@@KEYBINDINGS_JSON@@*/", keybindings_json)
+        .replace("/*@@KEY_CHORD@@*/", include_str!("key_chord.js"))
         .replace("/*@@XTERM_CSS@@*/", XTERM_CSS)
         .replace("/*@@XTERM_JS@@*/", XTERM_JS)
         .replace("/*@@FIT_ADDON_JS@@*/", FIT_ADDON_JS)
