@@ -647,7 +647,8 @@ pub(crate) struct AcpSession {
 	acp_session_id: Option<String>,
 	/// Persisted message log — user prompts, finalized agent responses with
 	/// their tool runs, errors. Survives app restarts via `acp_history.json`.
-	/// Inline images stay live-only. Capped at `max_acp_session_messages`.
+	/// Pasted images are kept as files (`config::save_chat_image`). Capped at
+	/// `max_acp_session_messages`.
 	messages: Vec<config::AcpMessage>,
 	/// Accumulator for the in-flight agent response. Filled on every
 	/// `AgentEvent::Chunk` and flushed into `messages` on Done / Cancelled /
@@ -2272,6 +2273,17 @@ fn main() {
 		// first click on the sidebar only makes it key, so an A2UI button or a
 		// tab needed a second click.
 		.with_accept_first_mouse(true)
+		// Images pasted into earlier prompts, for bubbles rebuilt from history.
+		.with_custom_protocol("octoweb-img".into(), |_wv_id, request| {
+			let name = request.uri().path().trim_start_matches('/');
+			match config::read_chat_image(name) {
+				Some((bytes, mime)) => Response::builder()
+					.header("Content-Type", mime)
+					.body(bytes.into())
+					.unwrap(),
+				None => Response::builder().status(404).body(Vec::new().into()).unwrap(),
+			}
+		})
 		.with_custom_protocol("octoweb-lib".into(), |_wv_id, request| {
 			let path = request.uri().path().trim_start_matches('/');
 			let (data, mime): (&[u8], &str) = match path {
@@ -2982,6 +2994,9 @@ fn main() {
 	// fast, and matches stage 3's "assistant sticks to the workspace"
 	// requirement (a background workspace shouldn't be running agents).
 	let mut persisted_acp = config::load_acp_history();
+	if let Some(history) = &persisted_acp {
+		config::remove_unused_chat_images(history);
+	}
 	// Session ids are minted from a single process-wide counter (not
 	// per-workspace — see `next_acp_session_id`'s doc comment), so it must
 	// start past the highest id used ANYWHERE in the persisted file, not
@@ -10455,7 +10470,7 @@ fn main() {
                     }
                     // New turn starts now — anchors `turn_ms` on the flush.
                     s.turn_started = Some(std::time::Instant::now());
-                    if !shown.is_empty() {
+                    if !shown.is_empty() || !images.is_empty() {
                         // A typed prompt already painted its own bubble in the
                         // sidebar; a synthesized one has no bubble yet.
                         if shown != text {
@@ -10464,7 +10479,22 @@ fn main() {
                                 "window.__appendUserMsg && window.__appendUserMsg({sid},`{escaped}`)"
                             ));
                         }
-                        push_acp_msg(s, "user", shown, cfg.max_acp_session_messages);
+                        let stored_images = images
+                            .iter()
+                            .filter_map(|(data, mime)| {
+                                config::save_chat_image(data, mime)
+                                    .inspect_err(|e| tracing::warn!(error = %e, "could not store chat image"))
+                                    .ok()
+                            })
+                            .collect();
+                        let msg = config::AcpMessage {
+                            role: "user".into(),
+                            text: shown,
+                            ts: epoch_ms(),
+                            images: stored_images,
+                            ..Default::default()
+                        };
+                        push_acp_message(s, msg, cfg.max_acp_session_messages);
                         should_persist = true;
                     }
                     // Lazy-spawn safety net: prompts can race ahead of an
@@ -14651,6 +14681,7 @@ fn push_acp_msg(s: &mut AcpSession, role: &str, text: String, max_msgs: usize) {
 		turn_ms: 0,
 		usage: None,
 		thinking: String::new(),
+		images: Vec::new(),
 	};
 	push_acp_message(s, msg, max_msgs);
 }
@@ -14714,6 +14745,7 @@ fn flush_agent_turn(s: &mut AcpSession, max_msgs: usize) -> bool {
 		turn_ms,
 		usage,
 		thinking,
+		images: Vec::new(),
 	};
 	push_acp_message(s, msg, max_msgs);
 	true
@@ -14756,6 +14788,7 @@ fn acp_messages_snapshot(s: &AcpSession, max_msgs: usize) -> Vec<config::AcpMess
 			turn_ms: s.turn_started.map(|t| t.elapsed().as_millis() as u64).unwrap_or(0),
 			usage: s.turn_usage,
 			thinking: capped_thinking(s.thinking_buf.clone()),
+			images: Vec::new(),
 		});
 	}
 	if messages.len() > max_msgs {
@@ -15045,6 +15078,7 @@ fn upsert_a2ui_msg(s: &mut AcpSession, file_id: &str, body: serde_json::Value, m
 		turn_ms: 0,
 		usage: None,
 		thinking: String::new(),
+		images: Vec::new(),
 	});
 	if s.messages.len() > max_msgs {
 		let drop = s.messages.len() - max_msgs;

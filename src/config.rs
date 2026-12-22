@@ -298,9 +298,10 @@ fn ai_prompt_history_path() -> PathBuf {
 // ── ACP chat history persistence ──────────────────────────────────────────────
 // Persists every assistant session (id, title, tag, optional ACP resume id) and
 // its message log (user prompts, agent responses with their tool runs, errors)
-// so the sidebar can be restored verbatim across browser restarts. Inline
-// images stay live-only; tool input/output payloads are capped at persist time
-// so the history file stays small.
+// so the sidebar can be restored verbatim across browser restarts. Images
+// pasted into a prompt are kept as files of their own (see `save_chat_image`)
+// and tool input/output payloads are capped at persist time, so the history
+// file stays small.
 
 /// One tool run inside an agent turn. Persisted so the sidebar's steps group
 /// can be rebuilt (and re-inspected) after a restart.
@@ -340,7 +341,7 @@ pub struct ScriptCallSummary {
 	pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcpMessage {
 	/// "user" | "agent" | "specialist" | "error" | "ui"
 	pub role: String,
@@ -369,6 +370,10 @@ pub struct AcpMessage {
 	/// (role="agent" only).
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub thinking: String,
+	/// Images pasted into this prompt (role="user" only), as file names in the
+	/// chat image store.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,6 +503,76 @@ pub fn load_acp_history() -> Option<AcpHistory> {
 
 fn acp_history_path() -> PathBuf {
 	base_dir().join("octoweb").join("acp_history.json")
+}
+
+// ── Chat images ───────────────────────────────────────────────────────────────
+// Images pasted into an assistant prompt, one file each, so the prompt's bubble
+// shows them again when the sidebar is rebuilt from history. The sidebar loads
+// them through the `octoweb-img` scheme.
+
+/// File extension and MIME type of each image kind stored as itself; any other
+/// kind is stored as PNG, as the octomind media store does.
+const CHAT_IMAGE_TYPES: [(&str, &str); 4] = [
+	("png", "image/png"),
+	("jpg", "image/jpeg"),
+	("gif", "image/gif"),
+	("webp", "image/webp"),
+];
+
+fn chat_images_dir() -> PathBuf {
+	base_dir().join("octoweb").join("chat-images")
+}
+
+/// Store one pasted image (base64 data) and return its file name.
+pub fn save_chat_image(data: &str, mime: &str) -> anyhow::Result<String> {
+	use base64::Engine;
+	let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+	let ext = CHAT_IMAGE_TYPES
+		.iter()
+		.find(|(_, m)| *m == mime)
+		.map_or("png", |(e, _)| *e);
+	let name = format!("{}.{ext}", crate::agent::random_hex());
+	let dir = chat_images_dir();
+	fs::create_dir_all(&dir)?;
+	fs::write(dir.join(&name), bytes)?;
+	Ok(name)
+}
+
+/// A stored chat image and its MIME type. Only a name `save_chat_image` could
+/// have made is read, so a URL cannot reach a file outside the store.
+pub fn read_chat_image(name: &str) -> Option<(Vec<u8>, &'static str)> {
+	let (stem, ext) = name.split_once('.')?;
+	if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+		return None;
+	}
+	let (_, mime) = CHAT_IMAGE_TYPES.iter().find(|(e, _)| *e == ext)?;
+	let bytes = fs::read(chat_images_dir().join(name)).ok()?;
+	Some((bytes, *mime))
+}
+
+/// Delete stored images no saved message names any more: their message fell
+/// off the history cap, or their chat fell off the closed stack. Run before
+/// the event loop starts, while no prompt can be storing a new image.
+pub fn remove_unused_chat_images(history: &AcpHistory) {
+	let used: std::collections::HashSet<&str> = history
+		.workspaces
+		.values()
+		.flat_map(|w| w.sessions.iter().chain(&w.closed))
+		.flat_map(|s| &s.messages)
+		.flat_map(|m| &m.images)
+		.map(String::as_str)
+		.collect();
+	let Ok(entries) = fs::read_dir(chat_images_dir()) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		if entry.file_name().to_str().is_some_and(|name| used.contains(name)) {
+			continue;
+		}
+		if let Err(e) = fs::remove_file(entry.path()) {
+			tracing::warn!(error = %e, path = %entry.path().display(), "could not remove unused chat image");
+		}
+	}
 }
 
 // ── Terminal panel persistence ───────────────────────────────────────────────────────

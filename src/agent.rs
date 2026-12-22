@@ -458,7 +458,7 @@ fn strip_harness_tags(text: &str) -> String {
 
 /// 12 random bytes as hex — the id of a new session or a media file (octomind
 /// accepts exactly 24 alphanumeric characters for the latter).
-fn random_hex() -> String {
+pub fn random_hex() -> String {
 	use std::io::Read;
 	let mut buf = [0u8; 12];
 	if std::fs::File::open("/dev/urandom")

@@ -6242,16 +6242,22 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // on sidebar bootstrap with the full message log restored from disk.
   // Entries: { role: 'user'|'agent'|'specialist'|'error'|'ui', text: string, ts?: number,
   //            a2ui?: <envelope-body>, tools?: [tool records], turn_ms?: number,
-  //            usage?: <turn usage>, thinking?: string }.
-  // Agent turns rebuild their steps group from `tools`; inline images are
-  // live-only and skipped.
+  //            usage?: <turn usage>, thinking?: string, images?: [file names] }.
+  // Agent turns rebuild their steps group from `tools`; user prompts show
+  // their pasted images again from `images`.
   // Render one persisted record into `s.container`. Shared by first paint and
   // by scroll-up back-fill, so both produce identical DOM.
   function renderLogRecord(s, m) {
     const role = m && m.role;
     const text = (m && typeof m.text === 'string') ? m.text : '';
     if (role === 'user' || role === 'error') {
-      appendMessage(s, role, text);
+      const bubble = appendMessage(s, role, text);
+      for (const name of m.images || []) {
+        const img = document.createElement('img');
+        img.className = 'chat-img';
+        img.src = 'octoweb-img://chat/' + name;
+        bubble.appendChild(img);
+      }
     } else if (role === 'specialist') {
       appendSpecialistMsg(s, text);
     } else if (role === 'agent') {
