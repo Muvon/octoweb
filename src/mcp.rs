@@ -1086,7 +1086,24 @@ pub struct McpState {
 	/// Known tokens, so `call_tool` can turn a header into a scope.
 	pub tokens: WorkspaceTokens,
 	/// Channel to send commands to main event loop
-	pub command_tx: mpsc::UnboundedSender<(Option<String>, McpCommand)>,
+	pub command_tx: CommandSender,
+}
+
+/// Sends commands to the main loop and wakes it: the loop sleeps until
+/// something happens, so a queued command alone would wait for its next timer.
+#[derive(Clone)]
+pub struct CommandSender {
+	tx: mpsc::UnboundedSender<(Option<String>, McpCommand)>,
+	wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl CommandSender {
+	/// `Err` when the main loop is gone.
+	pub fn send(&self, workspace_id: Option<String>, command: McpCommand) -> Result<(), String> {
+		self.tx.send((workspace_id, command)).map_err(|e| e.to_string())?;
+		(self.wake)();
+		Ok(())
+	}
 }
 
 /// MCP Server that exposes browser control tools.
@@ -1373,8 +1390,8 @@ impl McpServer {
 		let (tx, rx) = oneshot::channel();
 		self.state
 			.command_tx
-			.send((self.state.workspace_id.clone(), build(tx)))
-			.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+			.send(self.state.workspace_id.clone(), build(tx))
+			.map_err(|e| McpError::internal_error(e, None))?;
 		// (workspace_id is stamped by `call_tool`, which resolves the request's
 		// workspace header before dispatching into any of these tools.)
 		tokio::time::timeout(timeout, rx)
@@ -1410,8 +1427,8 @@ impl McpServer {
 		let (tx, rx) = oneshot::channel();
 		self.state
 			.command_tx
-			.send((self.state.workspace_id.clone(), build(tx)))
-			.map_err(|e| McpError::internal_error(e.to_string(), None))?;
+			.send(self.state.workspace_id.clone(), build(tx))
+			.map_err(|e| McpError::internal_error(e, None))?;
 		match tokio::time::timeout(RENDER_UI_AWAIT_TIMEOUT, rx).await {
 			// The surface stays on screen after the timeout, so tell the model
 			// the truth: nothing was answered, but the user may still be there.
@@ -1436,11 +1453,7 @@ const RENDER_UI_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 
 #[tool_router]
 impl McpServer {
-	fn new(
-		tokens: WorkspaceTokens,
-		command_tx: mpsc::UnboundedSender<(Option<String>, McpCommand)>,
-		tunnel: bool,
-	) -> Self {
+	fn new(tokens: WorkspaceTokens, command_tx: CommandSender, tunnel: bool) -> Self {
 		Self {
 			tunnel,
 			state: McpState {
@@ -2798,7 +2811,7 @@ pub struct McpHandle {
 	pub command_rx: mpsc::UnboundedReceiver<(Option<String>, McpCommand)>,
 	/// Sender used by the main loop to re-issue read commands from a
 	/// watchdog when the first eval's callback was discarded.
-	pub command_tx: mpsc::UnboundedSender<(Option<String>, McpCommand)>,
+	pub command_tx: CommandSender,
 	tokens: WorkspaceTokens,
 }
 
@@ -2823,7 +2836,7 @@ async fn serve_mcp(
 	tunnel: bool,
 	bound: Arc<std::sync::OnceLock<u16>>,
 	tokens: WorkspaceTokens,
-	command_tx: mpsc::UnboundedSender<(Option<String>, McpCommand)>,
+	command_tx: CommandSender,
 ) -> std::io::Result<()> {
 	let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
 	let port = listener.local_addr()?.port();
@@ -2847,8 +2860,13 @@ async fn serve_mcp(
 	axum::serve(listener, app).await
 }
 
-pub fn spawn_mcp_server(port: u16) -> McpHandle {
-	let (command_tx, command_rx) = mpsc::unbounded_channel();
+/// `wake` is called for every queued command, to poke the main loop.
+pub fn spawn_mcp_server(port: u16, wake: impl Fn() + Send + Sync + 'static) -> McpHandle {
+	let (tx, command_rx) = mpsc::unbounded_channel();
+	let command_tx = CommandSender {
+		tx,
+		wake: Arc::new(wake),
+	};
 	let handle = McpHandle {
 		command_rx,
 		command_tx: command_tx.clone(),
@@ -3016,9 +3034,12 @@ mod tests {
 
 	#[test]
 	fn configs_export_distinct_credentials_only_for_the_selected_workspace() {
-		let (command_tx, command_rx) = mpsc::unbounded_channel();
+		let (tx, command_rx) = mpsc::unbounded_channel();
 		let handle = McpHandle {
-			command_tx,
+			command_tx: CommandSender {
+				tx,
+				wake: Arc::new(|| {}),
+			},
 			command_rx,
 			tokens: Arc::default(),
 			tunnel_tokens: Arc::default(),
@@ -3052,9 +3073,33 @@ mod tests {
 	}
 
 	#[test]
+	fn a_queued_command_wakes_the_main_loop() {
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counter = Arc::clone(&woken);
+		let sender = CommandSender {
+			tx,
+			wake: Arc::new(move || {
+				counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			}),
+		};
+		let command = |response| McpCommand::GetPlayingTabs { response };
+		sender.send(None, command(oneshot::channel().0)).unwrap();
+		assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+		assert!(rx.try_recv().is_ok());
+		drop(rx);
+		assert!(sender.send(None, command(oneshot::channel().0)).is_err());
+		assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+	}
+
+	#[test]
 	fn tunnel_does_not_advertise_or_dispatch_global_tools() {
 		let (tx, _) = mpsc::unbounded_channel();
-		let remote = McpServer::new(Arc::default(), tx, true).available_tools();
+		let command_tx = CommandSender {
+			tx,
+			wake: Arc::new(|| {}),
+		};
+		let remote = McpServer::new(Arc::default(), command_tx, true).available_tools();
 		let local = McpServer::tool_router();
 		assert!(remote.has_route("browser_get_tabs"));
 		for name in [

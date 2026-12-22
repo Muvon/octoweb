@@ -209,7 +209,7 @@ enum AppEvent {
 	QuickSlotRemove(usize),    // remove slot (from footer bar ✕ or newtab page)
 	InternalPageIpc(usize, InternalPageAction), // restricted IPC from new-tab/error pages
 	TogglePin,                 // ⌘⇧N — pin/unpin current tab to quickslots
-	AcpWake,                   // lightweight wake — ACP thread pokes event loop
+	AcpWake,                   // lightweight wake — assistant and MCP threads poke the event loop
 	AcpReconnect(u64, u64),    // (session_id, gen) — scheduled reconnection attempt for given session
 	AcpSignIn(u64),            // sidebar "Sign in" button — start `/login` for the session
 	AcpRefreshAccount(u64),    // re-probe `/usage` (login poller tick, or manual refresh)
@@ -3023,7 +3023,7 @@ fn main() {
 	// OCTOWEB_MCP_PORT override lets a second instance (e2e tests, isolated
 	// profiles) run beside the daily browser on 3434.
 	let mcp_port: u16 = mcp::port();
-	let mut mcp_handle = Some(mcp::spawn_mcp_server(mcp_port));
+	let mut mcp_handle = Some(mcp::spawn_mcp_server(mcp_port, make_wake(proxy.clone())));
 	// Cloned sender used by JS-callback watchdogs to re-issue read commands
 	// (Snapshot/GetPageContent/GetPageInfo) when wry's
 	// `evaluateJavaScript:completionHandler:` block is discarded by WKWebView
@@ -5580,10 +5580,14 @@ fn main() {
 	sync_later_ui!();
 
 	// ── Event loop ────────────────────────────────────────────────────────
+	// The loop sleeps until something happens: other threads wake it with an
+	// `AppEvent` (assistants, MCP commands, downloads…). Timers that only need to
+	// be about right are checked on this heartbeat; the exact ones shorten it.
+	const LOOP_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+	// WebKit reports no event when a view stops loading without a page load, so
+	// an MCP call waiting for that is polled, only while one waits.
+	const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(16);
 	event_loop.run(move |event, _, control_flow| {
-        // Never spin (Poll) — use a bounded wake time so ACP/progress events are
-        // still responsive (≤16 ms latency) without burning CPU during WebRTC calls.
-
         // Drain URLs captured before the event loop callback was registered (cold launch).
         // Checked every tick — macOS may deliver the URL after the run loop starts.
         for url in cold_open::take() {
@@ -5619,15 +5623,11 @@ fn main() {
         if let Some(swap_at) = pending_swap_at {
             next_wake = next_wake.min(swap_at + PENDING_SWAP_TIMEOUT);
         }
-        if let Some(earliest) = mcp_nav_pending.values().map(|(t, _)| *t).min() {
-            next_wake = next_wake.min(earliest + std::time::Duration::from_secs(15));
-        }
         if let Some(reconnect_at) = mail_network_reconnect_at {
             next_wake = next_wake.min(reconnect_at);
         }
-        *control_flow = ControlFlow::WaitUntil(
-            next_wake.min(std::time::Instant::now() + std::time::Duration::from_millis(16)),
-        );
+        let longest_wait = if mcp_settle_pending.is_empty() { LOOP_HEARTBEAT } else { SETTLE_POLL };
+        *control_flow = ControlFlow::WaitUntil(next_wake.min(std::time::Instant::now() + longest_wait));
 
         // Hide progress bar after CSS fade completes
         if let Some(hide_at) = progress_hide_at {
@@ -7355,11 +7355,11 @@ fn main() {
                                                 std::thread::spawn(move || {
                                                     std::thread::sleep(std::time::Duration::from_millis(3000));
                                                     if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                        let _ = tx_for_retry.send((retry_ws, mcp::McpCommand::GetPageInfo {
+                                                        let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::GetPageInfo {
                                                             tab_id: Some(id),
                                                             response: tx,
                                                             is_retry: true,
-                                                        }));
+                                                        });
                                                     }
                                                 });
                                             } else {
@@ -8007,13 +8007,13 @@ fn main() {
                                         std::thread::spawn(move || {
                                             std::thread::sleep(std::time::Duration::from_millis(3000));
                                             if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                let _ = tx_for_retry.send((retry_ws, mcp::McpCommand::GetPageContent {
+                                                let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::GetPageContent {
                                                     tab_id: Some(target_id),
                                                     offset,
                                                     limit,
                                                     response: tx,
                                                     is_retry: true,
-                                                }));
+                                                });
                                             }
                                         });
                                     } else {
@@ -8497,7 +8497,7 @@ fn main() {
                                         std::thread::spawn(move || {
                                             std::thread::sleep(std::time::Duration::from_millis(3000));
                                             if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                let _ = tx_for_retry.send((retry_ws, mcp::McpCommand::Snapshot {
+                                                let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::Snapshot {
                                                     tab_id: Some(target_id),
                                                     within: within.clone(),
                                                     diff,
@@ -8505,7 +8505,7 @@ fn main() {
                                                     limit,
                                                     response: tx,
                                                     is_retry: true,
-                                                }));
+                                                });
                                             }
                                         });
                                     } else {
