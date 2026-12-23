@@ -5740,6 +5740,9 @@ fn main() {
 	// `AppEvent` (assistants, MCP commands, downloads…). Timers that only need to
 	// be about right are checked on this heartbeat; the exact ones shorten it.
 	const LOOP_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+	// Each save writes the whole index, megabytes of it. Quitting saves it too,
+	// so only a crash loses the pages read since the last one.
+	const PAGE_INDEX_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 	// WebKit reports no event when a view stops loading without a page load, so
 	// an MCP call waiting for that is polled, only while one waits.
 	const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(16);
@@ -8796,6 +8799,7 @@ fn main() {
             // ── Settings modal (⌘,) ──────────────────────────────────────
             Event::UserEvent(AppEvent::ToggleSettings) => {
                 if settings_visible {
+                    let _ = settings_wv.evaluate_script("window.__commitField()");
                     settings_win.set_visible(false);
                     settings_visible = false;
                     keybind_capturing.store(false, Ordering::Relaxed);
@@ -10225,7 +10229,9 @@ fn main() {
                     history_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
                 }
                 if page_index.remove(&url) {
-                    page_index_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                    // Taken out on purpose, so it is off the disk soon.
+                    let soon = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                    page_index_save_at = Some(page_index_save_at.map_or(soon, |at| at.min(soon)));
                 }
                 // Refresh overlay so the removed entry disappears
                 refresh_overlay!();
@@ -11263,7 +11269,7 @@ fn main() {
                     return;
                 }
                 page_index.index(&url, &title, &text);
-                page_index_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                page_index_save_at.get_or_insert(std::time::Instant::now() + PAGE_INDEX_SAVE_EVERY);
             }
             Event::UserEvent(AppEvent::ContentSearch(q)) => {
                 let hits = page_index.search(&q, 12);
@@ -11844,6 +11850,7 @@ fn main() {
                 }
                 terminal::Request::Input { id, data } => terminals.write(id, data.0.into_bytes()),
                 terminal::Request::Resize { id, cols, rows } => terminals.resize(id, cols, rows),
+                terminal::Request::Clear { id } => terminals.clear(id),
                 terminal::Request::Close { id } => terminals.close(id),
                 terminal::Request::CopySelection { text } => {
                     if cfg.terminal_copy_on_selection && !text.0.is_empty() {
@@ -14255,6 +14262,7 @@ fn main() {
                         overlay_hotkey_visible.store(false, Ordering::Relaxed);
                         shortcuts_win.set_visible(false);
                         shortcuts_visible = false;
+                        let _ = settings_wv.evaluate_script("window.__commitField()");
                         settings_win.set_visible(false);
                         settings_visible = false;
                         workspace_switcher_win.set_visible(false);
@@ -15310,6 +15318,9 @@ fn upsert_a2ui_msg(s: &mut AcpSession, file_id: &str, body: serde_json::Value, m
 /// write runs go out together in the next one.
 static ACP_HISTORY_PENDING: Mutex<Vec<(String, config::AcpHistoryUpdate)>> = Mutex::new(Vec::new());
 
+/// How long a change waits for others to join its write. A crash loses this much.
+const ACP_HISTORY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Held while `acp_history.json` is read and written back, so one workspace's
 /// save cannot drop another's.
 static ACP_HISTORY_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -15344,6 +15355,11 @@ fn persist_acp_closed(workspace_id: &str, closed: &[config::AcpSessionSnapshot])
 fn queue_acp_history(workspace_id: &str, update: config::AcpHistoryUpdate) {
 	merge_acp_history_update(&mut ACP_HISTORY_PENDING.lock().unwrap(), workspace_id, update);
 	std::thread::spawn(|| {
+		// Before the lock, which quitting waits for; its own save has everything.
+		std::thread::sleep(ACP_HISTORY_SETTLE);
+		if ACP_HISTORY_PENDING.lock().unwrap().is_empty() {
+			return;
+		}
 		let _guard = ACP_HISTORY_WRITE_LOCK.lock().unwrap();
 		// Empty when an earlier thread already took this change along.
 		let pending = std::mem::take(&mut *ACP_HISTORY_PENDING.lock().unwrap());

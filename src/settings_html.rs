@@ -935,8 +935,14 @@ pub fn html() -> String {
       : 'Local config copied. Paste it only into a trusted agent.';
   };
 
+  // A text field reports its value when it is left, and hiding the window does
+  // not leave it.
+  window.__commitField = function() {
+    if (document.activeElement) document.activeElement.blur();
+  };
   function close() {
     cancelRecord();
+    window.__commitField();
     ipc({ type: 'settings_close' });
   }
 
@@ -945,6 +951,8 @@ pub fn html() -> String {
   });
   document.getElementById('close-btn').addEventListener('click', close);
   document.addEventListener('keydown', function(e) {
+    // Escape first belongs to an input method: it drops what is being composed.
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') { e.preventDefault(); close(); return; }
     if (e.key === 'Tab') {
       var focusable = Array.prototype.slice.call(document.querySelectorAll('#panel button:not([disabled]), #panel input:not([disabled]), #panel select:not([disabled]), #panel textarea:not([disabled])'))

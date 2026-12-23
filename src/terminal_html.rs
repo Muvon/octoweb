@@ -693,7 +693,10 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
       const tab = space.tabs[Number(e.code.slice(5)) - 1];
       if (tab) showTab(tab);
     } else if (e.code === 'KeyK') {
-      space.active.focused.term.clear();
+      const pane = space.active.focused;
+      pane.term.clear();
+      // A full-screen program has nothing to clear and redraws itself.
+      if (pane.term.buffer.active.type === 'normal') ipc({ type: 'clear', id: pane.id });
     } else {
       return true;
     }

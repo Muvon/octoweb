@@ -386,7 +386,7 @@ pub fn html() -> String {
 
   // Escape remains available when focus moves from the combobox to a row action.
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       closeOverlay();
     }
@@ -397,6 +397,8 @@ pub fn html() -> String {
   });
 
   function onInputKeyDown(e) {
+    // An input method has the keys while it composes.
+    if (e.isComposing || e.keyCode === 229) return;
     if (handleEditingHotkeys(e)) return;
 
     if (e.key === 'ArrowDown') {
@@ -406,7 +408,6 @@ pub fn html() -> String {
       e.preventDefault();
       move(-1);
     } else if (e.key === 'Enter') {
-      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (e.metaKey && e.shiftKey) {
         // ⌘⇧Enter → open the selection in an isolated (incognito) tab
@@ -632,8 +633,10 @@ pub fn html() -> String {
   let contentHits = [];
   let mailHits = [];
   function showSlashResults() {
+    // Mail lands above the pages: a row already moved to stays the one chosen.
+    const chosen = sel > 0 ? filtered[sel] : null;
     filtered = mailHits.concat(contentHits);
-    sel = 0;
+    sel = Math.max(0, filtered.indexOf(chosen));
     renderItems();
     updateBadge();
   }
@@ -777,8 +780,9 @@ pub fn html() -> String {
         updateBadge();
       });
       row.addEventListener('mousedown', e => {
-        if (e.target && e.target.classList && e.target.classList.contains('close-btn')) return;
+        // The query keeps the keyboard, also when a row's × is pressed.
         e.preventDefault();
+        if (e.target && e.target.classList && e.target.classList.contains('close-btn')) return;
         sel = idx;
         confirmSelection();
       });

@@ -68,6 +68,10 @@ pub enum Request {
 		cols: u16,
 		rows: u16,
 	},
+	/// ⌘K emptied the pane.
+	Clear {
+		id: u32,
+	},
 	Close {
 		id: u32,
 	},
@@ -271,6 +275,14 @@ impl Terminals {
 		}
 	}
 
+	/// Forget terminal `id`'s output but its last line, as ⌘K leaves the screen:
+	/// what was cleared is not saved, nor shown again after a relaunch.
+	pub fn clear(&self, id: u32) {
+		if let Some(shell) = self.shells.get(&id) {
+			keep_last_line(&mut shell.stream.pipe.lock().unwrap().history);
+		}
+	}
+
 	/// Answer terminal `id`'s parked read once its reader saw output or exit.
 	pub fn flush(&self, id: u32) {
 		if let Some(shell) = self.shells.get(&id) {
@@ -346,6 +358,11 @@ fn respond(read: RequestAsyncResponder, status: u16, body: Vec<u8>) {
 			.body(body)
 			.unwrap(),
 	);
+}
+
+fn keep_last_line(history: &mut VecDeque<u8>) {
+	let line = history.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+	history.drain(..line);
 }
 
 /// Append to a shell's history, dropping the oldest output past
@@ -758,6 +775,20 @@ mod tests {
 		// Over the cap: the cut lands mid-line, so the rest of that line goes too.
 		remember(&mut history, b"\nnew");
 		assert_eq!(history.iter().copied().collect::<Vec<u8>>(), b"new");
+	}
+
+	#[test]
+	fn clearing_keeps_only_the_prompt() {
+		for (before, after) in [
+			("$ cat key\r\nSECRET\r\n$ ", "$ "),
+			("SECRET\n", ""),
+			("$ ", "$ "),
+			("", ""),
+		] {
+			let mut history: VecDeque<u8> = before.bytes().collect();
+			keep_last_line(&mut history);
+			assert_eq!(history.into_iter().collect::<Vec<u8>>(), after.as_bytes());
+		}
 	}
 
 	#[test]
