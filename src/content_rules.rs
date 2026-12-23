@@ -13,8 +13,8 @@
 //! # Design
 //! - `init(mtm)` — called once at startup; starts async compilation/lookup.
 //! - `apply_to_webview(wv_ptr)` — called after each tab WebView is created.
-//!   If the list is ready it applies immediately; otherwise the pointer is
-//!   queued and applied in batch when the completion block fires.
+//!   If the list is ready it applies immediately; otherwise its content
+//!   controller is queued and the rules applied when the completion block fires.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -35,8 +35,10 @@ const RULE_LIST_ID: &str = "octoweb-blocklist-v3";
 /// thread-agnostic storage (the object is only accessed on the main thread).
 static RULE_LIST_PTR: OnceLock<usize> = OnceLock::new();
 
-/// WebViews created before compilation finished — apply rules retroactively.
-static PENDING: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Content controllers of WebViews created before compilation finished — apply
+/// rules retroactively. Each is retained: its tab may close first. `None` once
+/// the rules failed to compile and nothing will come for them.
+static PENDING: Mutex<Option<Vec<usize>>> = Mutex::new(Some(Vec::new()));
 
 /// Initialise content blocking.
 ///
@@ -83,15 +85,18 @@ pub fn init(mtm: MainThreadMarker) {
 /// Apply compiled content rules to a newly-created WebView.
 ///
 /// If compilation has already finished, applies immediately.
-/// Otherwise queues the pointer; the completion block will apply retroactively.
+/// Otherwise queues it; the completion block will apply retroactively.
 ///
 /// `wv_ptr` is the raw WKWebView pointer cast to usize (from
 /// `objc2::rc::Retained::as_ptr(&wv.webview()) as usize`).
 pub fn apply_to_webview(wv_ptr: usize) {
+	let Some(controller) = (unsafe { content_controller(wv_ptr) }) else {
+		return;
+	};
 	if let Some(&list_ptr) = RULE_LIST_PTR.get() {
-		unsafe { do_apply(wv_ptr, list_ptr) };
-	} else {
-		PENDING.lock().unwrap().push(wv_ptr);
+		unsafe { do_apply(&controller, list_ptr) };
+	} else if let Some(pending) = PENDING.lock().unwrap().as_mut() {
+		pending.push(Retained::into_raw(controller) as usize);
 	}
 }
 
@@ -113,6 +118,7 @@ fn compile(store: &WKContentRuleListStore, identifier: &NSString) {
 				"content rules: compilation FAILED — ad/tracker blocking is DISABLED. \
                      One bad rule rejects the whole list; fix assets/blocklist.json"
 			);
+			drop(take_pending(None));
 			return;
 		}
 		tracing::debug!("content rules: compilation succeeded");
@@ -142,31 +148,37 @@ fn store_and_apply(list: *mut WKContentRuleList) {
 	let actual_ptr = *RULE_LIST_PTR.get().unwrap();
 
 	// Apply to all WebViews that were created before rules were ready.
-	let pending: Vec<usize> = std::mem::take(&mut *PENDING.lock().unwrap());
-	for wv_ptr in pending {
-		unsafe { do_apply(wv_ptr, actual_ptr) };
+	for controller in take_pending(Some(Vec::new())) {
+		unsafe { do_apply(&controller, actual_ptr) };
 	}
 }
 
-/// Add the content rule list to a WebView's WKUserContentController.
+/// The queued controllers, leaving `rest` in their place.
+fn take_pending(rest: Option<Vec<usize>>) -> Vec<Retained<AnyObject>> {
+	let pending = std::mem::replace(&mut *PENDING.lock().unwrap(), rest);
+	// SAFETY: each pointer came from `Retained::into_raw` and is taken once.
+	let take = |ptr: usize| unsafe { Retained::from_raw(ptr as *mut AnyObject) };
+	pending.into_iter().flatten().filter_map(take).collect()
+}
+
+/// Add the content rule list to a content controller.
+unsafe fn do_apply(controller: &AnyObject, list_ptr: usize) {
+	let list = list_ptr as *mut AnyObject;
+	let _: () = msg_send![controller, addContentRuleList: list];
+	tracing::debug!("content rules applied to webview");
+}
+
+/// A WebView's WKUserContentController.
 ///
 /// `webView.configuration` returns a copy, but the `userContentController`
 /// inside is the live shared object — mutations via the copy affect the
 /// running WebView. This is the standard post-creation injection pattern.
-unsafe fn do_apply(wv_ptr: usize, list_ptr: usize) {
-	if wv_ptr == 0 || list_ptr == 0 {
-		return;
-	}
+unsafe fn content_controller(wv_ptr: usize) -> Option<Retained<AnyObject>> {
 	let wv = wv_ptr as *mut AnyObject;
 	let config: *mut AnyObject = msg_send![wv, configuration];
 	if config.is_null() {
-		return;
+		return None;
 	}
-	let ucc: *mut AnyObject = msg_send![config, userContentController];
-	if ucc.is_null() {
-		return;
-	}
-	let list = list_ptr as *mut AnyObject;
-	let _: () = msg_send![ucc, addContentRuleList: list];
-	tracing::debug!(wv_ptr, "content rules applied to webview");
+	let controller: *mut AnyObject = msg_send![config, userContentController];
+	Retained::retain(controller)
 }
