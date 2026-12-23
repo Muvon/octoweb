@@ -796,6 +796,9 @@ pub fn html(keybindings_json: &str) -> String {
     listShape = shape;
     if (!same) { S.selected.clear(); S.selectionLost = false; }
     const want = S.focusKey || (same ? rowKey(S.rows[S.focus]) : '');
+    // Scrolled away from the row in focus, the list stays where it is read.
+    const was = list.querySelector('.row.focused[data-i]');
+    const follow = !same || !!S.focusKey || !was || inView(was);
     S.focusKey = null;
     const before = same ? measureRows() : null;
     S.rows = [];
@@ -911,10 +914,18 @@ pub fn html(keybindings_json: &str) -> String {
     list.querySelectorAll('[data-done-group]').forEach(function(b) {
       b.addEventListener('click', function() { doneAll(Number(b.dataset.doneGroup)); });
     });
-    const focused = list.querySelector('.row.focused');
-    if (focused) focused.scrollIntoView({ block: 'nearest' });
+    if (follow) showFocused();
     glide(before);
     renderSelbar();
+  }
+
+  function inView(el) {
+    const r = el.getBoundingClientRect(), box = list.getBoundingClientRect();
+    return r.top >= box.top && r.bottom <= box.bottom;
+  }
+  function showFocused() {
+    const el = list.querySelector('.row.focused[data-i]');
+    if (el) el.scrollIntoView({ block: 'nearest' });
   }
 
   // Where each row sat before a redraw, by identity.
@@ -978,12 +989,17 @@ pub fn html(keybindings_json: &str) -> String {
     const k = key(r.thread);
     if (S.selected.has(k)) S.selected.delete(k); else S.selected.add(k);
     render();
+    showFocused();
   }
   function moveFocus(step) {
     if (!S.rows.length) return;
     S.selectionLost = false;
     S.focus = Math.max(0, Math.min(S.rows.length - 1, S.focus + step));
-    render();
+    // Only the mark moves: a held arrow key redraws nothing.
+    const old = list.querySelector('.row.focused[data-i]'), el = list.querySelector('.row[data-i="' + S.focus + '"]');
+    if (old) old.classList.remove('focused');
+    if (el) el.classList.add('focused');
+    showFocused();
     const r = S.rows[S.focus];
     if (!r || !r.thread) return;
     if (S.fullscreen) openThread(r.thread.account, r.thread.thread, false, step > 0 ? 'next' : 'prev');
@@ -996,6 +1012,7 @@ pub fn html(keybindings_json: &str) -> String {
     if (r.group) {
       if (S.expanded.has(r.group.addr)) S.expanded.delete(r.group.addr); else S.expanded.add(r.group.addr);
       render();
+      showFocused();
     } else if (r.thread) {
       openThread(r.thread.account, r.thread.thread, false);
       detail.focus({ preventScroll: true });
@@ -1048,6 +1065,7 @@ pub fn html(keybindings_json: &str) -> String {
     const k = acc + '\u0000' + thread;
     S.fromNotes = !!fromNotes;
     if (S.thread && S.thread.messages && key(S.thread) === k) { panel.classList.add('detail'); return; }
+    S._pendingReply = null;
     leaveComposer();
     const hit = threads.get(k);
     S.thread = hit ? Object.assign({}, hit) : { account: acc, thread: thread, loading: true };
@@ -1079,7 +1097,7 @@ pub fn html(keybindings_json: &str) -> String {
     detail._pending = true;
   }
   function closeThread(keepFocus) {
-    leaveComposer(); S.thread = null;
+    leaveComposer(); S.thread = null; S._pendingReply = null;
     panel.classList.remove('detail');
     detail.innerHTML = '';
     detail._k = null;
@@ -1549,6 +1567,12 @@ pub fn html(keybindings_json: &str) -> String {
     if (S.composer && S.composer.thread === fresh.thread && !$('composer')) renderComposer();
   }
 
+  // The summaries still being written of `item`, in whichever workspaces.
+  function summaries(item) {
+    return [S].concat(Array.from(spaces.values())).map(function(space) { return space.tsum; }).filter(function(s) {
+      return s && s.account === item.account && s.thread === item.thread && s.phase === 'writing';
+    });
+  }
   // AI-2: the open conversation's summary, streamed in under its toolbar.
   // It stays with its conversation when the user looks elsewhere.
   function renderSummary() {
@@ -1976,6 +2000,10 @@ pub fn html(keybindings_json: &str) -> String {
   function compose(fields) {
     openComposer(Object.assign({ key: newKey(), account: defaultAccount(), mode: 'new', thread: null, message: null, to: '', cc: '', bcc: '', subject: '', body: '', attachments: [] }, fields || {}));
   }
+  // The bare addresses in a recipient field, lowercased.
+  function addresses(field) {
+    return (field || '').toLowerCase().split(/[,;]/).map(function(s) { return (/<([^>]*)>/.exec(s) || [0, s])[1].trim(); }).filter(Boolean);
+  }
   function reply(mode) {
     const t = S.thread;
     if (!t || !t.messages || !t.messages.length) return;
@@ -1994,7 +2022,13 @@ pub fn html(keybindings_json: &str) -> String {
         d.cc = theirs.to.concat(theirs.cc).map(function(a) { return a.addr; }).filter(function(a) { if (isMine(t.account, a) || seen.has(a)) return false; seen.add(a); return true; }).join(', ');
       }
     }
-    if (t.draft && mode !== 'forward' && t.draft.key === d.key) Object.assign(d, t.draft, { mode: mode === 'all' ? 'all' : t.draft.mode, from: t.draft.from || t.reply_from });
+    if (t.draft && mode !== 'forward' && t.draft.key === d.key) {
+      const everyone = mode === 'all' && t.draft.mode !== 'all' ? addresses(d.to).concat(addresses(d.cc)) : [];
+      Object.assign(d, t.draft, { mode: mode === 'all' ? 'all' : t.draft.mode, from: t.draft.from || t.reply_from });
+      // Started as a reply to one, it now goes to all: who it lacks joins it.
+      const has = new Set(addresses([d.to, d.cc, d.bcc].join(',')));
+      d.cc = [d.cc].concat(everyone.filter(function(a) { return !has.has(a); })).filter(Boolean).join(', ');
+    }
     openComposer(d);
   }
   function openComposer(d) {
@@ -2016,6 +2050,7 @@ pub fn html(keybindings_json: &str) -> String {
     if (!d.thread) { S.thread = null; panel.classList.add('detail'); detail.innerHTML = ''; detail._k = null; detail.dataset.enter = ''; markOpen(null); }
     renderComposer();
   }
+  function remindText(d) { return d._remind ? 'Remind: ' + esc(d._remindLabel) : 'Remind me'; }
   function renderComposer() {
     const d = S.composer;
     if (!d) return;
@@ -2066,7 +2101,7 @@ pub fn html(keybindings_json: &str) -> String {
         '<div class="error" id="c-error">' + esc(S.composerError) + '</div>') +
       '<div class="actions"><button class="btn primary" type="button" id="c-send"' + sendDisabled + '>Send<span class="kbd">⌘↩</span></button>' +
       '<button class="btn" type="button" id="c-later"' + sendDisabled + '>Send later</button>' +
-      '<button class="btn' + (d._remind ? ' set' : '') + '" type="button" id="c-remind">' + (d._remind ? 'Remind: ' + esc(d._remindLabel) : 'Remind me') + '</button>' +
+      '<button class="btn' + (d._remind ? ' set' : '') + '" type="button" id="c-remind">' + remindText(d) + '</button>' +
       (canWrite(d) && !w ? '<button class="btn write' + (intro ? ' intro' : '') + '" type="button" id="c-write" title="Draft the reply, or refine what you wrote, from this conversation">✦ <span class="label">' + writeLabel(d) + '</span><span class="kbd">⌘J</span></button>' : '') +
       '<span class="spacer"></span>' +
       '<button class="icon-btn" type="button" id="c-attach" title="Attach files" aria-label="Attach files">' + I.clip + '</button>' +
@@ -2084,10 +2119,25 @@ pub fn html(keybindings_json: &str) -> String {
     $('c-later').addEventListener('click', function(e) {
       openPopover(e.currentTarget, 'Send later', laterOptions(), function(o) { send(o.at); }, true);
     });
-    $('c-remind').addEventListener('click', function(e) {
-      openPopover(e.currentTarget, 'Remind me if no reply', remindOptions(), function(o) {
+    // Where the text was being typed, to go on there once a choice is made.
+    let caret = null;
+    const remind = $('c-remind');
+    remind.addEventListener('mousedown', function() {
+      const sel = getSelection();
+      caret = body && document.activeElement === body && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+    });
+    remind.addEventListener('click', function() {
+      openPopover(remind, 'Remind me if no reply', remindOptions(), function(o) {
         // `remind_after` follows: reopened, this copy keeps the new choice.
-        d._remind = d.remind_after = o.after; d._remindLabel = remindLabel(o.after); saveDraft(); renderComposer();
+        d._remind = d.remind_after = o.after; d._remindLabel = remindLabel(o.after); saveDraft();
+        const button = $('c-remind');
+        if (S.composer !== d || !button) return;
+        button.classList.toggle('set', !!d._remind);
+        button.innerHTML = remindText(d);
+        if (!caret || !body.isConnected) return;
+        body.focus({ preventScroll: true });
+        const sel = getSelection();
+        sel.removeAllRanges(); sel.addRange(caret);
       });
     });
     $('c-attach').addEventListener('click', function() { ipc({ type: 'pick_files', key: d.key }); });
@@ -2097,9 +2147,18 @@ pub fn html(keybindings_json: &str) -> String {
       if (rm) { d.attachments.splice(Number(rm.dataset.rm), 1); filesChanged(d, S.ws); }
     });
     const box = $('composer');
-    box.addEventListener('dragover', function(e) { e.preventDefault(); box.classList.add('dragging'); });
+    // Text dragged into a field or within the message is the field's to place.
+    const placesText = function(e) {
+      return !Array.from(e.dataTransfer.types).includes('Files') && !!e.target.closest('input, [contenteditable]');
+    };
+    box.addEventListener('dragover', function(e) {
+      if (placesText(e)) return;
+      e.preventDefault();
+      box.classList.toggle('dragging', Array.from(e.dataTransfer.types).includes('Files'));
+    });
     box.addEventListener('dragleave', function() { box.classList.remove('dragging'); });
     box.addEventListener('drop', function(e) {
+      if (placesText(e)) return;
       e.preventDefault(); box.classList.remove('dragging');
       // The read can finish after the composer is left or the workspace
       // switched: the file is kept under the one it was dropped in.
@@ -3034,7 +3093,9 @@ pub fn html(keybindings_json: &str) -> String {
     mailto: function(href) {
       const [address, query] = href.slice(7).split('?');
       const fields = new URLSearchParams((query || '').replace(/\+/g, '%2B'));
-      compose({ to: decodeURIComponent(address), subject: fields.get('subject') || '' });
+      const to = [decodeURIComponent(address), fields.get('to')].filter(Boolean).join(', ');
+      compose({ to: to, cc: fields.get('cc') || '', bcc: fields.get('bcc') || '', subject: fields.get('subject') || '',
+        body: esc(fields.get('body')).replace(/\r\n|\r|\n/g, '<br>') });
     },
     preview: function(d) {
       if (d.data && PV.m) PV.cache.set(d.message + ':' + d.index, d.data);
@@ -3123,17 +3184,14 @@ pub fn html(keybindings_json: &str) -> String {
     },
     // The summary of conversation `item` so far (AI-2).
     summaryStream: function(data) {
-      const s = S.tsum;
-      if (!s || s.account !== data.item.account || s.thread !== data.item.thread || s.phase !== 'writing') return;
-      s.text = data.text;
-      if (data.done) s.phase = 'done';
+      summaries(data.item).forEach(function(s) {
+        s.text = data.text;
+        if (data.done) s.phase = 'done';
+      });
       renderSummary();
     },
     summaryFailed: function(data) {
-      const s = S.tsum;
-      if (!s || s.account !== data.item.account || s.thread !== data.item.thread || s.phase !== 'writing') return;
-      s.phase = 'error';
-      s.error = data.message;
+      summaries(data.item).forEach(function(s) { s.phase = 'error'; s.error = data.message; });
       renderSummary();
     },
     draftFailed: function(data) {
@@ -3145,15 +3203,20 @@ pub fn html(keybindings_json: &str) -> String {
     },
     show: function(data) { S.mode = 'show'; S.showTitle = data.title; S.showGroups = [{ title: data.title, items: data.items }]; S.showEmpty = ''; S.briefing = null; S.focus = 0; closeThread(true); render(); },
     brief: function(data) {
-      if (data.ws !== S.ws) return;
-      S.mode = 'show'; S.showTitle = 'Daily brief'; S.showGroups = data.groups; S.showEmpty = 'Your inbox is empty.'; S.briefing = null; S.focus = 0;
+      const space = data.ws === S.ws ? S : spaces.get(data.ws);
+      if (!space) return;
+      Object.assign(space, { mode: 'show', showTitle: 'Daily brief', showGroups: data.groups, showEmpty: 'Your inbox is empty.', briefing: null, focus: 0 });
+      // Another workspace's: it shows when the user is back there.
+      if (space !== S) return;
       closeThread(true);
       pruneGone();
       render();
     },
     briefFailed: function(data) {
-      if (data.ws !== S.ws || !S.briefing || S.briefing.phase !== 'writing') return;
-      S.briefing = { phase: 'error', error: data.message };
+      const space = data.ws === S.ws ? S : spaces.get(data.ws);
+      if (!space || !space.briefing || space.briefing.phase !== 'writing') return;
+      space.briefing = { phase: 'error', error: data.message };
+      if (space !== S) return;
       if (S.mode === 'show') render();
       else showUndo(data.message, null, 5000);
     },

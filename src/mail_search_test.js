@@ -394,6 +394,75 @@ function checkSelection(html) {
   assert.equal(count(composer), '0 selected');
 }
 
+function checkReplies(html) {
+  const message = (id, from) => ({ id, date: 1, subject: 'Plan', from: { addr: from }, to: [{ addr: 'me@example.com' }, { addr: 'bo@x' }],
+    cc: [{ addr: 'cy@x' }], text: 'Hi', seen: true, body_loaded: true });
+  function page() {
+    const p = boot(html);
+    p.mail.setup({ ws: 'work', ai: true, accounts: [identity('acc', 'me@example.com')] });
+    p.mail.inbox({ view: { new_senders: [], important: ['t1', 't2'].map(id => ({ account: 'acc', thread: id, from_addr: 'ann@x', subject: id, key: 1 })), other: [] }, drafts: [] });
+    p.list.focus();
+    return p;
+  }
+  const opened = (p, id, draft) => p.mail.thread({ account: 'acc', thread: id, messages: [message(1, 'ann@x')], reply_from: 'me@example.com', draft });
+  const saved = p => p.messages.filter(m => m.type === 'save_draft').pop().draft;
+  // A reply to one person already begun, then Reply all: everyone is on it.
+  for (const [draft, cc] of [
+    [{ mode: 'reply', to: 'ann@x', cc: '' }, 'bo@x, cy@x'],
+    [{ mode: 'reply', to: 'Ann <ANN@x>', cc: 'Bo <bo@x>, new@x' }, 'Bo <bo@x>, new@x, cy@x'],
+    [{ mode: 'reply', to: 'ann@x', cc: '', bcc: 'cy@x' }, 'bo@x'],
+    // Taken out of a reply to all on purpose: still out.
+    [{ mode: 'all', to: 'ann@x', cc: 'bo@x' }, 'bo@x'],
+  ]) {
+    const p = page();
+    p.mail.open('acc', 't1', false);
+    opened(p, 't1', { key: 'reply:acc:t1', account: 'acc', thread: 't1', thread_account: 'acc', message: 1, subject: 'Re: Plan', body: 'Begun', bcc: '', attachments: [], ...draft });
+    p.mail.key({ key: 'Escape' });
+    p.keydown({ key: 'a' });
+    const body = p.nodes.get('c-subject');
+    assert.ok(body, 'the composer is open');
+    body.fire('input');
+    assert.equal(saved(p).cc, cc);
+    assert.equal(saved(p).to, draft.to);
+    assert.equal(saved(p).body, 'Begun');
+  }
+
+  // Reply pressed while one conversation loads does not open on the next.
+  const p = page();
+  p.keydown({ key: 'r' });
+  p.mail.open('acc', 't2', false);
+  opened(p, 't2');
+  assert.ok(!p.nodes.get('c-send'), 'no reply opens on another conversation');
+  // On the one it was pressed for, it does.
+  const q = page();
+  q.keydown({ key: 'r' });
+  opened(q, 't1');
+  assert.ok(q.nodes.get('c-send'));
+
+  // A brief that ends while another workspace shows is there on the way back.
+  const go = (p, ws) => p.mail.setup({ ws, ai: true, accounts: [identity('acc', 'me@example.com')] });
+  for (const end of ['fail', 'done']) {
+    const b = page();
+    b.nodes.get('brief-btn').fire('click');
+    assert.match(b.list.innerHTML, /Sorting your inbox/);
+    go(b, 'other');
+    if (end === 'fail') b.mail.briefFailed({ ws: 'work', message: 'No answer' });
+    else b.mail.brief({ ws: 'work', groups: [{ title: 'Today', items: [{ account: 'acc', thread: 't1', from_addr: 'ann@x', subject: 'Sorted', key: 1 }] }] });
+    assert.doesNotMatch(b.list.innerHTML, /No answer|Sorted/);
+    go(b, 'work');
+    assert.doesNotMatch(b.list.innerHTML, /Sorting your inbox/);
+    assert.match(b.list.innerHTML, end === 'fail' ? /No answer/ : /Sorted/);
+  }
+
+  const m = page();
+  m.mail.mailto('mailto:a@x?cc=b@x&bcc=c@x&subject=S&body=one%0D%0Atwo%20%3Cb%3E');
+  assert.match(m.nodes.get('detail-pane').innerHTML, /value="b@x"/);
+  assert.match(m.nodes.get('detail-pane').innerHTML, /value="c@x"/);
+  assert.match(m.nodes.get('detail-pane').innerHTML, /one<br>two &lt;b&gt;/);
+  m.mail.mailto('mailto:a@x');
+  assert.doesNotMatch(m.nodes.get('detail-pane').innerHTML, /null|undefined/);
+}
+
 function checkSearchRefresh(html) {
   const { mail, messages, timers, search, list, keydown, nodes } = boot(html);
   const flush = () => { for (const [id, fn] of timers) { timers.delete(id); fn(); } };
@@ -476,6 +545,7 @@ function checkSearchRefresh(html) {
 
 function checkSearch(html) {
   checkSelection(html);
+  checkReplies(html);
   checkSearchRefresh(html);
   const page = boot(html);
   const { nodes, messages, timers, mail, search, list, searchReply } = page;
@@ -731,7 +801,7 @@ function checkSearch(html) {
   assert.deepEqual(back.draft.attachments, [shot]);
   assert.ok(third.nodes.get('panel').classList.contains('detail'));
   // A file still reading when Discard is pressed: it does not bring the draft back.
-  third.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
+  third.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { types: ['Files'], files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
   third.nodes.get('c-discard').fire('click');
   const afterDiscard = third.messages.length;
   for (const [id, fn] of third.timers) { third.timers.delete(id); fn(); }
@@ -769,7 +839,7 @@ function checkSearch(html) {
   assert.equal(bodyBeforeRefresh.innerHTML, 'Latest <i>typing</i>');
   // A file still reading when the reply is closed and opened again: it joins
   // the copy now open, and the words typed there are the ones kept.
-  fourth.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
+  fourth.nodes.get('composer').listeners.get('drop')[0]({ preventDefault() {}, dataTransfer: { types: ['Files'], files: [{ name: 'late.pdf', type: 'application/pdf' }] } });
   escape();
   fourth.mail.key({ key: 'r' });
   write('Reply first, then more');
