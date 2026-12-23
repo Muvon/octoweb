@@ -249,6 +249,10 @@ pub fn inject_from_webview(webview_ptr: usize) {
 		);
 		ORIG_OPEN_PANEL.store(orig.map_or(0, |imp| imp as usize), std::sync::atomic::Ordering::SeqCst);
 
+		// WebKit records which methods a delegate has when it is set, and wry set
+		// this view's before the class gained these.
+		let _: () = msg_send![wv, setUIDelegate: delegate];
+
 		tracing::debug!("JS dialog delegate methods injected");
 		DONE.store(true, std::sync::atomic::Ordering::SeqCst);
 	}

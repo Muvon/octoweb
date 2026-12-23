@@ -87,6 +87,10 @@ pub fn inject_from_webview(webview_ptr: usize) {
 			types.as_ptr(),
 		);
 
+		// WebKit records which methods a delegate has when it is set, and wry set
+		// this view's before the class gained these.
+		let _: () = msg_send![wv, setNavigationDelegate: delegate];
+
 		tracing::debug!("Nav-error methods injected");
 		DONE.store(true, std::sync::atomic::Ordering::SeqCst);
 	}
