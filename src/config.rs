@@ -448,35 +448,96 @@ struct LegacyAcpHistory {
 }
 
 pub fn save_acp_history(history: &AcpHistory) {
-	let path = acp_history_path();
+	write_acp_history(&acp_history_path(), history);
+}
+
+fn write_acp_history(path: &Path, history: &impl Serialize) {
 	if let Some(parent) = path.parent() {
 		let _ = fs::create_dir_all(parent);
 	}
-	let tmp = path.with_extension("json.tmp");
 	match serde_json::to_string(history) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&tmp, &s) {
-				tracing::warn!(error = %e, "Failed to write ACP history tmp");
-				return;
-			}
-			if let Err(e) = fs::rename(&tmp, &path) {
-				tracing::warn!(error = %e, "Failed to rename ACP history tmp");
+			if let Err(e) = write_atomic(path, &s) {
+				tracing::warn!(error = %e, "Failed to write ACP history");
 			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize ACP history"),
 	}
 }
 
+/// `AcpHistory` with the chats left as the JSON they are. The file runs to tens
+/// of megabytes and a save changes one part of it, so the rest is copied over
+/// rather than parsed and written anew.
+#[derive(Serialize, Deserialize, Default)]
+struct RawAcpHistory {
+	workspaces: std::collections::HashMap<String, RawWorkspaceAcp>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawWorkspaceAcp {
+	sessions: Box<serde_json::value::RawValue>,
+	#[serde(default)]
+	active_id: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	closed: Option<Box<serde_json::value::RawValue>>,
+}
+
+/// What to replace in one workspace's part of the history; `None` stays.
+#[derive(Default)]
+pub struct AcpHistoryUpdate {
+	/// The open chats, with the id of the one in front.
+	pub sessions: Option<(Vec<AcpSessionSnapshot>, u64)>,
+	pub closed: Option<Vec<AcpSessionSnapshot>>,
+}
+
+pub fn update_acp_history(workspace_id: &str, update: AcpHistoryUpdate) {
+	if let Err(e) = update_acp_history_at(&acp_history_path(), workspace_id, update) {
+		tracing::warn!(error = %e, "Failed to update ACP history");
+	}
+}
+
+fn update_acp_history_at(path: &Path, workspace_id: &str, update: AcpHistoryUpdate) -> serde_json::Result<()> {
+	let raw = fs::read_to_string(path).unwrap_or_default();
+	let mut history: RawAcpHistory = match serde_json::from_str(&raw) {
+		Ok(history) => history,
+		// No file yet, or the shape from before workspaces.
+		Err(_) => serde_json::from_str(&serde_json::to_string(&parse_acp_history(&raw).unwrap_or_default())?)?,
+	};
+	let slot = match history.workspaces.entry(workspace_id.to_string()) {
+		std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+		std::collections::hash_map::Entry::Vacant(slot) => slot.insert(RawWorkspaceAcp {
+			sessions: serde_json::value::to_raw_value(&[(); 0])?,
+			active_id: 0,
+			closed: None,
+		}),
+	};
+	if let Some((sessions, active_id)) = update.sessions {
+		slot.sessions = serde_json::value::to_raw_value(&sessions)?;
+		slot.active_id = active_id;
+	}
+	if let Some(closed) = update.closed {
+		slot.closed = if closed.is_empty() {
+			None
+		} else {
+			Some(serde_json::value::to_raw_value(&closed)?)
+		};
+	}
+	write_acp_history(path, &history);
+	Ok(())
+}
+
 pub fn load_acp_history() -> Option<AcpHistory> {
-	let path = acp_history_path();
-	let raw = fs::read_to_string(&path).ok()?;
-	let mut history = match serde_json::from_str::<AcpHistory>(&raw) {
+	parse_acp_history(&fs::read_to_string(acp_history_path()).ok()?)
+}
+
+fn parse_acp_history(raw: &str) -> Option<AcpHistory> {
+	let mut history = match serde_json::from_str::<AcpHistory>(raw) {
 		Ok(h) => h,
 		// Migration: old flat `{sessions, active_id}` shape has no `workspaces`
 		// key and fails the parse above — wrap it under the "default" workspace.
 		// Only migrates in memory; rewritten in the new shape on next save.
 		Err(_) => {
-			let legacy: LegacyAcpHistory = serde_json::from_str(&raw).ok()?;
+			let legacy: LegacyAcpHistory = serde_json::from_str(raw).ok()?;
 			let mut workspaces = std::collections::HashMap::new();
 			workspaces.insert(
 				"default".to_string(),
@@ -1224,6 +1285,57 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_history_update_touches_only_its_part() {
+		let dir = std::env::temp_dir().join(format!("octoweb-acp-update-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("acp_history.json");
+		let chat = |id: u64, title: &str| AcpSessionSnapshot {
+			id,
+			title: title.into(),
+			tag: "octoweb".into(),
+			acp_session_id: None,
+			messages: vec![AcpMessage {
+				role: "user".into(),
+				text: format!("hello from {title}"),
+				..Default::default()
+			}],
+			usage: None,
+			closed_at: 0,
+		};
+		let load = || parse_acp_history(&fs::read_to_string(&path).unwrap()).unwrap();
+		let titles = |chats: &[AcpSessionSnapshot]| chats.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
+		let sessions = |chats, active| AcpHistoryUpdate {
+			sessions: Some((chats, active)),
+			closed: None,
+		};
+		let closed = |chats| AcpHistoryUpdate {
+			sessions: None,
+			closed: Some(chats),
+		};
+
+		// No file yet, and a closed stack saved before any chat.
+		update_acp_history_at(&path, "a", closed(vec![chat(9, "old")])).unwrap();
+		update_acp_history_at(&path, "a", sessions(vec![chat(1, "one"), chat(2, "two")], 2)).unwrap();
+		update_acp_history_at(&path, "b", sessions(vec![chat(3, "three")], 3)).unwrap();
+		update_acp_history_at(&path, "a", sessions(vec![chat(1, "renamed")], 1)).unwrap();
+		let history = load();
+		let (a, b) = (&history.workspaces["a"], &history.workspaces["b"]);
+		assert_eq!((titles(&a.sessions), a.active_id), (vec!["renamed".to_string()], 1));
+		assert_eq!(titles(&a.closed), ["old"]);
+		assert_eq!(titles(&b.sessions), ["three"]);
+		assert_eq!(b.sessions[0].messages[0].text, "hello from three");
+		update_acp_history_at(&path, "a", closed(vec![])).unwrap();
+		assert!(load().workspaces["a"].closed.is_empty());
+
+		// The shape from before workspaces keeps its chats as the default one's.
+		let legacy = serde_json::json!({ "sessions": [chat(4, "legacy")], "active_id": 4 });
+		fs::write(&path, legacy.to_string()).unwrap();
+		update_acp_history_at(&path, "b", sessions(vec![], 0)).unwrap();
+		assert_eq!(titles(&load().workspaces["default"].sessions), ["legacy"]);
+		fs::remove_dir_all(&dir).unwrap();
+	}
 
 	#[test]
 	fn an_invalid_config_is_kept_beside_the_defaults() {

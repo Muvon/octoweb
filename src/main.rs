@@ -15049,10 +15049,13 @@ fn upsert_a2ui_msg(s: &mut AcpSession, file_id: &str, body: serde_json::Value, m
 	}
 }
 
-/// Serializes concurrent `persist_acp_history` calls (one workspace's turn
-/// finishing right as another's starts, e.g. just after a workspace switch)
-/// so their read-modify-write of the shared `acp_history.json` can't race
-/// and silently drop one workspace's update.
+/// Chat history changes waiting to be written, per workspace. A turn saves
+/// several times in a row and the file is large: changes that arrive while a
+/// write runs go out together in the next one.
+static ACP_HISTORY_PENDING: Mutex<Vec<(String, config::AcpHistoryUpdate)>> = Mutex::new(Vec::new());
+
+/// Held while `acp_history.json` is read and written back, so one workspace's
+/// save cannot drop another's.
 static ACP_HISTORY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Snapshot every ACP session into `AcpHistory` and dispatch the JSON write
@@ -15060,44 +15063,55 @@ static ACP_HISTORY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// errors are logged but never block the event loop. Caps each session's
 /// message log at `max_msgs` (oldest dropped first).
 fn persist_acp_history(workspace_id: &str, sessions: &[AcpSession], active_id: u64, max_msgs: usize) {
-	let workspace_id = workspace_id.to_string();
-	let snap_sessions: Vec<config::AcpSessionSnapshot> = sessions.iter().map(|s| s.snapshot(max_msgs)).collect();
-	// Read-modify-write: other workspaces' slots must survive this save,
-	// not just the one that changed. Locked so two concurrent calls (e.g.
-	// outgoing and incoming workspace both persisting right after a switch)
-	// can't race and drop each other's update.
-	std::thread::spawn(move || {
-		let _guard = ACP_HISTORY_WRITE_LOCK.lock().unwrap();
-		let mut history = config::load_acp_history().unwrap_or_default();
-		// The closed stack has its own writer (`persist_acp_closed`); carry it over.
-		let closed = history
-			.workspaces
-			.remove(&workspace_id)
-			.map(|w| w.closed)
-			.unwrap_or_default();
-		history.workspaces.insert(
-			workspace_id,
-			config::WorkspaceAcpHistory {
-				sessions: snap_sessions,
-				active_id,
-				closed,
-			},
-		);
-		config::save_acp_history(&history);
-	});
+	let sessions = sessions.iter().map(|s| s.snapshot(max_msgs)).collect();
+	queue_acp_history(
+		workspace_id,
+		config::AcpHistoryUpdate {
+			sessions: Some((sessions, active_id)),
+			closed: None,
+		},
+	);
 }
 
 /// Write one workspace's closed-chat stack (⌘⇧T), leaving its live sessions as
-/// they are on disk. Same lock and read-modify-write as `persist_acp_history`.
+/// they are on disk.
 fn persist_acp_closed(workspace_id: &str, closed: &[config::AcpSessionSnapshot]) {
-	let workspace_id = workspace_id.to_string();
-	let closed = closed.to_vec();
-	std::thread::spawn(move || {
+	queue_acp_history(
+		workspace_id,
+		config::AcpHistoryUpdate {
+			sessions: None,
+			closed: Some(closed.to_vec()),
+		},
+	);
+}
+
+fn queue_acp_history(workspace_id: &str, update: config::AcpHistoryUpdate) {
+	merge_acp_history_update(&mut ACP_HISTORY_PENDING.lock().unwrap(), workspace_id, update);
+	std::thread::spawn(|| {
 		let _guard = ACP_HISTORY_WRITE_LOCK.lock().unwrap();
-		let mut history = config::load_acp_history().unwrap_or_default();
-		history.workspaces.entry(workspace_id).or_default().closed = closed;
-		config::save_acp_history(&history);
+		// Empty when an earlier thread already took this change along.
+		let pending = std::mem::take(&mut *ACP_HISTORY_PENDING.lock().unwrap());
+		for (workspace_id, update) in pending {
+			config::update_acp_history(&workspace_id, update);
+		}
 	});
+}
+
+fn merge_acp_history_update(
+	pending: &mut Vec<(String, config::AcpHistoryUpdate)>,
+	workspace_id: &str,
+	update: config::AcpHistoryUpdate,
+) {
+	let Some((_, waiting)) = pending.iter_mut().find(|(id, _)| id == workspace_id) else {
+		pending.push((workspace_id.to_string(), update));
+		return;
+	};
+	if update.sessions.is_some() {
+		waiting.sessions = update.sessions;
+	}
+	if update.closed.is_some() {
+		waiting.closed = update.closed;
+	}
 }
 
 /// Save session state and exit the event loop.
@@ -15151,9 +15165,15 @@ fn save_and_exit(
 			(ws.id.clone(), snapshot)
 		})
 		.collect();
-	config::save_acp_history(&config::AcpHistory {
-		workspaces: acp_workspaces,
-	});
+	{
+		// After any write still running, and instead of the ones waiting: this
+		// has everything, and a late one would bring an older state back.
+		let _guard = ACP_HISTORY_WRITE_LOCK.lock().unwrap();
+		ACP_HISTORY_PENDING.lock().unwrap().clear();
+		config::save_acp_history(&config::AcpHistory {
+			workspaces: acp_workspaces,
+		});
+	}
 	// Stop the octomind server before exiting. ControlFlow::Exit ends the
 	// process via std::process::exit — destructors never run, so the server
 	// would outlive us as an orphan. SIGTERM lets octomind save its sessions
@@ -16081,6 +16101,27 @@ mod persistence_and_paging_tests {
 	}
 
 	#[test]
+	fn waiting_history_updates_merge_per_workspace() {
+		let sessions = |active| config::AcpHistoryUpdate {
+			sessions: Some((Vec::new(), active)),
+			closed: None,
+		};
+		let closed = config::AcpHistoryUpdate {
+			sessions: None,
+			closed: Some(Vec::new()),
+		};
+		let mut pending = Vec::new();
+		merge_acp_history_update(&mut pending, "a", sessions(1));
+		merge_acp_history_update(&mut pending, "b", sessions(5));
+		merge_acp_history_update(&mut pending, "a", closed);
+		merge_acp_history_update(&mut pending, "a", sessions(2));
+		assert_eq!(pending.len(), 2);
+		let a = &pending[0].1;
+		assert_eq!(a.sessions.as_ref().map(|s| s.1), Some(2), "the latest wins");
+		assert!(a.closed.is_some(), "and the other part is kept");
+	}
+
+	#[test]
 	fn the_learning_prompt_never_mentions_private_tabs() {
 		let mut tabs = browser::TabManager::new(10);
 		tabs.open("https://open.example/".into());
@@ -16732,6 +16773,18 @@ mod chrome_js_syntax_tests {
 	fn every_chrome_surface_script_parses() {
 		for (name, html) in chrome_surfaces() {
 			assert_parses(name, &inline_scripts(&html));
+		}
+	}
+
+	/// Writes each surface to a file, to look at in a browser or a snapshot tool:
+	/// `SURFACE_DIR=/tmp/ui cargo test write_chrome_surfaces -- --ignored`
+	#[test]
+	#[ignore]
+	fn write_chrome_surfaces() {
+		let dir = std::path::PathBuf::from(std::env::var("SURFACE_DIR").expect("SURFACE_DIR names the directory"));
+		let ipc = "<script>window.__sent=[];window.ipc={postMessage:function(m){window.__sent.push(m);}};</script><script>";
+		for (name, html) in chrome_surfaces() {
+			std::fs::write(dir.join(format!("{name}.html")), html.replacen("<script>", ipc, 1)).unwrap();
 		}
 	}
 
