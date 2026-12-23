@@ -144,6 +144,7 @@ as-you-type checks run. Keep these rules:
 Global shortcuts intercepted at the system level via `CGEventTap`:
 - **⌘ combos**: K (overlay), ⇧A (sidebar), ⇧E (inline edit), ⇧I (mail), ⌥I (devtools), R (reload), W (close tab), etc.
 - **Ctrl combos**: P/N (prev/next tab), D/U (scroll), T/B (top/bottom)
+- Keys go by what the keyboard layout types with ⌘ (`Keymap::set_layout`), not by US position; the digit row stays by position
 - Guards: overlay, inline edit, and sidebar visibility atomics prevent conflicts
 - When sidebar is visible, Ctrl+P/N/R/E/U pass through to sidebar JS (prompt history navigation)
 
@@ -212,8 +213,8 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 | `home_page` | `String` | `https://www.google.com` | URL loaded on startup |
 | `search_engine` | `String` | `https://www.google.com/search?q={}` | Search URL (`{}` = query) |
 | `max_history` | `usize` | `1000` | Max browsing history entries |
-| `window_width` | `u32` | `1280` | Initial window width |
-| `window_height` | `u32` | `800` | Initial window height |
+| `window_width` | `u32` | `1280` | Window width until the window is first resized or moved (AppKit keeps the frame after that) |
+| `window_height` | `u32` | `800` | Window height, likewise |
 | `ai_edit_auto_hide` | `bool` | `false` | Auto-hide inline edit modal after submit |
 | `max_prompt_history` | `usize` | `50` | Editor prompt history size |
 | `max_ai_prompt_history` | `usize` | `50` | Sidebar prompt history size |
