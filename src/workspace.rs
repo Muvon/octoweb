@@ -210,7 +210,18 @@ impl WorkspaceManager {
 	/// session-restore fallback in `main.rs`), and make it active.
 	pub fn create(&mut self, name: String, color: String) -> &Workspace {
 		let ws = Workspace::new(new_id(), name, color, Some(random_data_store_id()), self.max_history);
-		ws.tabs.lock().unwrap().open(self.home_page.clone());
+		// History is shared: a restart seeds every workspace with all of it, so
+		// a new one starts with it too.
+		let history = {
+			let mut tabs = self.active().tabs.lock().unwrap();
+			tabs.ensure_contiguous();
+			tabs.history().to_vec()
+		};
+		{
+			let mut tabs = ws.tabs.lock().unwrap();
+			tabs.seed_history(history);
+			tabs.open(self.home_page.clone());
+		}
 		self.workspaces.push(ws);
 		self.active_index = self.workspaces.len() - 1;
 		self.active()
@@ -328,6 +339,19 @@ fn new_id() -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_new_workspace_starts_with_the_shared_history() {
+		let mut wm = WorkspaceManager::new_default(10, "https://home.example".into());
+		wm.active().tabs.lock().unwrap().seed_history(vec![crate::browser::HistoryEntry {
+			title: "Docs".into(),
+			url: "https://docs.example".into(),
+			visited_at: 1,
+			visit_count: 1,
+		}]);
+		let ws = wm.create("Second".into(), "#fff".into());
+		assert!(ws.tabs.lock().unwrap().has_visited_host("docs.example"));
+	}
 
 	#[test]
 	fn switching_restores_each_workspaces_pane() {
