@@ -6,6 +6,11 @@
 pub const INSTALL: &str = r#"window.__octowebMarkdown = window.__octowebMarkdown || function() {
   var SKIP = {SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,SVG:1,NAV:1,HEADER:1,FOOTER:1,ASIDE:1,IFRAME:1,BUTTON:1,FORM:1,INPUT:1,SELECT:1,TEXTAREA:1,CANVAS:1};
   var root = document.querySelector('main, article, [role=main]') || document.body;
+  var INLINE = {A:1,ABBR:1,B:1,BDI:1,BDO:1,BR:1,CITE:1,CODE:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,IMG:1,INS:1,KBD:1,MARK:1,Q:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRONG:1,SUB:1,SUP:1,TIME:1,U:1,VAR:1,WBR:1};
+  // A link around a whole card holds blocks, and is read as one.
+  function flows(el) {
+    return INLINE[el.tagName] && !el.querySelector('address,article,blockquote,div,dl,figure,h1,h2,h3,h4,h5,h6,hr,ol,p,pre,section,table,ul');
+  }
   function inline(node) {
     var out = '';
     node.childNodes.forEach(function(c) {
@@ -33,18 +38,27 @@ pub const INSTALL: &str = r#"window.__octowebMarkdown = window.__octowebMarkdown
       li.childNodes.forEach(function(x) {
         if (x.nodeType === 1 && (x.tagName === 'UL' || x.tagName === 'OL')) nested.push(x);
         else if (x.nodeType === 3) text += x.nodeValue;
-        else if (x.nodeType === 1 && !SKIP[x.tagName]) text += inline(x);
+        else if (x.nodeType === 1 && !SKIP[x.tagName]) text += inline({ childNodes: [x] });
       });
       lines.push('  '.repeat(depth) + (ordered ? i + '. ' : '- ') + text.replace(/\s+/g, ' ').trim());
       nested.forEach(function(n) { list(n, n.tagName === 'OL', depth + 1); });
     });
   }
   function block(node) {
+    // Text and the links and emphasis in it make one paragraph.
+    var flow = [];
+    function flush() {
+      var s = inline({ childNodes: flow }).trim();
+      if (s) lines.push(s, '');
+      flow = [];
+    }
     node.childNodes.forEach(function(c) {
-      if (c.nodeType === 3) { var s = c.nodeValue.trim(); if (s) lines.push(s, ''); return; }
+      if (c.nodeType === 3) { flow.push(c); return; }
       if (c.nodeType !== 1) return;
       var t = c.tagName;
       if (SKIP[t]) return;
+      if (flows(c)) { flow.push(c); return; }
+      flush();
       if (/^H[1-6]$/.test(t)) { lines.push('#'.repeat(+t[1]) + ' ' + inline(c).trim(), ''); return; }
       if (t === 'P') { var p = inline(c).trim(); if (p) lines.push(p, ''); return; }
       if (t === 'PRE') { lines.push('```', c.textContent.replace(/\n$/, ''), '```', ''); return; }
@@ -67,8 +81,54 @@ pub const INSTALL: &str = r#"window.__octowebMarkdown = window.__octowebMarkdown
       }
       block(c);
     });
+    flush();
   }
   block(root);
   var body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   return '# ' + (document.title || location.href) + '\n\n<' + location.href + '>\n\n' + body + '\n';
 };"#;
+
+#[cfg(test)]
+mod tests {
+	/// Just enough of a document to walk.
+	const DOM: &str = r##"
+const el = (tag, props, ...kids) => {
+  const node = Object.assign({ nodeType: 1, tagName: tag, getAttribute: k => (props || {})[k] || null }, props);
+  node.childNodes = kids.map(k => typeof k === 'string' ? { nodeType: 3, nodeValue: k } : k);
+  const all = n => n.childNodes.flatMap(k => k.nodeType === 1 ? [k, ...all(k)] : []);
+  node.querySelectorAll = sel => all(node).filter(n => sel.split(',').includes(n.tagName.toLowerCase()));
+  node.querySelector = sel => node.querySelectorAll(sel)[0] || null;
+  Object.defineProperty(node, 'textContent', { get: () => node.childNodes.map(k => k.nodeValue ?? k.textContent).join('') });
+  return node;
+};
+let root;
+const window = {}, location = { href: 'https://a.test/' };
+const document = { title: 'T', querySelector: () => root };
+const check = (name, want, ...kids) => {
+  root = el('MAIN', {}, ...kids);
+  const got = window.__octowebMarkdown().split('\n\n').slice(2).join('\n\n').trimEnd();
+  if (got !== want) { console.error(name + ': ' + JSON.stringify(got)); process.exitCode = 1; }
+};
+"##;
+
+	const CHECKS: &str = r##"
+const link = (text, ...more) => el('A', { href: 'https://b.test/' }, text, ...more);
+check('link in a list', '- [Docs](https://b.test/)', el('UL', {}, el('LI', {}, link('Docs'))));
+check('bold in a list', '1. **One** two', el('OL', {}, el('LI', {}, el('B', {}, 'One'), ' two')));
+check('sentence with a link', 'Hello [world](https://b.test/), bye', el('DIV', {}, 'Hello ', link('world'), ', bye'));
+check('paragraphs stay apart', 'Before\n\nInside\n\nAfter', el('DIV', {}, 'Before', el('P', {}, 'Inside'), 'After'));
+check('a link around a card', '## Title\n\nText', link('', el('H2', {}, 'Title'), el('P', {}, 'Text')));
+check('code in a sentence', 'Run `ls` now', el('DIV', {}, 'Run ', el('CODE', {}, 'ls'), ' now'));
+check('nothing between blocks', 'A\n\nB', ' ', el('P', {}, 'A'), '\n ', el('P', {}, 'B'), ' ');
+check('an empty page', '');
+"##;
+
+	#[test]
+	fn links_and_sentences_survive_copying_as_markdown() {
+		let source = format!("{DOM}\n{}\n{CHECKS}", super::INSTALL);
+		let Some(out) = crate::a2ui_js::run_node("markdown", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	}
+}
