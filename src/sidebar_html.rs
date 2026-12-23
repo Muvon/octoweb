@@ -3569,6 +3569,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       // Log index the next mounted wrapper should carry; null = live append,
       // which lands at log.length (the index the record is about to get).
       renderIndex: null,
+      // Answers whose height is still to be looked at (collapseTall).
+      toCollapse: [],
       // Where mountMsg inserts. Normally null (= before `thinking`, i.e. at
       // the bottom); set to the topmost mounted message while back-filling.
       insertAnchor: null,
@@ -3626,6 +3628,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     s.insertAnchor = prevAnchor;
     s.renderedFrom = from;
     syncMoreRow(s);
+    // Now, not in a frame: the caller keeps the reading position by the height.
+    collapseTall(s);
   }
 
   function syncMoreRow(s) {
@@ -3723,6 +3727,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     renderRoutinesChip();
     syncSessionMeta(s);
     messagesHost.appendChild(s.container);
+    collapseTall(s);
     refreshTabActiveStates();
     // Restore new session's input state (history is global — no swap needed)
     input.value = s.draft.text;
@@ -4092,8 +4097,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       }
     };
     inp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); commit(true); }
-      else if (e.key === 'Escape') { e.preventDefault(); commit(false); }
+      if (isImeKey(e) || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+      e.preventDefault();
+      commit(e.key === 'Enter');
+      input.focus();
     });
     inp.addEventListener('blur', () => commit(true));
   }
@@ -4420,7 +4427,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   // Capture-phase keydown: intercept arrow/enter/tab/escape when dropdown is visible
   input.addEventListener('keydown', function(e) {
-    if (!cmdVisible) return;
+    if (!cmdVisible || isImeKey(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault(); e.stopPropagation();
       if (cmdActiveIdx < cmdFiltered.length - 1) cmdActiveIdx++;
@@ -4644,6 +4651,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   };
 
   // ── Messages ────────────────────────────────────────────────────────────
+  // `ts`: when a message from the log was written; a live one is from now.
+  function msgTime(ts) { return fmtTime(ts ? new Date(ts) : new Date()); }
   function fmtTime(d) {
     return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
@@ -4679,7 +4688,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     flush();
   }
 
-  function appendMessage(s, role, text) {
+  function appendMessage(s, role, text, ts) {
     if (!s) return;
     const wrap   = document.createElement('div');
     wrap.className = 'msg ' + role;
@@ -4690,7 +4699,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     who.textContent = role === 'user' ? 'You' : role === 'error' ? 'Error' : 'Octopus';
     const time = document.createElement('span');
     time.className = 'msg-time';
-    time.textContent = fmtTime(new Date());
+    time.textContent = msgTime(ts);
     label.appendChild(who);
     label.appendChild(time);
     const bubble = document.createElement('div');
@@ -5093,10 +5102,6 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     schedule: function(o) {
       var d = o.data || {};
       var msg = String(d.message || '');
-      if (active && d.subcommand !== 'error' && d.subcommand !== 'help') {
-        active.routines = routinesFromMessage(msg);
-        renderRoutinesChip();
-      }
       if (d.is_error || d.subcommand === 'error') return toast(msg || 'Schedule command failed', true);
       if (!msg && d.subcommand === 'help') {
         return messageBlock('/schedule [list|add|remove|edit] [id] [when=...] [message=...]', false);
@@ -5574,7 +5579,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (!wrap) return;
     wrap.dataset.raw = rawText;
     // Before the early returns below — a tool-only turn is still a searchable
-    // record, and `startAgentBubble` already stamped the wrap with this index.
+    // record. A card may have been logged since the bubble was mounted.
+    if (!s.replaying && !s.logSuppress) wrap.dataset.logIndex = s.log.length;
     logPush(s, { role: 'agent', text: rawText, ts: Date.now(), tools: details || [], turn_ms: turnMs || 0 });
 
     var cmdObj = tryParseCommandJson(rawText);
@@ -5599,24 +5605,32 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     actions.appendChild(makeCopyBtn(wrap));
     bubble.appendChild(actions);
 
-    requestAnimationFrame(() => {
-      if (bubble.scrollHeight > 240) {
-        bubble.classList.add('collapsed');
-        const btn = document.createElement('button');
-        btn.className = 'msg-show-more';
-        btn.textContent = 'Show more';
-        btn.addEventListener('click', () => {
-          bubble.classList.remove('collapsed');
-          btn.remove();
-        });
-        wrap.appendChild(btn);
-      }
-    });
+    s.toCollapse.push(bubble);
+    if (!s.replaying) requestAnimationFrame(() => collapseTall(s));
+  }
+
+  // Cut the answers mounted since the last call down to size. One in a chat that
+  // is off screen has no height yet and waits until the chat is shown.
+  function collapseTall(s) {
+    if (s.container.parentNode !== messagesHost) return;
+    const tall = s.toCollapse.filter(bubble => bubble.scrollHeight > 240);
+    s.toCollapse = [];
+    for (const bubble of tall) {
+      bubble.classList.add('collapsed');
+      const btn = document.createElement('button');
+      btn.className = 'msg-show-more';
+      btn.textContent = 'Show more';
+      btn.addEventListener('click', () => {
+        bubble.classList.remove('collapsed');
+        btn.remove();
+      });
+      bubble.closest('.msg').appendChild(btn);
+    }
   }
 
   // whoOverride labels a specialist bubble (appendSpecialistMsg); live main
   // agent bubbles omit it and are always labelled Octopus.
-  function startAgentBubble(s, whoOverride) {
+  function startAgentBubble(s, whoOverride, ts) {
     if (!s) return;
     const wrap   = document.createElement('div');
     wrap.className = 'msg agent' + (whoOverride ? ' specialist' : '');
@@ -5627,7 +5641,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     who.textContent = whoOverride || 'Octopus';
     const time = document.createElement('span');
     time.className = 'msg-time';
-    time.textContent = fmtTime(new Date());
+    time.textContent = msgTime(ts);
     label.appendChild(who);
     label.appendChild(time);
     const bubble = document.createElement('div');
@@ -5673,21 +5687,21 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // schedule or webhook payload. Text arrives as "[<source label>] <body>";
   // the bracket tag becomes the sender label (tap-run labels collapse to the
   // bare role, e.g. "doctor:blood").
-  function appendSpecialistMsg(s, text) {
+  function appendSpecialistMsg(s, text, ts) {
     // One record for the whole message, with the role Rust persists. The
     // inner render paths (report card, or a plain agent bubble) would
     // otherwise log nothing, or log it as `agent`.
     const wasSuppressed = s.logSuppress;
     s.logSuppress = true;
     try {
-      appendSpecialistMsgInner(s, text);
+      appendSpecialistMsgInner(s, text, ts);
     } finally {
       s.logSuppress = wasSuppressed;
     }
     logPush(s, { role: 'specialist', text: text, ts: Date.now() });
   }
 
-  function appendSpecialistMsgInner(s, text) {
+  function appendSpecialistMsgInner(s, text, ts) {
     let who = 'Specialist', body = text;
     const m = text.match(/^\[([^\]\n]+)\]\s*/);
     if (m) { who = m[1]; body = text.slice(m[0].length); }
@@ -5703,7 +5717,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       // Tap-run envelope but no handback report body: tap-runs only inject
       // completion reports, so this is a main-agent reply that old builds
       // persisted under the specialist's label. Render it as Octopus.
-      const bubble = startAgentBubble(s);
+      const bubble = startAgentBubble(s, null, ts);
       if (!bubble) return who;
       bubble.innerHTML = renderMd(body);
       finishAgentBubble(s, bubble, body, 0, [], 0);
@@ -5726,7 +5740,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         '<span class="specialist-report-who">' + escapeHtml(who) + '</span>' +
         '<span class="specialist-report-title">report · <span class="specialist-report-status">' + report[3] + '</span></span>' +
         (preview ? '<span class="specialist-report-preview">' + escapeHtml(preview) + '</span>' : '') +
-        '<span class="specialist-report-time">' + escapeHtml(fmtTime(new Date())) + '</span>';
+        '<span class="specialist-report-time">' + escapeHtml(msgTime(ts)) + '</span>';
       const content = document.createElement('div');
       content.className = 'msg-bubble specialist-report-body';
       if (s.tapRunPrompts.has(report[1])) {
@@ -5752,7 +5766,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (s.sid === activeSid) scrollToBottom();
       return who;
     }
-    const bubble = startAgentBubble(s, who);
+    const bubble = startAgentBubble(s, who, ts);
     if (!bubble) return who;
     bubble.innerHTML = renderMd(body);
     finishAgentBubble(s, bubble, body, 0, [], 0);
@@ -6247,7 +6261,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const role = m && m.role;
     const text = (m && typeof m.text === 'string') ? m.text : '';
     if (role === 'user' || role === 'error') {
-      const bubble = appendMessage(s, role, text);
+      const bubble = appendMessage(s, role, text, m.ts);
       for (const name of m.images || []) {
         const img = document.createElement('img');
         img.className = 'chat-img';
@@ -6255,9 +6269,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         bubble.appendChild(img);
       }
     } else if (role === 'specialist') {
-      appendSpecialistMsg(s, text);
+      appendSpecialistMsg(s, text, m.ts);
     } else if (role === 'agent') {
-      const bubble = startAgentBubble(s);
+      const bubble = startAgentBubble(s, null, m.ts);
       if (!bubble) return;
       const cmdObj = tryParseCommandJson(text);
       bubble.innerHTML = cmdObj ? renderCommandOutput(cmdObj) : renderMd(text);
@@ -6995,13 +7009,14 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (!active) return;
     const s = active, d = s.draft;
     const composing = injected === undefined;
-    if (s.submitting || (composing && d.reading)) return;
+    if (composing && (s.submitting || d.reading)) return;
     const revision = d.revision;
-    const text = (composing ? input.value : injected).trim();
+    const typed = composing ? input.value : injected;
+    const text = typed.trim();
     const images = composing ? d.images.slice() : [];
     const docs = composing ? d.docs.slice() : [];
     if (!text && !images.length && !docs.length) return;
-    s.submitting = true;
+    if (composing) s.submitting = true;
     let docPrefix = '';
     try {
       if (docs.length) {
@@ -7021,15 +7036,16 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           }
         }
       }
-      if (sessions.get(s.sid) !== s || (composing && revision !== d.revision)) return;
+      if (sessions.get(s.sid) !== s) return;
       const fullText = docPrefix + text;
 
       // `s` is the session that owned the draft before any extraction await.
       // A session switch cannot redirect the completed prompt.
-      s.submitting = false;
+      if (composing) s.submitting = false;
       if (!s.busy) {
         dispatchPromptForSession(s, fullText, images, docs);
-      } else if (s.msgQueue.length < MAX_QUEUE) {
+      } else if (!composing || s.msgQueue.length < MAX_QUEUE) {
+        // A prompt from the page has no draft to stay in: it always queues.
         s.msgQueue.push({ text: fullText, images, docs });
         if (active === s) {
           renderQueue();
@@ -7038,7 +7054,21 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       } else {
         return; // Not accepted: leave the entire draft where it was.
       }
-      if (composing) {
+      if (composing && revision !== d.revision) {
+        // Typed on while a document was read: only what went out leaves the draft.
+        const rest = d.text.startsWith(typed) ? d.text.slice(typed.length).trimStart() : d.text;
+        d.text = rest;
+        d.images = d.images.filter(f => !images.includes(f));
+        d.docs = d.docs.filter(f => !docs.includes(f));
+        editDraft(d, 'text', rest);
+        editDraft(d, 'files', { images: d.images, docs: d.docs });
+        if (active === s) {
+          input.value = rest;
+          input.style.height = 'auto';
+          input.style.height = Math.min(input.scrollHeight, 120) + 'px';
+          renderImagePreview(); updateSendBtn();
+        }
+      } else if (composing) {
         d.text = ''; d.images = []; d.docs = [];
         editDraft(d, 'clear');
         s.inputSelectionStart = s.inputSelectionEnd = 0;
@@ -7058,7 +7088,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         _ph.setHistory(globalPromptHistory);
       }
     } finally {
-      s.submitting = false;
+      if (composing) s.submitting = false;
     }
   }
 
