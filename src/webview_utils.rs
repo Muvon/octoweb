@@ -255,6 +255,29 @@ pub const SAFARI_PARITY_SCRIPT: &str = r#"
 }());
 "#;
 
+/// Page scroll keys (⌃D / ⌃U / ⌃T / ⌃B), called with `down`, `up`, `top` or
+/// `bottom`. Sites laid out like an app keep the window still and scroll a panel
+/// inside it: the one in the middle of the window moves then.
+pub const PAGE_SCROLL: &str = r#"(function(where) {
+  var root = document.scrollingElement || document.documentElement;
+  function scrolls(el) {
+    return el.scrollHeight > el.clientHeight + 1 && /auto|scroll|overlay/.test(getComputedStyle(el).overflowY);
+  }
+  var fixed = [document.documentElement, document.body].some(function(el) {
+    return el && /hidden|clip/.test(getComputedStyle(el).overflowY);
+  });
+  var target = root;
+  if (fixed || root.scrollHeight <= root.clientHeight + 1) {
+    var el = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+    while (el && el !== root && !scrolls(el)) el = el.parentElement;
+    target = el || root;
+  }
+  var behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  if (where === 'top') target.scrollTo({ top: 0, behavior: behavior });
+  else if (where === 'bottom') target.scrollTo({ top: target.scrollHeight, behavior: behavior });
+  else target.scrollBy({ top: (where === 'up' ? -1 : 1) * target.clientHeight, behavior: behavior });
+})"#;
+
 /// Single JS script injected into every tab page at document-start.
 ///
 /// Merges all five former scripts into one IIFE so JavaScriptCore compiles
@@ -621,6 +644,9 @@ pub const COMBINED_SCRIPT: &str = r#"
     var _idx    = -1;
     var _HL  = 'octoweb-find';
     var _CUR = 'octoweb-find-current';
+    // WebKit's time per match grows with their number: 20 000 take seconds to
+    // draw, 200 000 hang the page. Same number as in find_bar_html.rs.
+    var _MAX_MATCHES = 5000;
 
     // Inject CSS highlight styles once per document.
     var _style = document.createElement('style');
@@ -629,39 +655,22 @@ pub const COMBINED_SCRIPT: &str = r#"
       '::highlight(octoweb-find-current){background-color:rgba(255,150,50,.6);color:inherit}';
     (document.head || document.documentElement).appendChild(_style);
 
-    // Text-node cache — invalidated by MutationObserver on DOM changes.
-    // Walking fresh on every search avoids stale-cache races (SPA hydration,
-    // lazy images, deferred scripts).
-    var _cache = null;
-    var _obs   = false;
-
-    function _attachObs() {
-      if (_obs || !document.body) return;
-      new MutationObserver(function () { _cache = null; })
-        .observe(document.body, { childList: true, subtree: true });
-      _obs = true;
+    function _scrollMotion() {
+      return matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
     }
 
+    // The text a search looks through, collected anew each time: pages change
+    // between searches. What is not displayed is left out, as a match there
+    // would be counted and stepped to without anything to see.
     function _collectNodes() {
       if (!document.body) return [];
       var nodes = [], walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), n;
       // Numeric whatToShow is ~10x faster than a callback-based filter.
       while ((n = walker.nextNode())) {
-        var tag = n.parentElement && n.parentElement.tagName;
-        if (tag !== 'SCRIPT' && tag !== 'STYLE' && tag !== 'NOSCRIPT') nodes.push(n);
+        if (n.parentElement.checkVisibility({ visibilityProperty: true })) nodes.push(n);
       }
       return nodes;
     }
-
-    function _nodes(force) {
-      if (force || !_cache) { _cache = _collectNodes(); _attachObs(); }
-      return _cache;
-    }
-
-    // Deferred observer setup: body may not exist at injection time
-    // (initialization script runs at document-start).
-    if (document.body) { _attachObs(); }
-    else { document.addEventListener('DOMContentLoaded', _attachObs, { once: true }); }
 
     function _clearHL(name) {
       var h = CSS.highlights.get(name);
@@ -686,7 +695,7 @@ pub const COMBINED_SCRIPT: &str = r#"
         CSS.highlights.set(_CUR, new Highlight(r));
         var rect = r.getBoundingClientRect();
         if (rect.top < 0 || rect.bottom > window.innerHeight) {
-          r.startContainer.parentElement?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          r.startContainer.parentElement?.scrollIntoView({ behavior: _scrollMotion(), block: 'center' });
         }
       } else { _clearHL(_CUR); }
     }
@@ -696,18 +705,26 @@ pub const COMBINED_SCRIPT: &str = r#"
       if (!CSS.highlights) { _count(); return; }
       _clearHL(_HL); _clearHL(_CUR);
       if (!query) { _count(); return; }
-      var lower = query.toLowerCase(), qLen = query.length, nodes = _nodes(true);
-      for (var ni = 0; ni < nodes.length; ni++) {
+      var lower = query.toLowerCase(), qLen = query.length, nodes = _collectNodes();
+      for (var ni = 0; ni < nodes.length && _ranges.length < _MAX_MATCHES; ni++) {
         var text = nodes[ni].textContent.toLowerCase(), start = 0, pos;
-        while ((pos = text.indexOf(lower, start)) !== -1) {
+        while (_ranges.length < _MAX_MATCHES && (pos = text.indexOf(lower, start)) !== -1) {
           var r = new Range();
           r.setStart(nodes[ni], pos);
           r.setEnd(nodes[ni], pos + qLen);
           _ranges.push(r);
-          start = pos + 1;
+          start = pos + qLen;
         }
       }
-      if (_ranges.length) { CSS.highlights.set(_HL, new Highlight(..._ranges)); _idx = 0; _hlCur(); }
+      if (_ranges.length) {
+        // Added one by one: a letter on a long page has more matches than a
+        // call can take arguments.
+        var all = new Highlight();
+        _ranges.forEach(function (r) { all.add(r); });
+        CSS.highlights.set(_HL, all);
+        _idx = 0;
+        _hlCur();
+      }
       _count();
     };
 
@@ -767,12 +784,19 @@ pub const COMBINED_SCRIPT: &str = r#"
     var edit = window.__octoweb_edit;
     if (!edit) return;
 
+    // Typed in rather than set, so ⌘Z takes it back and the page's own editor
+    // hears of it: React puts back a value set by script.
     if (edit.type === 'input') {
-      var el = edit.element;
-      el.value = el.value.substring(0, edit.start) + newText + el.value.substring(edit.end);
-      el.selectionStart = el.selectionEnd = edit.start + newText.length;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    } else if (edit.type === 'range') {
+      edit.element.focus();
+      edit.element.setSelectionRange(edit.start, edit.end);
+    } else {
+      var sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(edit.range);
+    }
+    var typed = newText ? document.execCommand('insertText', false, newText) : document.execCommand('delete');
+    // Text of the page itself, which cannot be typed into.
+    if (!typed && edit.type === 'range') {
       edit.range.deleteContents();
       edit.range.insertNode(document.createTextNode(newText));
     }

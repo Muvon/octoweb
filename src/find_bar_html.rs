@@ -180,9 +180,11 @@ pub fn html() -> String {
   document.getElementById('close').addEventListener('click', function() { ipc({ type: 'find_close' }); });
 
   // Called from Rust to update match count display
+  // Where the page's search stops counting (webview_utils.rs).
+  const MAX_MATCHES = 5000;
   window.__setCount = function(current, total) {
     if (total > 0) {
-      count.textContent = current + '/' + total;
+      count.textContent = current + '/' + total + (total === MAX_MATCHES ? '+' : '');
       count.style.color = '';
     } else {
       count.textContent = input.value ? 'No matches' : '';

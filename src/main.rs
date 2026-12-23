@@ -13548,7 +13548,7 @@ fn main() {
                     let _ = sidebar_wv
                         .evaluate_script("window.__scrollMessages && window.__scrollMessages('down')");
                 } else if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                    let _ = wv.evaluate_script("window.scrollBy({top:window.innerHeight,behavior:'smooth'})");
+                    let _ = wv.evaluate_script(&format!("{}('down')", webview_utils::PAGE_SCROLL));
                 }
             }
             Event::UserEvent(AppEvent::ScrollUp) => {
@@ -13556,7 +13556,7 @@ fn main() {
                     let _ = sidebar_wv
                         .evaluate_script("window.__scrollMessages && window.__scrollMessages('up')");
                 } else if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                    let _ = wv.evaluate_script("window.scrollBy({top:-window.innerHeight,behavior:'smooth'})");
+                    let _ = wv.evaluate_script(&format!("{}('up')", webview_utils::PAGE_SCROLL));
                 }
             }
             Event::UserEvent(AppEvent::ScrollTop) => {
@@ -13564,7 +13564,7 @@ fn main() {
                     let _ = sidebar_wv
                         .evaluate_script("window.__scrollMessages && window.__scrollMessages('top')");
                 } else if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                    let _ = wv.evaluate_script("window.scrollTo({top:0,behavior:'smooth'})");
+                    let _ = wv.evaluate_script(&format!("{}('top')", webview_utils::PAGE_SCROLL));
                 }
             }
             Event::UserEvent(AppEvent::ScrollBottom) => {
@@ -13572,7 +13572,7 @@ fn main() {
                     let _ = sidebar_wv
                         .evaluate_script("window.__scrollMessages && window.__scrollMessages('bottom')");
                 } else if let Some(wv) = workspace_manager.active().webviews.get(&active_wv_id) {
-                    let _ = wv.evaluate_script("window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'})");
+                    let _ = wv.evaluate_script(&format!("{}('bottom')", webview_utils::PAGE_SCROLL));
                 }
             }
 
@@ -16795,6 +16795,7 @@ mod chrome_js_syntax_tests {
 		// and the failure surfaces as a confusing MCP error, not a build break.
 		assert_parses("safari_parity_script", crate::webview_utils::SAFARI_PARITY_SCRIPT);
 		assert_parses("combined_script", crate::webview_utils::COMBINED_SCRIPT);
+		assert_parses("page_scroll", &format!("{}('down')", crate::webview_utils::PAGE_SCROLL));
 		assert_parses("subframe_media_script", crate::webview_utils::SUBFRAME_MEDIA_SCRIPT);
 		{
 			use crate::link_hints_js::{script, Mode};
