@@ -346,7 +346,10 @@ pub fn html() -> String {
     items = Array.isArray(data) ? data : [];
     // Page text results come from the host: ask again.
     if (userQuery.startsWith('/')) {
-      render(userQuery);
+      const words = userQuery.slice(1).trim();
+      if (!words) { render(userQuery); return; }
+      keepAt = sel;
+      window.ipc.postMessage(JSON.stringify({ type: 'content_search', q: words }));
       return;
     }
     const q = userQuery.trim().toLowerCase();
@@ -632,11 +635,16 @@ pub fn html() -> String {
   // on its own.
   let contentHits = [];
   let mailHits = [];
+  // Where the selection was when the results were asked for again.
+  let keepAt = 0;
   function showSlashResults() {
     // Mail lands above the pages: a row already moved to stays the one chosen.
-    const chosen = sel > 0 ? filtered[sel] : null;
+    const id = i => [i.kind, i.url, i.account, i.thread].join(' ');
+    const chosen = sel > 0 && filtered[sel] ? id(filtered[sel]) : null;
     filtered = mailHits.concat(contentHits);
-    sel = Math.max(0, filtered.indexOf(chosen));
+    sel = filtered.findIndex(i => id(i) === chosen);
+    // It was just removed: the row now in its place is next.
+    if (sel < 0) sel = Math.max(0, Math.min(keepAt, filtered.length - 1));
     renderItems();
     updateBadge();
   }
@@ -667,7 +675,8 @@ pub fn html() -> String {
     if (raw.charAt(0) === '/') {
       const cq = raw.slice(1).trim();
       if (cq) {
-        contentHits = []; mailHits = [];
+        contentHits = []; mailHits = []; keepAt = 0;
+        sel = 0; renderItems();
         window.ipc.postMessage(JSON.stringify({ type: 'content_search', q: cq }));
       } else {
         filtered = []; sel = 0; renderItems(); updateBadge();
