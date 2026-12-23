@@ -193,7 +193,8 @@ impl Terminals {
 			self.resize(id, cols, rows);
 			return Ok(());
 		}
-		let restored = self.restored.remove(&id).unwrap_or_default();
+		// Kept until the shell runs: one that fails to start loses nothing.
+		let restored = self.restored.get(&id).cloned().unwrap_or_default();
 		let (master, slave) = open_pty(cols, rows)?;
 		// The Command, and with it the parent's copies of the slave, drops
 		// here — otherwise the reader would never see the shell hang up.
@@ -202,6 +203,7 @@ impl Terminals {
 			process_cwd(shell.child.lock().unwrap().id())
 		});
 		let child = login_shell_command(slave, cwd.as_deref())?.spawn()?;
+		self.restored.remove(&id);
 		let child = Arc::new(Mutex::new(child));
 		let mut pipe = Pipe::default();
 		if !restored.history.is_empty() {

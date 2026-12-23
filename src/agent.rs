@@ -1060,21 +1060,21 @@ where
 
 	/// Stop the running turn — the one we sent, or one the agent started.
 	async fn cancel(&mut self) -> anyhow::Result<()> {
-		let turn_running = self.current.as_ref().is_some_and(Sent::is_turn)
+		let ours = self.current.as_ref().is_some_and(Sent::is_turn)
 			|| self.pending.values().any(Sent::is_turn)
-			|| self.injected_open
 			|| self.adopted_turn;
 		// A prompt still waiting (behind a busy session) never reaches the agent.
 		let dropped_waiting = !self.queue.is_empty() || self.busy_retry_at.is_some();
 		self.queue.clear();
 		self.clear_busy();
-		if !turn_running {
-			if dropped_waiting {
-				self.events.send(AgentEvent::Cancelled);
-			}
-			return Ok(());
+		// A background turn ends without a word about the prompt that waited for it.
+		if dropped_waiting && !ours {
+			self.events.send(AgentEvent::Cancelled);
 		}
-		self.send_cancel().await
+		if ours || self.injected_open {
+			self.send_cancel().await?;
+		}
+		Ok(())
 	}
 
 	async fn send_cancel(&mut self) -> anyhow::Result<()> {
@@ -1332,6 +1332,9 @@ where
 					// `/done <instructions>` runs those next, in the same turn.
 					self.current = Some(Sent::UserCommand { text, ends_on_cost });
 				} else {
+					// A Stop that came too late for this command is not meant for
+					// the next prompt.
+					self.cancel_deadline = None;
 					self.events.send(AgentEvent::Done);
 					self.send_next_prompt().await?;
 				}
@@ -2886,6 +2889,48 @@ mod tests {
 		assert!(matches!(rx.try_recv().unwrap(), AgentEvent::Cost { .. }));
 		assert!(matches!(rx.try_recv().unwrap(), AgentEvent::Cancelled));
 		assert!(!session.adopted_turn && session.cancel_deadline.is_none());
+	}
+
+	#[tokio::test]
+	async fn stop_answers_a_prompt_waiting_behind_a_background_turn() {
+		// (background turn open, prompt waiting) → (Cancelled, cancel frame)
+		for (injected, waiting) in [(true, true), (true, false), (false, true), (false, false)] {
+			let (tx, mut rx) = mpsc::unbounded_channel();
+			let events = Events {
+				tx,
+				wake: Arc::new(|| {}),
+			};
+			let (mut session, mut frames) = idle_fixture(&events);
+			session.injected_open = injected;
+			session.busy_retry_at = waiting.then(Instant::now);
+			session.cancel().await.unwrap();
+			assert_eq!(matches!(rx.try_recv(), Ok(AgentEvent::Cancelled)), waiting);
+			assert!(rx.try_recv().is_err());
+			assert_eq!(frames.try_recv().is_ok(), injected);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_stop_too_late_for_a_command_spares_the_next_prompt() {
+		let (tx, mut rx) = mpsc::unbounded_channel();
+		let events = Events {
+			tx,
+			wake: Arc::new(|| {}),
+		};
+		let (mut session, _frames) = idle_fixture(&events);
+		session.current = Some(Sent::UserCommand {
+			text: "/info".into(),
+			ends_on_cost: false,
+		});
+		session.cancel().await.unwrap();
+		assert!(session.cancel_deadline.is_some());
+		session
+			.on_status(&serde_json::json!({ "data": { "command_type": "info" } }))
+			.await
+			.unwrap();
+		assert!(matches!(rx.try_recv().unwrap(), AgentEvent::Chunk(_)));
+		assert!(matches!(rx.try_recv().unwrap(), AgentEvent::Done));
+		assert!(session.cancel_deadline.is_none());
 	}
 
 	#[tokio::test]
