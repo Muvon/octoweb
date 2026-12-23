@@ -317,8 +317,9 @@ pub fn html() -> String {
     if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       // The keyboard's way to drag a workspace.
       e.preventDefault();
-      var moving = rows[current], beside = rows[current + (down ? 1 : -1)];
-      if (viewMode !== 'switch' || !beside || moving.dataset.kind !== 'workspace' || beside.dataset.kind !== 'workspace') return;
+      var spaces = rows.filter(function(row) { return row.dataset.kind === 'workspace'; });
+      var moving = rows[current], at = spaces.indexOf(moving), beside = spaces[at + (down ? 1 : -1)];
+      if (viewMode !== 'switch' || at < 0 || !beside) return;
       pendingFocusKey = moving.dataset.rowKey;
       ipc({ type: 'workspace_reorder', id: moving.dataset.workspaceId, target: beside.dataset.workspaceId, after: down });
     } else if (down || up) {
