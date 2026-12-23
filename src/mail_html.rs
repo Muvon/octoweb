@@ -3059,7 +3059,7 @@ pub fn html(keybindings_json: &str) -> String {
       // Under another key when a newer reply took its place in the conversation.
       if (d && data.draft) d.key = data.draft.key;
       S.sending.delete('id:' + data.id);
-      if (!data.ok) { showUndo('Already sent', null, 2500); return; }
+      if (!data.ok) { showUndo(data.sending ? 'Too late to cancel: it is being sent' : 'Already sent', null, 2500); return; }
       if (d) { ipc(saveRequest(d)); openComposer(d); keepThreadDraft(d); }
       refresh();
     },

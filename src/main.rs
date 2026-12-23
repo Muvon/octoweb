@@ -1760,6 +1760,8 @@ fn main() {
 	// opened for nothing but a file.
 	let mut downloads: HashMap<usize, usize> = HashMap::new();
 	let mut download_only_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+	// New tabs that have shown nothing yet, by the tab that was on screen before.
+	let mut opened_over: HashMap<usize, usize> = HashMap::new();
 	let mut closed_overlays = agent_tabs::OutOfSight::default();
 	let mut closed_panes = agent_tabs::OutOfSight::default();
 	let mut out_of_sight_next_at = std::time::Instant::now();
@@ -4872,6 +4874,7 @@ fn main() {
 			media_playing_tabs.remove(&id);
 			downloads.remove(&id);
 			download_only_tabs.remove(&id);
+			opened_over.remove(&id);
 			pending_tabs.remove(&id);
 			tab_snapshots.remove(&id);
 			deferred_nav.remove(&id);
@@ -9924,6 +9927,7 @@ fn main() {
                 spawn_tab_webview!(tab_id, &url);
                 active_wv_id = tab_id;
                 pending_swap = Some((visible_id, tab_id));
+                opened_over.insert(tab_id, visible_id);
                 pending_swap_at = Some(std::time::Instant::now());
                 // The address bar represents the selected tab, even while its
                 // WebView is loading behind the old visible page. Do not leave
@@ -10000,6 +10004,7 @@ fn main() {
                 spawn_tab_webview!(tab_id, &url);
                 active_wv_id = tab_id;
                 pending_swap = Some((visible_id, tab_id));
+                opened_over.insert(tab_id, visible_id);
                 pending_swap_at = Some(std::time::Instant::now());
                 update_address_bar_url!(url);
                 macos::mru_push(&mut workspace_manager.active_mut().mru, visible_id);
@@ -13186,16 +13191,25 @@ fn main() {
                 // A link that opens a new tab and turns out to be a file has no
                 // page to show: stay on the page it was on. The tab goes once the
                 // file is saved, as its WebView is what hears about that.
-                if let Some((old, _)) = pending_swap.filter(|&(_, new)| new == tab_id) {
+                if let Some(old) = opened_over.remove(&tab_id) {
                     download_only_tabs.insert(tab_id);
                     let url = {
-                        let mut tm = workspace_manager.active().tabs.lock().unwrap();
-                        tm.switch(old);
-                        tm.active_tab().map(|t| t.url.clone()).unwrap_or_default()
+                        let tm = workspace_manager.active().tabs.lock().unwrap();
+                        tm.tabs().iter().find(|t| t.id == old).map(|t| t.url.clone())
                     };
-                    workspace_manager.active_mut().mru.retain(|&id| id != tab_id);
-                    commit_tab_visibility!(old);
-                    update_address_bar_url!(url);
+                    // The user can have gone elsewhere, or closed the old page, since.
+                    if let Some(url) = url.filter(|_| active_wv_id == tab_id) {
+                        workspace_manager.active().tabs.lock().unwrap().switch(old);
+                        workspace_manager.active_mut().mru.retain(|&id| id != tab_id);
+                        commit_tab_visibility!(old);
+                        update_address_bar_url!(url);
+                        if progress_visible {
+                            let _ = progress_wv.evaluate_script("window.__stop && window.__stop()");
+                            let _ = progress_wv.set_visible(false);
+                            progress_visible = false;
+                            progress_hide_at = None;
+                        }
+                    }
                 }
                 let msg = format!("Downloading: {filename}…");
                 let escaped = webview_utils::escape_js_template(&msg);
@@ -13419,6 +13433,7 @@ fn main() {
             Event::UserEvent(AppEvent::PageLoadStarted(tab_id)) => {
                 tracing::debug!(tab_id, active_wv_id, ?pending_swap, "PageLoadStarted");
                 tab_nav::bump_hard(tab_id);
+                opened_over.remove(&tab_id);
                 if sticky_hint_tabs.contains(&tab_id) {
                     if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
                         let _ = wv.evaluate_script(&link_hints_js::script(link_hints_js::Mode::Restore));

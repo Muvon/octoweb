@@ -3518,13 +3518,14 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 		PageRequest::CancelSend { id } => {
 			let store = shared.store();
 			let draft = store.send_draft(id);
-			let ok = *shared.sending.lock().unwrap() != Some(id) && store.cancel_send(id);
+			let sending = *shared.sending.lock().unwrap() == Some(id);
+			let ok = !sending && store.cancel_send(id);
 			// Taken back, it is a draft again, as it was sent.
 			let draft = draft.filter(|_| ok).and_then(|json| draft_again(&store, &json));
 			drop(store);
 			to_page(script(
 				"cancelled",
-				&serde_json::json!({ "id": id, "ok": ok, "draft": draft }),
+				&serde_json::json!({ "id": id, "ok": ok, "sending": sending, "draft": draft }),
 			));
 		}
 		PageRequest::Ai {
@@ -5849,7 +5850,8 @@ mod tests {
 		let (id, other) = (queue(), queue());
 		*state.sending.lock().unwrap() = Some(id);
 		cancel(id).await;
-		assert!(answer().contains(r#""ok":false"#));
+		let refused = answer();
+		assert!(refused.contains(r#""ok":false"#) && refused.contains(r#""sending":true"#));
 		assert!(state.store().is_queued(id), "the send goes on");
 		assert!(state.store().drafts().is_empty());
 		// The next one in line has not left yet.
