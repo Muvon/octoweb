@@ -451,6 +451,43 @@ const TOKEN_KEYCODES: &[(&str, u16)] = &[
 	("forwarddelete", 117),
 ];
 
+const ALSO_SHIFTED: u8 = MOD_CMD | MOD_SHIFT;
+
+/// Stands for a key whose shortcuts another key has on this layout.
+const NO_KEY: u16 = u16::MAX;
+
+fn token_of(keycode: u16) -> Option<&'static str> {
+	TOKEN_KEYCODES.iter().find(|e| e.1 == keycode).map(|e| e.0)
+}
+
+/// Where the keys that type a character are, against the US layout. The digit
+/// row stays by position: a French one types its digits with ⇧ only. So does a
+/// key whose character has no shortcut name (é, ü), unless the US key there is
+/// elsewhere on this layout: ⌘W must not also sit on another key.
+fn layout_moves(typed: impl Fn(u16) -> Option<String>) -> HashMap<u16, u16> {
+	let character_keys = || {
+		TOKEN_KEYCODES
+			.iter()
+			.filter(|(token, _)| {
+				key_symbol(token).chars().count() == 1 && token.chars().all(|c| c.is_ascii_lowercase())
+			})
+			.filter(|(token, _)| key_symbol(token).is_ascii())
+	};
+	let types: HashMap<u16, u16> = character_keys()
+		.filter_map(|&(_, from)| {
+			let typed = typed(from)?.to_uppercase();
+			let (_, to) = character_keys().find(|(token, _)| key_symbol(token) == typed)?;
+			Some((from, *to))
+		})
+		.collect();
+	character_keys()
+		.filter_map(|&(_, from)| match types.get(&from) {
+			Some(&to) => (to != from).then_some((from, to)),
+			None => types.values().any(|&to| to == from).then_some((from, NO_KEY)),
+		})
+		.collect()
+}
+
 fn token_to_keycode(token: &str) -> Option<u16> {
 	TOKEN_KEYCODES.iter().find(|e| e.0 == token).map(|e| e.1)
 }
@@ -586,6 +623,9 @@ impl Chord {
 pub struct Keymap {
 	overrides: HashMap<String, String>,
 	lookup: HashMap<(u8, u16), Action>,
+	/// Keys the keyboard layout moves: keycode -> the keycode its character has
+	/// on the US layout. Empty on a US keyboard.
+	layout: HashMap<u16, u16>,
 }
 
 impl Keymap {
@@ -597,6 +637,7 @@ impl Keymap {
 		let mut km = Keymap {
 			overrides,
 			lookup: HashMap::new(),
+			layout: HashMap::new(),
 		};
 		km.rebuild();
 		km
@@ -636,12 +677,37 @@ impl Keymap {
 
 	/// O(1) match for the NSEvent monitor.
 	pub fn lookup(&self, mods: u8, keycode: u16) -> Option<Action> {
+		let key = self.on_layout(keycode);
+		self.bound(mods, key).or_else(|| {
+			// What the menu shows as ⌘+ is typed with ⇧, and every browser edits
+			// the address on ⌘L. Either gives way to a binding of the user's.
+			match (mods, token_of(key)?) {
+				(ALSO_SHIFTED, "equal") => self.bound(MOD_CMD, key),
+				(MOD_CMD, "l") => Some(Action::UrlEdit),
+				_ => None,
+			}
+		})
+	}
+
+	/// The key at `keycode` by what it types: ⌘Q is the key that says Q, also
+	/// where that is not the US position (A, on a French keyboard).
+	pub fn on_layout(&self, keycode: u16) -> u16 {
+		self.layout.get(&keycode).copied().unwrap_or(keycode)
+	}
+
+	/// Follow the keyboard layout in use. `typed` is what the key at a keycode
+	/// types with ⌘ held.
+	pub fn set_layout(&mut self, typed: impl Fn(u16) -> Option<String>) {
+		self.layout = layout_moves(typed);
+	}
+
+	fn bound(&self, mods: u8, keycode: u16) -> Option<Action> {
 		self.lookup.get(&(mods, keycode)).copied()
 	}
 
 	/// The action currently bound to `chord`, if any (for conflict detection).
 	fn action_for_chord(&self, chord: &Chord) -> Option<Action> {
-		chord.keycode().and_then(|kc| self.lookup(chord.mods, kc))
+		chord.keycode().and_then(|kc| self.bound(chord.mods, kc))
 	}
 
 	/// Rebind `action` to `chord_str`. Rejects unparseable chords and chords
@@ -726,7 +792,13 @@ impl Keymap {
 				})
 			})
 			.collect();
-		serde_json::json!({ "actions": actions })
+		// For the pages that read chords themselves: key position -> key.
+		let layout: HashMap<&str, Option<&str>> = self
+			.layout
+			.iter()
+			.filter_map(|(&from, &to)| Some((token_of(from)?, token_of(to))))
+			.collect();
+		serde_json::json!({ "actions": actions, "layout": layout })
 	}
 }
 
@@ -761,6 +833,108 @@ mod tests {
 		assert_eq!(Chord::parse("cmd+f5").unwrap().symbols(), ["⌘", "F5"]);
 		assert_eq!(Chord::parse("ctrl+pagedown").unwrap().symbols(), ["⌃", "⇟"]);
 		assert_eq!(Chord::parse("cmd+p").unwrap().symbols(), ["⌘", "P"]);
+	}
+
+	/// A keymap on a layout given as (US key, what it types) where they differ.
+	fn on_keyboard(moved: &[(&str, &str)]) -> Keymap {
+		let mut km = Keymap {
+			overrides: HashMap::new(),
+			lookup: HashMap::new(),
+			layout: HashMap::new(),
+		};
+		km.rebuild();
+		km.set_layout(|keycode| {
+			let token = token_of(keycode)?;
+			let typed = moved
+				.iter()
+				.find(|(key, _)| *key == token)
+				.map(|(_, typed)| typed.to_string());
+			Some(typed.unwrap_or_else(|| key_symbol(token).to_lowercase()))
+		});
+		km
+	}
+
+	#[test]
+	fn shortcuts_follow_the_letters_of_the_keyboard_layout() {
+		let at = |km: &Keymap, mods: u8, key: &str| km.lookup(mods, token_to_keycode(key).unwrap());
+		let us = on_keyboard(&[]);
+		assert!(us.layout.is_empty());
+		assert_eq!(at(&us, MOD_CMD, "q"), Some(Action::Quit));
+		// A layout that reports nothing changes nothing.
+		assert!(layout_moves(|_| None).is_empty());
+
+		// What macOS reports for the French layout with ⌘ held.
+		let french = on_keyboard(&[
+			("a", "q"),
+			("q", "a"),
+			("z", "w"),
+			("w", "z"),
+			("m", ","),
+			("semicolon", "m"),
+			("comma", ";"),
+			("period", ":"),
+			("slash", "="),
+			("equal", "-"),
+			("minus", ")"),
+			("bracketright", "$"),
+			("bracketleft", "^"),
+			("quote", "ù"),
+			("backslash", "`"),
+			("backquote", "<"),
+		]);
+		assert_eq!(at(&french, MOD_CMD, "q"), None, "⌘A selects all, it does not quit");
+		assert_eq!(at(&french, MOD_CMD, "a"), Some(Action::Quit));
+		assert_eq!(at(&french, MOD_CMD, "w"), None, "⌘Z undoes, it does not close the tab");
+		assert_eq!(at(&french, MOD_CMD, "z"), Some(Action::CloseTab));
+		assert_eq!(at(&french, MOD_CMD, "m"), Some(Action::Settings), "⌘,");
+		assert_eq!(at(&french, MOD_CMD, "minus"), None, "- is on another key");
+		assert_eq!(at(&french, MOD_CMD, "equal"), Some(Action::ZoomOut));
+		assert_eq!(
+			at(&french, MOD_CMD, "bracketleft"),
+			Some(Action::Back),
+			"no key types [: by position"
+		);
+		assert_eq!(
+			at(&french, MOD_CMD, "0"),
+			Some(Action::ZoomReset),
+			"digits stay by position"
+		);
+
+		let dvorak = on_keyboard(&[
+			("period", "v"),
+			("quote", "-"),
+			("q", "'"),
+			("x", "q"),
+			("e", "."),
+			("minus", "["),
+		]);
+		assert_eq!(at(&dvorak, MOD_CMD, "period"), None, "⌘V pastes");
+		assert_eq!(at(&dvorak, MOD_CMD, "x"), Some(Action::Quit));
+		assert_eq!(at(&dvorak, MOD_CMD, "q"), None);
+	}
+
+	#[test]
+	fn recording_pages_get_the_layout() {
+		assert_eq!(on_keyboard(&[]).ui_json()["layout"], serde_json::json!({}));
+		let german = on_keyboard(&[("y", "z"), ("z", "y"), ("minus", "ß"), ("slash", "-")]);
+		assert_eq!(
+			german.ui_json()["layout"],
+			serde_json::json!({ "y": "z", "z": "y", "slash": "minus", "minus": null })
+		);
+	}
+
+	#[test]
+	fn usual_browser_keys_work_until_they_are_bound() {
+		let mut km = on_keyboard(&[]);
+		let key = |token: &str| token_to_keycode(token).unwrap();
+		let shifted = MOD_CMD | MOD_SHIFT;
+		assert_eq!(km.lookup(shifted, key("equal")), Some(Action::ZoomIn));
+		assert_eq!(km.lookup(shifted, key("minus")), None);
+		assert_eq!(km.lookup(MOD_CMD, key("l")), Some(Action::UrlEdit));
+		assert_eq!(km.lookup(shifted, key("l")), Some(Action::SaveLater));
+		km.overrides.insert("reload".into(), "cmd+l".into());
+		km.rebuild();
+		assert_eq!(km.lookup(MOD_CMD, key("l")), Some(Action::Reload));
 	}
 
 	#[test]
@@ -810,6 +984,7 @@ mod tests {
 		let mut km = Keymap {
 			overrides: HashMap::from([("split_left".to_string(), "shift+cmd+left".to_string())]),
 			lookup: HashMap::new(),
+			layout: HashMap::new(),
 		};
 		km.rebuild();
 		let ui = km.ui_json();

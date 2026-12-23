@@ -77,12 +77,13 @@ pub fn html(slots_json: &str, later_json: &str) -> String {
   }};
 
   address.addEventListener('keydown', function(e) {{
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {{
       e.preventDefault();
       resetAddress();
       return;
     }}
-    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'Enter') return;
     const raw = address.value.trim();
     if (!raw) return;
     e.preventDefault();

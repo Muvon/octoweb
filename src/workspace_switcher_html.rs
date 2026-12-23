@@ -359,6 +359,8 @@ pub fn html() -> String {
     }
     input.addEventListener('blur', function() { finish(true); });
     input.addEventListener('keydown', function(e) {
+      // Return and Escape are an input method's while it composes.
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
     });

@@ -184,6 +184,7 @@ enum AppEvent {
 	OpenInBackgroundTab(String, Option<usize>),
 	// A link opened in a mail message (mail_patch.rs).
 	MailLink(mail_patch::Link),
+	KeyboardLayoutChanged,
 	// A `window.__mail.key` call for a key typed in a mail message.
 	MailCall(String),
 	PageLoadStarted(usize),                 // (tab_id) — show progress bar
@@ -1217,6 +1218,13 @@ fn main() {
 		use objc2::runtime::AnyObject;
 		let ns_win: *mut AnyObject = browser_win.ns_window() as *mut AnyObject;
 		let _: () = msg_send![ns_win, setCollectionBehavior: 128u64];
+	}
+	// Before the windows laid over this one take its size. An isolated profile
+	// shares the app's preferences, so it keeps out of them.
+	let keeps_window_frame = std::env::var_os("OCTOWEB_CONFIG_DIR").is_none();
+	if keeps_window_frame {
+		// SAFETY: just built, on the main thread.
+		macos::restore_window_frame(unsafe { &*browser_win.ns_window().cast() });
 	}
 
 	// First tao window has been built — its `TaoView` ObjC class is now
@@ -2643,6 +2651,10 @@ fn main() {
 			move |msg| {
 				if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg.body()) {
 					match v["type"].as_str() {
+						Some("title_bar_double_click") => {
+							// SAFETY: the browser window lives as long as the app.
+							macos::title_bar_double_clicked(unsafe { &*bw.ns_window().cast() });
+						}
 						Some("begin_window_drag") => {
 							// Delegate to native macOS performWindowDragWithEvent:.
 							// It uses the OS drag threshold (~3px), so a click without
@@ -2859,6 +2871,7 @@ fn main() {
 		.build_as_child(&*chrome_win)
 		.expect("Failed to create find bar WebView");
 	let _ = find_bar_wv.set_visible(false);
+	let find_view = objc2::rc::Retained::as_ptr(&find_bar_wv.webview()) as usize;
 	let mut find_bar_visible = false;
 
 	// ── Inline AI edit modal (⌘⇧E) ──────────────────────────────────────
@@ -3296,6 +3309,8 @@ fn main() {
 	// keystroke; remapping from the settings panel takes a write lock and
 	// rebuilds it, so changes apply on the next keypress without a restart.
 	let keymap = Arc::new(std::sync::RwLock::new(keybindings::Keymap::load()));
+	keymap.write().unwrap().set_layout(macos::typed_with_command);
+	macos::watch_keyboard_layout(proxy.clone());
 	if let Ok(k) = keymap.read() {
 		let _ = address_bar_wv.evaluate_script(&format!(
 			"window.__setShortcuts && window.__setShortcuts({})",
@@ -3586,6 +3601,7 @@ fn main() {
 		const ESC_KEYCODE: u16 = 53;
 		const Z_KEYCODE: u16 = 6;
 		const A_KEYCODE: u16 = 0;
+		const G_KEYCODE: u16 = 5;
 		// ⌘1–⌘9 then ⌘0 → quickslots (⌘⇧+digit saves). Positional, not remappable.
 		const DIGIT_KEYCODES: [u16; 10] = [18, 19, 20, 21, 23, 22, 26, 28, 25, 29];
 
@@ -3597,6 +3613,8 @@ fn main() {
 		let workspaces_state = Arc::clone(&workspace_switcher_visible);
 		let joinable = Arc::clone(&meeting_joinable);
 		let focus = keyboard_focus.clone();
+		let browser_ns_win = browser_win.ns_window() as usize;
+		let chrome_ns_win = chrome_win.ns_window() as usize;
 
 		let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
 			if event.is_null() {
@@ -3627,6 +3645,7 @@ fn main() {
 			}
 
 			let keycode: u16 = unsafe { msg_send![event, keyCode] };
+			let key = km.read().map_or(keycode, |k| k.on_layout(keycode));
 
 			// While the settings panel is recording a chord, let every key reach
 			// the focused WebView so it can be captured (don't fire shortcuts).
@@ -3668,7 +3687,7 @@ fn main() {
 							None => pass,
 						}
 					}
-					None if matches!(tab, PaneTab::Mail) && cmd && !ctrl && !opt && !shift && keycode == Z_KEYCODE => {
+					None if matches!(tab, PaneTab::Mail) && cmd && !ctrl && !opt && !shift && key == Z_KEYCODE => {
 						match mail_patch::frame_undo() {
 							Some(call) => {
 								let _ = p.send_event(AppEvent::MailCall(call));
@@ -3677,7 +3696,7 @@ fn main() {
 							None => pass,
 						}
 					}
-					None if matches!(tab, PaneTab::Mail) && cmd && !ctrl && !opt && !shift && keycode == A_KEYCODE => {
+					None if matches!(tab, PaneTab::Mail) && cmd && !ctrl && !opt && !shift && key == A_KEYCODE => {
 						match mail_patch::select_all() {
 							Some(call) => {
 								let _ = p.send_event(AppEvent::MailCall(call));
@@ -3688,6 +3707,12 @@ fn main() {
 					}
 					None => pass,
 				};
+			}
+			// ⌘G and ⇧⌘G walk the matches while the find bar is open.
+			let finding = find_bar_state.load(Ordering::Relaxed) && !overlay_state.load(Ordering::Relaxed);
+			if finding && key == G_KEYCODE && cmd && !ctrl && !opt {
+				let _ = p.send_event(if shift { AppEvent::FindPrev } else { AppEvent::FindNext });
+				return consume;
 			}
 			if let Some(ev) = action.and_then(|a| focus.browser_event(a)) {
 				let _ = p.send_event(ev);
@@ -3711,8 +3736,16 @@ fn main() {
 				}
 			}
 
-			// Esc closes the find bar when it owns focus (contextual, not remappable).
-			if keycode == ESC_KEYCODE && find_bar_state.load(Ordering::Relaxed) {
+			// Esc closes the find bar from the page too (contextual, not remappable).
+			// In the bar its own page has the key, which an input method may want
+			// first; in anything opened over it, Esc closes that.
+			let over_find = focus.inline_edit.load(Ordering::Relaxed)
+				|| focus.address_edit.load(Ordering::Relaxed)
+				|| workspaces_state.load(Ordering::Relaxed)
+				|| key_focus_in(find_view);
+			let window: *mut AnyObject = unsafe { msg_send![event, window] };
+			let in_browser = window as usize == browser_ns_win || window as usize == chrome_ns_win;
+			if keycode == ESC_KEYCODE && finding && !over_find && in_browser {
 				let _ = p.send_event(AppEvent::HideFindBar);
 				return consume;
 			}
@@ -9493,10 +9526,22 @@ fn main() {
                         if let Ok(n) = val.parse::<usize>() { cfg.max_history = n; }
                     }
                     "window_width" => {
-                        if let Ok(n) = val.parse::<u32>() { cfg.window_width = n; }
+                        if let Ok(n) = val.parse::<u32>() {
+                            cfg.window_width = n;
+                            if keeps_window_frame {
+                                // SAFETY: the event loop runs on the main thread.
+                                macos::forget_window_frame(unsafe { objc2::MainThreadMarker::new_unchecked() });
+                            }
+                        }
                     }
                     "window_height" => {
-                        if let Ok(n) = val.parse::<u32>() { cfg.window_height = n; }
+                        if let Ok(n) = val.parse::<u32>() {
+                            cfg.window_height = n;
+                            if keeps_window_frame {
+                                // SAFETY: the event loop runs on the main thread.
+                                macos::forget_window_frame(unsafe { objc2::MainThreadMarker::new_unchecked() });
+                            }
+                        }
                     }
                     "ai_edit_auto_hide" => {
                         cfg.ai_edit_auto_hide = val == "true";
@@ -9726,6 +9771,12 @@ fn main() {
             Event::UserEvent(AppEvent::KeybindResetAll) => {
                 if let Ok(mut k) = keymap.write() {
                     k.reset_all();
+                }
+                sync_keybindings!(None::<String>);
+            }
+            Event::UserEvent(AppEvent::KeyboardLayoutChanged) => {
+                if let Ok(mut k) = keymap.write() {
+                    k.set_layout(macos::typed_with_command);
                 }
                 sync_keybindings!(None::<String>);
             }

@@ -1943,7 +1943,7 @@ pub fn html() -> String {
     if (e.button !== 0) return;
     if (e.target.closest('#ai-btn, .bar-btn, #title-row, #url-row, #url-input, #url-suggest, #perm-chip, #perm-pop, #agent-chip, #meet-chip')) return;
     if (editing) return;
-    window.ipc.postMessage(JSON.stringify({ type: 'begin_window_drag' }));
+    window.ipc.postMessage(JSON.stringify({ type: e.detail === 2 ? 'title_bar_double_click' : 'begin_window_drag' }));
   });
 })();
 </script>

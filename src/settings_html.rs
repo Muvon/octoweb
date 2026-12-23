@@ -2321,6 +2321,7 @@ pub fn html() -> String {
   // Rust pushes the full binding set on open and after every edit.
   window.__setKeybindings = function(data) {
     if (!data || !data.actions) return;
+    keyLayout = data.layout || {};
     var focused = document.activeElement.closest && document.activeElement.closest('[data-action]');
     var restoreFocusId = pendingFocusId || (focused && focused.dataset.action);
     var previous = lastData;

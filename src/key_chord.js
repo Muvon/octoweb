@@ -1,5 +1,13 @@
-  // JS KeyboardEvent.code → the physical key token the Rust keymap understands.
+  // Keys the keyboard layout moves, as the keymap sends them: the key at a US
+  // position → the key it is by what it types, or null for one with no name.
+  var keyLayout = {};
+
+  // JS KeyboardEvent.code → the key token the Rust keymap understands.
   function codeToToken(code) {
+    var token = positionToken(code);
+    return token in keyLayout ? keyLayout[token] : token;
+  }
+  function positionToken(code) {
     if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
     if (/^Digit[0-9]$/.test(code)) return code.slice(5);
     if (/^F([1-9]|1[0-2])$/.test(code)) return code.toLowerCase();

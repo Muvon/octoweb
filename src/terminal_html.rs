@@ -965,6 +965,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
   // compiled defaults.
   window.__setShortcuts = function(data) {
     const actions = data && Array.isArray(data.actions) ? data.actions : [];
+    keyLayout = (data && data.layout) || {};
     splitChords = new Map(actions.filter(function(a) { return a.id.startsWith('split_') && a.chord; })
       .map(function(a) { return [a.chord, a.id.slice('split_'.length)]; }));
     const chordFor = function(id) {

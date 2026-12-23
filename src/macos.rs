@@ -714,6 +714,73 @@ pub unsafe fn install_app_active_observers(
 	tracing::debug!("installed app-resign and chrome-key observers");
 }
 
+/// What the key at `keycode` types with ⌘ held, on the keyboard layout in use.
+/// ⌘ matters: a Russian or Hebrew layout types Latin letters with it. Main thread.
+pub fn typed_with_command(keycode: u16) -> Option<String> {
+	use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+	let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+		NSEventType::KeyDown,
+		objc2_foundation::NSPoint::ZERO,
+		NSEventModifierFlags::empty(),
+		0.0,
+		0,
+		None,
+		&objc2_foundation::NSString::new(),
+		&objc2_foundation::NSString::new(),
+		false,
+		keycode,
+	)?;
+	let typed = event.charactersByApplyingModifiers(NSEventModifierFlags::Command)?;
+	Some(typed.to_string())
+}
+
+/// Tell the event loop when another keyboard layout is chosen.
+pub fn watch_keyboard_layout(proxy: tao::event_loop::EventLoopProxy<crate::AppEvent>) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+	let block = block2::RcBlock::new(move |_notif: *mut AnyObject| {
+		let _ = proxy.send_event(crate::AppEvent::KeyboardLayoutChanged);
+	});
+	let name = objc2_foundation::NSString::from_str("NSTextInputContextKeyboardSelectionDidChangeNotification");
+	// SAFETY: the default centre copies the block; name and block outlive the call.
+	unsafe {
+		let center: *mut AnyObject = msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
+		let _token: *mut AnyObject = msg_send![
+			center,
+			addObserverForName: &*name,
+			object: std::ptr::null::<AnyObject>(),
+			queue: std::ptr::null::<AnyObject>(),
+			usingBlock: &*block,
+		];
+	}
+}
+
+/// A double click on the title bar: zoom, minimize or nothing, as set in System
+/// Settings → Desktop & Dock.
+pub fn title_bar_double_clicked(window: &objc2_app_kit::NSWindow) {
+	let action = objc2_foundation::NSUserDefaults::standardUserDefaults()
+		.stringForKey(&objc2_foundation::NSString::from_str("AppleActionOnDoubleClick"))
+		.map(|action| action.to_string());
+	match action.as_deref() {
+		Some("None") => {}
+		Some("Minimize") => window.performMiniaturize(None),
+		_ => window.performZoom(None),
+	}
+}
+
+/// Name the browser window's size and place are kept under.
+const WINDOW_FRAME: &str = "octoweb.browser";
+
+/// Put the window where it was last left, and keep track of it from here on.
+pub fn restore_window_frame(window: &objc2_app_kit::NSWindow) {
+	window.setFrameAutosaveName(&objc2_foundation::NSString::from_str(WINDOW_FRAME));
+}
+
+/// The next launch opens at the default size, which was just changed.
+pub fn forget_window_frame(mtm: objc2::MainThreadMarker) {
+	objc2_app_kit::NSWindow::removeFrameUsingName(&objc2_foundation::NSString::from_str(WINDOW_FRAME), mtm);
+}
+
 /// Forward system wake and network availability changes for the lifetime of the app.
 pub fn install_mail_recovery_observers(proxy: tao::event_loop::EventLoopProxy<crate::AppEvent>) {
 	use objc2_app_kit::{NSWorkspace, NSWorkspaceDidWakeNotification};
