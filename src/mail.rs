@@ -4615,8 +4615,11 @@ async fn clock(shared: Arc<Shared>) {
 		}
 		send_due(&shared).await;
 		let next = shared.store().next_due();
+		// What was due and is still there waits for something else, such as the
+		// password of its account: looking again every second would not help.
 		let sleep = next
-			.map(|t| Duration::from_secs((t - now).clamp(1, CLOCK_MAX_SLEEP.as_secs() as i64) as u64))
+			.filter(|t| *t > now)
+			.map(|t| Duration::from_secs((t - now) as u64).min(CLOCK_MAX_SLEEP))
 			.unwrap_or(CLOCK_MAX_SLEEP);
 		tokio::select! {
 			_ = tokio::time::sleep(sleep) => {}

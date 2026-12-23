@@ -1118,8 +1118,22 @@ pub fn html(keybindings_json: &str) -> String {
 
   // On the dark card, text the sender set dark (Gmail's #222, Outlook's
   // black) turns light: same hue, lightness mirrored.
+  const DARK = matchMedia('(prefers-color-scheme: dark)');
+  // An open message follows a change of appearance: the sender's colours go
+  // back first, as they are what reads on the light card.
+  DARK.addEventListener('change', function() {
+    document.querySelectorAll('iframe.mail.plain').forEach(function(f) {
+      const doc = f.contentDocument;
+      if (!doc) return;
+      doc.querySelectorAll('[data-octoweb-style]').forEach(function(el) {
+        el.setAttribute('style', el.dataset.octowebStyle);
+        delete el.dataset.octowebStyle;
+      });
+      readableInDark(doc);
+    });
+  });
   function readableInDark(doc) {
-    if (!window.matchMedia('(prefers-color-scheme: dark)').matches) return;
+    if (!DARK.matches) return;
     const view = doc.defaultView;
     doc.querySelectorAll('[style*="color" i], font[color]').forEach(function(el) {
       const c = (view.getComputedStyle(el).color.match(/[\d.]+/g) || []).map(Number);
@@ -1129,6 +1143,7 @@ pub fn html(keybindings_json: &str) -> String {
       if (l >= 0.5) return;
       const d = max - min, s = d ? d / (1 - Math.abs(2 * l - 1)) : 0;
       const h = !d ? 0 : max === r ? ((g - b) / d + 6) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+      el.dataset.octowebStyle = el.getAttribute('style') || '';
       el.style.setProperty('color', 'hsl(' + Math.round(h * 60) + ',' + Math.round(s * 100) + '%,' + Math.round(Math.min(1 - l, 0.85) * 100) + '%)', 'important');
     });
   }

@@ -105,7 +105,7 @@ class Element {
     FileReader,
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,
-    matchMedia: () => ({ matches: true }),
+    matchMedia: () => ({ matches: true, addEventListener() {} }),
     getComputedStyle: () => ({ paddingRight: '0px' }),
     innerWidth: 1280, innerHeight: 800,
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
