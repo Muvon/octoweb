@@ -6247,7 +6247,7 @@ fn main() {
                                     title: title.clone(),
                                     status: "running".to_string(),
                                     duration_ms: 0,
-                                    raw_input: raw_input.as_ref().map(cap_tool_json),
+                                    raw_input: raw_input.as_ref().map(|v| (&cap_tool_json(v)).into()),
                                     locations: locations.clone(),
                                     raw_output: None,
                                     script_calls: None,
@@ -6280,7 +6280,7 @@ fn main() {
                                 if let Some(rec) = s.tool_buf.get_mut(idx) {
                                     rec.title = persisted_tool_title(&rec.title, title.as_deref(), &status);
                                     if let Some(o) = raw_output.as_ref() {
-                                        rec.raw_output = Some(cap_tool_json(o));
+                                        rec.raw_output = Some((&cap_tool_json(o)).into());
                                     }
                                     if (status == "completed" || status == "failed") && rec.status == "running" {
                                         rec.status = status.clone();
@@ -14871,7 +14871,7 @@ fn script_call_started<'a>(
 				number,
 				server: server.to_string(),
 				tool: tool.to_string(),
-				arguments: cap_tool_json(arguments.unwrap_or(&serde_json::Value::Null)),
+				arguments: (&cap_tool_json(arguments.unwrap_or(&serde_json::Value::Null))).into(),
 				status: "running".to_string(),
 			},
 		);
@@ -16572,7 +16572,7 @@ mod tool_payload_tests {
 			number,
 			server: server.into(),
 			tool: tool.into(),
-			arguments,
+			arguments: (&arguments).into(),
 			status: status.into(),
 		}
 	}
@@ -16660,9 +16660,10 @@ mod tool_payload_tests {
 		let big = json!({ "path": "a", "content": "x".repeat(ACP_TOOL_JSON_CAP * 2) });
 		script_call_started("c:1", "core", "write", Some(&big), &starts, &mut buf);
 		let call = &buf[0].script_calls.as_ref().unwrap()[0];
-		assert_eq!(call.arguments["path"], json!("a"));
+		let arguments = serde_json::to_value(&call.arguments).unwrap();
+		assert_eq!(arguments["path"], json!("a"));
 		assert!(
-			call.arguments["content"]
+			arguments["content"]
 				.as_str()
 				.is_some_and(|c| c.ends_with(" … (truncated)")),
 			"a call's argument takes the same cap as any tool payload"

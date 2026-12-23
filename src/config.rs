@@ -303,6 +303,24 @@ fn ai_prompt_history_path() -> PathBuf {
 // and tool input/output payloads are capped at persist time, so the history
 // file stays small.
 
+/// A tool's input or output, kept as the JSON text it is: nothing here looks
+/// inside, and parsed it takes several times the memory over a long history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RawJson(Box<serde_json::value::RawValue>);
+
+impl From<&serde_json::Value> for RawJson {
+	fn from(value: &serde_json::Value) -> Self {
+		Self(serde_json::value::to_raw_value(value).expect("a JSON value serializes"))
+	}
+}
+
+impl PartialEq for RawJson {
+	fn eq(&self, other: &Self) -> bool {
+		self.0.get() == other.0.get()
+	}
+}
+
 /// One tool run inside an agent turn. Persisted so the sidebar's steps group
 /// can be rebuilt (and re-inspected) after a restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,11 +332,11 @@ pub struct AcpToolRecord {
 	#[serde(default)]
 	pub duration_ms: u64,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub raw_input: Option<serde_json::Value>,
+	pub raw_input: Option<RawJson>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub locations: Vec<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub raw_output: Option<serde_json::Value>,
+	pub raw_output: Option<RawJson>,
 	/// For a `code` call: the tool calls its script made, in call order, as
 	/// summary rows. Absent when the script made none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,7 +354,7 @@ pub struct ScriptCallSummary {
 	pub number: usize,
 	pub server: String,
 	pub tool: String,
-	pub arguments: serde_json::Value,
+	pub arguments: RawJson,
 	/// `running`, `completed` or `failed`, as on `AcpToolRecord`.
 	pub status: String,
 }
