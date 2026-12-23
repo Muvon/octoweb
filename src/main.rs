@@ -1234,6 +1234,10 @@ fn main() {
 	// the full chain of why this is necessary and why it's safe.
 	macos::install_taoview_keyboard_fix();
 
+	// NSWindowCollectionBehaviorFullScreenAuxiliary: a panel opened while the
+	// browser is full screen shows over it, not on the desktop it came from.
+	const OVER_FULLSCREEN: u64 = 1 << 8;
+
 	// ── Overlay window — transparent, always-on-top, hidden by default ────
 	let overlay_win = WindowBuilder::new()
 		.with_title("")
@@ -1254,6 +1258,7 @@ fn main() {
 		use objc2::runtime::AnyObject;
 		let ns_win: *mut AnyObject = overlay_win.ns_window() as *mut AnyObject;
 		let _: () = msg_send![ns_win, setHidesOnDeactivate: true];
+		let _: () = msg_send![ns_win, setCollectionBehavior: OVER_FULLSCREEN];
 		let _: () = msg_send![ns_win, setHasShadow: false];
 	}
 
@@ -2091,6 +2096,7 @@ fn main() {
 		use objc2::runtime::AnyObject;
 		let ns_win: *mut AnyObject = shortcuts_win.ns_window() as *mut AnyObject;
 		let _: () = msg_send![ns_win, setHidesOnDeactivate: true];
+		let _: () = msg_send![ns_win, setCollectionBehavior: OVER_FULLSCREEN];
 	}
 
 	let shortcuts_win = Arc::new(shortcuts_win);
@@ -2127,6 +2133,7 @@ fn main() {
 		use objc2::runtime::AnyObject;
 		let ns_win: *mut AnyObject = settings_win.ns_window() as *mut AnyObject;
 		let _: () = msg_send![ns_win, setHidesOnDeactivate: true];
+		let _: () = msg_send![ns_win, setCollectionBehavior: OVER_FULLSCREEN];
 	}
 	let settings_win = Arc::new(settings_win);
 	let settings_wv = WebViewBuilder::new()
@@ -2299,6 +2306,7 @@ fn main() {
 		use objc2::runtime::AnyObject;
 		let ns_win: *mut AnyObject = workspace_switcher_win.ns_window() as *mut AnyObject;
 		let _: () = msg_send![ns_win, setHidesOnDeactivate: true];
+		let _: () = msg_send![ns_win, setCollectionBehavior: OVER_FULLSCREEN];
 		// The window spans the whole browser frame but paints only a 260px popover,
 		// so AppKit's window shadow traces the frame, not the panel. The panel
 		// carries its own shadow via `.glass-panel`.
@@ -3711,11 +3719,7 @@ fn main() {
 			// ⌘G walks the matches while the find bar is open. ⇧⌘G, a shortcut of
 			// its own elsewhere, goes back through them while typing in the bar.
 			let finding = find_bar_state.load(Ordering::Relaxed) && !overlay_state.load(Ordering::Relaxed);
-			let steps = if shift {
-				key_focus_in(find_view)
-			} else {
-				action.is_none()
-			};
+			let steps = action.is_none() || (shift && key_focus_in(find_view));
 			if finding && key == G_KEYCODE && cmd && !ctrl && !opt && steps {
 				let _ = p.send_event(if shift { AppEvent::FindPrev } else { AppEvent::FindNext });
 				return consume;
@@ -5773,6 +5777,31 @@ fn main() {
 		}};
 	}
 	sync_later_ui!();
+
+	/// Keep an open palette, settings, shortcuts or workspaces window exactly
+	/// over the browser's as that is resized or moves, full screen included.
+	macro_rules! lay_panels_over_browser {
+		() => {{
+			let size = browser_win.inner_size();
+			for (shown, panel) in [
+				(overlay_visible, &overlay_win),
+				(shortcuts_visible, &shortcuts_win),
+				(settings_visible, &settings_win),
+				(
+					workspace_switcher_visible.load(Ordering::Relaxed),
+					&workspace_switcher_win,
+				),
+			] {
+				if !shown {
+					continue;
+				}
+				panel.set_inner_size(size);
+				if let Ok(pos) = browser_win.outer_position() {
+					panel.set_outer_position(pos);
+				}
+			}
+		}};
+	}
 
 	// Save everything and leave, whichever way the app is quit. Once: leaving
 	// brings one more event.
@@ -14374,18 +14403,7 @@ fn main() {
                     if let Ok(pos) = browser_win.outer_position() {
                         chrome_win.set_outer_position(pos);
                     }
-                    if overlay_visible {
-                        overlay_win.set_inner_size(*sz);
-                    }
-                    if shortcuts_visible {
-                        shortcuts_win.set_inner_size(*sz);
-                    }
-                    if settings_visible {
-                        settings_win.set_inner_size(*sz);
-                    }
-                    if workspace_switcher_visible.load(Ordering::Relaxed) {
-                        workspace_switcher_win.set_inner_size(*sz);
-                    }
+                    lay_panels_over_browser!();
                     sidebar_width_logical = clamp_sidebar_width(
                         sidebar_width_logical,
                         sz.width,
@@ -14451,6 +14469,7 @@ fn main() {
                 // stay glued to the parent window's content area.
                 WindowEvent::Moved(pos) if window_id == browser_win_id => {
                     chrome_win.set_outer_position(*pos);
+                    lay_panels_over_browser!();
                 }
 
                 _ => {}

@@ -5897,6 +5897,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const fails = details.filter(t => t.status === 'failed').length;
     const header = document.createElement('div');
     header.className = 'tool-group-header';
+    header.setAttribute('role', 'button');
+    header.setAttribute('aria-expanded', 'false');
     header.innerHTML =
       '<span class="tool-group-chevron">' + CHEVRON_SVG + '</span>' +
       '<span class="tool-group-count">' + details.length + (details.length === 1 ? ' step' : ' steps') + '</span>' +
@@ -5906,6 +5908,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     list.className = 'tool-group-list';
     header.addEventListener('click', () => {
       const open = group.classList.toggle('expanded');
+      header.setAttribute('aria-expanded', String(open));
       if (open && !list.childElementCount) {
         for (const t of details) list.appendChild(buildGroupItem(t));
       }
@@ -5921,6 +5924,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const item = document.createElement('div');
     item.className = 'tool-item';
     const row = document.createElement('div');
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-expanded', 'false');
     row.className = 'tool-row ' + (failed ? 'failed' : live && t.status === 'running' ? 'running' : 'done');
     row.innerHTML =
       '<span class="tool-kind ' + (KIND_ICONS[t.kind] ? t.kind : 'other') + '">' + kindIcon(t.kind) + '</span>' +
@@ -5979,6 +5984,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     item.className = 'tool-item';
     const row = document.createElement('div');
     row.className = 'tool-row running';
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-expanded', 'false');
     const icon = document.createElement('span');
     icon.className = 'tool-kind ' + (KIND_ICONS[kind] ? kind : 'other');
     icon.innerHTML = kindIcon(kind);
@@ -6554,9 +6561,21 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     csCount.textContent = (csIdx >= 0 ? (csIdx + 1) + '/' : '') + csHits.length;
   }
 
+  // The row the arrows are on, for the eye and for VoiceOver: the search field
+  // keeps the focus.
+  function markActive(field, rows, at) {
+    rows.forEach((r, i) => {
+      r.id = field.id + '-hit-' + i;
+      r.classList.toggle('active', i === at);
+      r.setAttribute('aria-selected', String(i === at));
+    });
+    if (rows[at]) field.setAttribute('aria-activedescendant', rows[at].id);
+    else field.removeAttribute('aria-activedescendant');
+  }
+
   function updateCsActive() {
     const rows = csResults.querySelectorAll('.cs-hit');
-    rows.forEach((r, i) => r.classList.toggle('active', i === csIdx));
+    markActive(csInput, rows, csIdx);
     if (rows[csIdx]) rows[csIdx].scrollIntoView({ block: 'nearest' });
     updateCsCount();
   }
@@ -6683,7 +6702,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const n = psShown.length;
     psIdx = n ? ((i % n) + n) % n : -1;
     const rows = psResults.querySelectorAll('.cs-hit');
-    rows.forEach((r, k) => r.classList.toggle('active', k === psIdx));
+    markActive(psInput, rows, psIdx);
     if (rows[psIdx]) rows[psIdx].scrollIntoView({ block: 'nearest' });
   }
 

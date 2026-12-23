@@ -126,7 +126,7 @@ pub fn html(keybindings_json: &str) -> String {
   .row.past { opacity: 0.5; }
   .row.declined .t1 { text-decoration: line-through; color: var(--label-2); }
   .row .time { width: 46px; flex-shrink: 0; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--label); padding-top: 1px; }
-  .row .time .e { display: block; color: var(--label-3); font-size: 11px; }
+  .row .time .e { display: block; color: var(--label-2); font-size: 11px; }
   .row .stripe { width: 3px; border-radius: 2px; align-self: stretch; flex-shrink: 0; }
   .row .body { flex: 1 1 auto; min-width: 0; }
   .row .t1 { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -208,7 +208,7 @@ pub fn html(keybindings_json: &str) -> String {
   .form .check { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
   .form textarea { resize: vertical; min-height: 64px; line-height: 1.45; }
   .form .err { color: var(--err); font-size: 12px; min-height: 16px; margin-top: 4px; }
-  .form .note { color: var(--label-3); font-size: 11.5px; margin-top: 3px; }
+  .form .note { color: var(--label-2); font-size: 11.5px; margin-top: 3px; }
 
   #pop { position: absolute; top: 2px; right: 8px; width: 290px; max-width: calc(100% - 32px); max-height: 70%; overflow-y: auto; z-index: 20; display: none; padding: 8px; background: var(--glass); border-radius: var(--r-card); box-shadow: var(--shadow-float); }
   #pop.open { display: block; }
@@ -283,8 +283,8 @@ pub fn html(keybindings_json: &str) -> String {
     <div id="strip"></div>
     <div id="view" tabindex="0" aria-label="Events"></div>
   </div>
-  <div id="sheet" role="dialog"></div>
-  <div id="pop" role="menu"></div>
+  <div id="sheet" role="dialog" aria-label="Event"></div>
+  <div id="pop" role="dialog" aria-label="Calendars"></div>
 </div>
 <script>
 (function() {
@@ -727,30 +727,30 @@ pub fn html(keybindings_json: &str) -> String {
     let html = '<div class="sh-bar"><button class="btn" data-act="cancel">Cancel</button><span class="spacer"></span>' +
       '<button class="btn primary" data-act="save" title="Save (⌘↩)"' + (S.sheet.saving ? ' disabled' : '') + '>' + (S.sheet.saving ? 'Saving…' : existing ? 'Save' : 'Add event') + '</button></div>';
     html += '<div class="sh-body form">';
-    html += '<div class="f"><input type="text" id="f-title" placeholder="Title" value="' + esc(d.title) + '"></div>';
+    html += '<div class="f"><input type="text" id="f-title" aria-label="Title" placeholder="Title" value="' + esc(d.title) + '"></div>';
     html += '<div class="f"><label class="check"><input type="checkbox" id="f-allday"' + (d.all_day ? ' checked' : '') + '> All day</label></div>';
     if (d.all_day) {
-      html += '<div class="f two"><div><label class="l">From</label><input type="date" id="f-sd" value="' + d.start_date + '"></div><div><label class="l">To</label><input type="date" id="f-ed" value="' + iso(lastDay) + '"></div></div>';
+      html += '<div class="f two"><div><label class="l" for="f-sd">From</label><input type="date" id="f-sd" value="' + d.start_date + '"></div><div><label class="l" for="f-ed">To</label><input type="date" id="f-ed" value="' + iso(lastDay) + '"></div></div>';
     } else {
-      html += '<div class="f two"><div><label class="l">Starts</label><input type="date" id="f-sd" value="' + iso(s) + '"></div><div><label class="l">&nbsp;</label><input type="time" id="f-st" value="' + hhmm(s) + '"></div></div>';
-      html += '<div class="f two"><div><label class="l">Ends</label><input type="date" id="f-ed" value="' + iso(en) + '"></div><div><label class="l">&nbsp;</label><input type="time" id="f-et" value="' + hhmm(en) + '"></div></div>';
+      html += '<div class="f two"><div><label class="l" for="f-sd">Starts</label><input type="date" id="f-sd" value="' + iso(s) + '"></div><div><label class="l">&nbsp;</label><input type="time" id="f-st" aria-label="Start time" value="' + hhmm(s) + '"></div></div>';
+      html += '<div class="f two"><div><label class="l" for="f-ed">Ends</label><input type="date" id="f-ed" value="' + iso(en) + '"></div><div><label class="l">&nbsp;</label><input type="time" id="f-et" aria-label="End time" value="' + hhmm(en) + '"></div></div>';
     }
     if (!existing) {
-      html += '<div class="f"><label class="l">Repeat</label><select id="f-recur">' + [['', 'Never'], ['daily', 'Every day'], ['weekdays', 'Every weekday'], ['weekly', 'Every week'], ['monthly', 'Every month'], ['yearly', 'Every year']].map(function(r) {
+      html += '<div class="f"><label class="l" for="f-recur">Repeat</label><select id="f-recur">' + [['', 'Never'], ['daily', 'Every day'], ['weekdays', 'Every weekday'], ['weekly', 'Every week'], ['monthly', 'Every month'], ['yearly', 'Every year']].map(function(r) {
         return '<option value="' + r[0] + '"' + (d.recur === r[0] ? ' selected' : '') + '>' + r[1] + '</option>';
       }).join('') + '</select></div>';
     }
-    html += '<div class="f"><label class="l">Calendar</label><select id="f-cal"' + (existing ? ' disabled' : '') + '>' + cals.map(function(c) {
+    html += '<div class="f"><label class="l" for="f-cal">Calendar</label><select id="f-cal"' + (existing ? ' disabled' : '') + '>' + cals.map(function(c) {
       const a = account(c.account) || {};
       return '<option value="' + esc(c.key) + '"' + (c.key === d.calendar ? ' selected' : '') + '>' + esc(c.name + (c.name !== a.address ? ' — ' + a.address : '')) + '</option>';
     }).join('') + '</select></div>';
-    html += '<div class="f"><label class="l">Guests</label><input type="text" id="f-guests" placeholder="Email addresses" value="' + esc(d.attendees.join(', ')) + '" spellcheck="false">' +
+    html += '<div class="f"><label class="l" for="f-guests">Guests</label><input type="text" id="f-guests" placeholder="Email addresses" value="' + esc(d.attendees.join(', ')) + '" spellcheck="false">' +
       '<div class="note">' + (existing ? 'Guests are notified of changes.' : 'Invitations go out when you add the event.') + '</div></div>';
     if ((kind === 'google' || kind === 'graph') && !(existing && existing.join)) {
       html += '<div class="f"><label class="check"><input type="checkbox" id="f-video"' + (d.video ? ' checked' : '') + '> Add ' + (kind === 'google' ? 'Google Meet' : 'Teams meeting') + ' link</label></div>';
     }
-    html += '<div class="f"><label class="l">Location</label><input type="text" id="f-loc" value="' + esc(d.location) + '" placeholder="Place or link"></div>';
-    html += '<div class="f"><label class="l">Notes</label><textarea id="f-desc">' + esc(d.description) + '</textarea></div>';
+    html += '<div class="f"><label class="l" for="f-loc">Location</label><input type="text" id="f-loc" value="' + esc(d.location) + '" placeholder="Place or link"></div>';
+    html += '<div class="f"><label class="l" for="f-desc">Notes</label><textarea id="f-desc">' + esc(d.description) + '</textarea></div>';
     html += '<div class="err" id="f-err">' + esc(S.sheet.error || '') + '</div></div>';
     return html;
   }
@@ -859,7 +859,10 @@ pub fn html(keybindings_json: &str) -> String {
       S.sheet.event = e;
       const keep = sheet.querySelector('.sh-body');
       const top = keep ? keep.scrollTop : 0;
+      // A sync redraws it under the keyboard: the same button keeps the focus.
+      const held = Array.from(sheet.querySelectorAll('button')).indexOf(document.activeElement);
       sheet.innerHTML = renderDetail(e);
+      if (held >= 0) { const b = sheet.querySelectorAll('button')[held]; if (b) b.focus(); }
       const body = sheet.querySelector('.sh-body');
       if (body) body.scrollTop = top;
     } else {
@@ -1113,6 +1116,13 @@ pub fn html(keybindings_json: &str) -> String {
   $('sync-btn').addEventListener('click', function() { sync(); });
   function sync() { ipc({ type: 'refresh' }); S.syncing = true; $('sync-btn').classList.add('spin'); setTimeout(function() { $('sync-btn').classList.remove('spin'); }, 1200); }
 
+  // WebKit's own Tab skips buttons unless macOS is set to reach them.
+  function focusNext(box, back) {
+    const all = Array.from(box.querySelectorAll('button, input, select, textarea')).filter(function(el) { return !el.disabled && el.offsetParent; });
+    if (!all.length) return;
+    const at = all.indexOf(document.activeElement);
+    all[at < 0 ? (back ? all.length - 1 : 0) : (at + (back ? -1 : 1) + all.length) % all.length].focus();
+  }
   function typing(e) { const t = e.target; return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
   document.addEventListener('keydown', function(e) {
     if (e.isComposing || e.keyCode === 229) return;
@@ -1126,6 +1136,15 @@ pub fn html(keybindings_json: &str) -> String {
       if (e.key === 'Enter' && (e.metaKey || (!e.shiftKey && e.target && e.target.tagName === 'INPUT' && e.target.type !== 'checkbox'))) { e.preventDefault(); saveForm(); return; }
       return;
     }
+    // Over the events, Tab walks what is open there and Return presses it.
+    const over = $('pop').classList.contains('open') ? $('pop') : S.sheet ? $('sheet') : null;
+    if (e.key === 'Tab' && over && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      focusNext(over, e.shiftKey);
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === ' ') && over && e.target.tagName === 'BUTTON' && over.contains(e.target)) return;
+    if (e.key === 'Enter' && S.sheet && S.sheet.kind === 'import' && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); importGo(); return; }
     if (e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       if (typing(e)) return;
       e.preventDefault();

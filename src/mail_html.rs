@@ -238,12 +238,12 @@ pub fn html(keybindings_json: &str) -> String {
   .icon-btn[data-copy]:disabled { opacity: .45; cursor: default; }
   .msg-head .who { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .msg-head .who b { font-weight: 600; }
-  .msg-head .addr { color: var(--label-3); font-size: 12px; }
-  .msg.collapsed .msg-head .snip { color: var(--label-3); }
-  .msg-to { padding: 0 14px 6px 52px; margin-top: -4px; color: var(--label-3); font-size: 12px; }
+  .msg-head .addr { color: var(--label-2); font-size: 12px; }
+  .msg.collapsed .msg-head .snip { color: var(--label-2); }
+  .msg-to { padding: 0 14px 6px 52px; margin-top: -4px; color: var(--label-2); font-size: 12px; }
   .msg-body { padding: 6px 14px 14px; }
   .msg-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
-  .msg-text .quote { color: var(--label-3); display: none; }
+  .msg-text .quote { color: var(--label-2); display: none; }
   .msg-text.quotes .quote { display: inline; }
   .msg-text a, .linkish { color: var(--accent); }
   /* Reveal at the fitted height without a fade: hidden WebViews can pause opacity transitions. */
@@ -293,6 +293,7 @@ pub fn html(keybindings_json: &str) -> String {
   .field { display: flex; align-items: center; gap: 8px; padding: 0 14px; box-shadow: 0 0.5px 0 var(--hairline); min-height: 34px; }
   .field label { width: 52px; color: var(--label-3); font-size: 12px; flex-shrink: 0; }
   .field input, .field select { flex: 1; min-width: 0; border: none; outline: none; background: transparent; color: var(--label); font: inherit; height: 32px; padding: 0; margin: 0; }
+  .field select:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 1px; border-radius: 4px; }
   .field select {
     -webkit-appearance: none; appearance: none; padding-right: 18px;
     background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='12' fill='none' stroke='%238e8e93' stroke-width='1.3' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.5 4.5L4 2l2.5 2.5M1.5 7.5L4 10l2.5-2.5'/%3E%3C/svg%3E") no-repeat right center;
@@ -776,7 +777,7 @@ pub fn html(keybindings_json: &str) -> String {
     const preview = t.summary ? '<span class="ai">✦</span> ' + esc(t.summary) : esc(t.preview);
     const open = S.thread && S.thread.account === t.account && S.thread.thread === t.thread;
     const cls = 'row' + (t.unread ? ' unread' : '') + (S.selected.has(key(t)) ? ' selected' : '') + (i === S.focus ? ' focused' : '') + (open ? ' open' : '');
-    return '<div class="' + cls + '" data-i="' + i + '" data-k="' + rowAttr(rowKey(S.rows[i])) + '" role="option">' +
+    return '<div class="' + cls + '" data-i="' + i + '" data-k="' + rowAttr(rowKey(S.rows[i])) + '" role="option" aria-selected="' + S.selected.has(key(t)) + '">' +
       '<span class="dot" style="background:' + esc(color(t.account)) + '"></span>' + avatar({ name: t.from_name, addr: t.from_addr }, t.brand) +
       '<div class="main"><div class="line1"><span class="from">' + esc(t.from_name || t.from_addr) + '</span>' +
       (t.count > 1 ? '<span class="count">' + t.count + '</span>' : '') +
@@ -914,6 +915,7 @@ pub fn html(keybindings_json: &str) -> String {
     list.querySelectorAll('[data-done-group]').forEach(function(b) {
       b.addEventListener('click', function() { doneAll(Number(b.dataset.doneGroup)); });
     });
+    nameFocused();
     if (follow) showFocused();
     glide(before);
     renderSelbar();
@@ -922,6 +924,14 @@ pub fn html(keybindings_json: &str) -> String {
   function inView(el) {
     const r = el.getBoundingClientRect(), box = list.getBoundingClientRect();
     return r.top >= box.top && r.bottom <= box.bottom;
+  }
+  // VoiceOver reads the row the arrows are on: the list keeps the focus itself.
+  function nameFocused() {
+    const old = $('row-in-focus'), el = list.querySelector('.row.focused[data-i]');
+    if (old) old.removeAttribute('id');
+    if (!el) { list.removeAttribute('aria-activedescendant'); return; }
+    el.id = 'row-in-focus';
+    list.setAttribute('aria-activedescendant', el.id);
   }
   function showFocused() {
     const el = list.querySelector('.row.focused[data-i]');
@@ -999,6 +1009,7 @@ pub fn html(keybindings_json: &str) -> String {
     const old = list.querySelector('.row.focused[data-i]'), el = list.querySelector('.row[data-i="' + S.focus + '"]');
     if (old) old.classList.remove('focused');
     if (el) el.classList.add('focused');
+    nameFocused();
     showFocused();
     const r = S.rows[S.focus];
     if (!r || !r.thread) return;
@@ -2085,12 +2096,12 @@ pub fn html(keybindings_json: &str) -> String {
     const selection = prompt && active === prompt ? [prompt.selectionStart, prompt.selectionEnd] : null;
     slot.innerHTML = '<div class="composer' + (d.thread ? '' : ' standalone') + (enter ? ' enter' : '') + '" id="composer" tabindex="-1">' +
       '<div class="title">' + esc(title) + (d._saved ? '<span class="draft">Draft saved</span>' : '') + '</div>' +
-      '<div class="field"><label>From</label><select id="c-from">' + from + '</select></div>' +
-      '<div class="field"><label>To</label><input id="c-to" value="' + esc(d.to) + '" placeholder="name@example.com, …" autocomplete="off" spellcheck="false">' +
+      '<div class="field"><label for="c-from">From</label><select id="c-from">' + from + '</select></div>' +
+      '<div class="field"><label for="c-to">To</label><input id="c-to" value="' + esc(d.to) + '" placeholder="name@example.com, …" autocomplete="off" spellcheck="false">' +
       (showCc ? '' : '<button class="toggle-cc" type="button" id="c-show-cc">Cc Bcc</button>') + '</div>' +
-      (showCc ? '<div class="field"><label>Cc</label><input id="c-cc" value="' + esc(d.cc) + '" autocomplete="off" spellcheck="false"></div>' +
-        '<div class="field"><label>Bcc</label><input id="c-bcc" value="' + esc(d.bcc) + '" autocomplete="off" spellcheck="false"></div>' : '') +
-      '<div class="field"><label>Subject</label><input id="c-subject" value="' + esc(d.subject) + '"></div>' +
+      (showCc ? '<div class="field"><label for="c-cc">Cc</label><input id="c-cc" value="' + esc(d.cc) + '" autocomplete="off" spellcheck="false"></div>' +
+        '<div class="field"><label for="c-bcc">Bcc</label><input id="c-bcc" value="' + esc(d.bcc) + '" autocomplete="off" spellcheck="false"></div>' : '') +
+      '<div class="field"><label for="c-subject">Subject</label><input id="c-subject" value="' + esc(d.subject) + '"></div>' +
       (drafted ? '<div class="writer-draft' + (w.phase === 'writing' ? ' writing' : '') + '" id="w-draft">' +
           (w.phase === 'writing' ? '<div id="w-content">' + writerHtml(w) + '</div><span class="caret"></span>' : writerHtml(w)) + '</div>' :
         formatBar() + '<div class="c-body" id="c-body" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message" data-placeholder="' +

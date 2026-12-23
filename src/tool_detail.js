@@ -107,6 +107,7 @@
   // late-arriving output on live rows is always current.
   function toggleToolDetail(item, detail, t) {
     const open = item.classList.toggle('expanded');
+    item.firstChild.setAttribute('aria-expanded', String(open));
     if (open) fillToolDetail(detail, t);
   }
 

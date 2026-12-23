@@ -18,6 +18,8 @@ function specialistFixture(html, source) {
     }
     get parentNode() { return this.parent || null; }
     appendChild(child) { this.children.push(child); child.parent = this; }
+    get firstChild() { return this.children[0] || null; }
+    setAttribute(name, value) { (this.attributes = this.attributes || {})[name] = value; }
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; }
     replaceChildren() { this.children = []; }
     replaceWith(child) {

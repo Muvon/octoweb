@@ -39,6 +39,8 @@ function checkToolDetail(html) {
     }
     get innerHTML() { return this._html; }
     appendChild(child) { this.children.push(child); child.parent = this; }
+    get firstChild() { return this.children[0] || null; }
+    setAttribute(name, value) { (this.attributes = this.attributes || {})[name] = value; }
     addEventListener() {}
     insertAdjacentHTML() {}
     querySelectorAll(selector) {
