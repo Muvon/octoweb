@@ -1091,8 +1091,8 @@ impl Job {
 
 	/// Whether a run of `other` replaces a run of `self`: one per kind, but
 	/// one per reply for drafts, so several replies can be written at once,
-	/// and one per conversation or meeting for the calendar's, so none is
-	/// left waiting.
+	/// one per workspace for the brief, and one per conversation or meeting
+	/// for summaries and the calendar's, so none is left waiting.
 	pub fn same_slot(&self, other: &Job) -> bool {
 		match (self, other) {
 			(Job::Draft { key: a, .. }, Job::Draft { key: b, .. }) | (Job::Prep { key: a }, Job::Prep { key: b }) => {
@@ -1100,7 +1100,9 @@ impl Job {
 			}
 			(Job::MeetingTasks { key: a, .. }, Job::MeetingTasks { key: b, .. })
 			| (Job::FollowUp { key: a, .. }, Job::FollowUp { key: b, .. }) => a == b,
-			(Job::Event { item: a, .. }, Job::Event { item: b, .. }) => a == b,
+			(Job::Event { item: a, .. }, Job::Event { item: b, .. })
+			| (Job::Summary { item: a }, Job::Summary { item: b }) => a == b,
+			(Job::Brief { ws: a, .. }, Job::Brief { ws: b, .. }) => a == b,
 			_ => std::mem::discriminant(self) == std::mem::discriminant(other),
 		}
 	}

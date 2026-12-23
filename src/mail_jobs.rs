@@ -388,7 +388,14 @@ mod tests {
 				thread: t.into(),
 			},
 		};
-		assert!(summary("1").same_slot(&summary("2")));
+		assert!(summary("1").same_slot(&summary("1")));
+		assert!(!summary("1").same_slot(&summary("2")), "its page would wait for ever");
+		let brief = |ws: &str| Job::Brief {
+			ws: ws.into(),
+			accounts: vec![],
+			items: vec![],
+		};
+		assert!(brief("a").same_slot(&brief("a")) && !brief("a").same_slot(&brief("b")));
 		assert!(!draft("reply:a:1", "old").same_slot(&summary("1")));
 	}
 
