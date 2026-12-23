@@ -13,7 +13,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
    ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
-   ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation
+   ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation; tabs hidden for 30 s leave the window
    │
    ├── calendar.rs           ← Calendar engine (specs/002-calendar): store, sync thread, next meeting, availability
    ├── calendar_google.rs    ← Google Calendar API v3 (Gmail accounts)
@@ -287,6 +287,9 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 - `TabManager::close()` → removes tab, caller removes WebView from HashMap
 - `TabManager::switch()` → changes active tab
 - WebView created/destroyed in `main.rs`, NOT in `TabManager`
+- A tab hidden for 30 s (`agent_tabs::DETACH_AFTER`) is taken out of the window, which frees what WebKit drew for it
+  (about 50 MB). wry unwraps the window in `set_bounds` and `focus`: call `TabPresentation::apply` first. The palette,
+  settings, shortcuts and workspace windows do the same with their page (`macos::attach_window_page` before showing)
 
 **History:**
 - Pushed on every URL change via `update_url()`

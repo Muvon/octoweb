@@ -831,13 +831,55 @@ pub unsafe fn move_into_page_area(tab_view: *mut objc2::runtime::AnyObject, page
 	use objc2::runtime::AnyObject;
 	use objc2_core_foundation::CGRect;
 
-	const NS_WINDOW_BELOW: isize = -1;
-
 	let old_parent: *mut AnyObject = msg_send![tab_view, superview];
 	let frame: CGRect = msg_send![tab_view, frame];
 	let frame: CGRect = msg_send![page_area, convertRect: frame, fromView: old_parent];
-	let _: () = msg_send![page_area, addSubview: tab_view, positioned: NS_WINDOW_BELOW, relativeTo: std::ptr::null_mut::<AnyObject>()];
+	add_to_page_area(tab_view, page_area);
 	let _: () = msg_send![tab_view, setFrame: frame];
+}
+
+/// Add a tab WebView to the page area view, behind the tabs already there.
+///
+/// # Safety
+/// Both pointers must be live NSViews, accessed on the main thread.
+pub unsafe fn add_to_page_area(tab_view: *mut objc2::runtime::AnyObject, page_area: *mut objc2::runtime::AnyObject) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+
+	const NS_WINDOW_BELOW: isize = -1;
+
+	let _: () = msg_send![page_area, addSubview: tab_view, positioned: NS_WINDOW_BELOW, relativeTo: std::ptr::null_mut::<AnyObject>()];
+}
+
+/// Take the page out of an overlay window that is closed. WebKit keeps what it
+/// has drawn for as long as the page is in a window, shown or not.
+pub fn detach_window_page(wv: &wry::WebView) {
+	use wry::WebViewExtMacOS;
+	wv.webview().removeFromSuperview();
+}
+
+/// Put the page back into its overlay window, sized to it and with the
+/// keyboard. Does nothing if it never left.
+pub fn attach_window_page(wv: &wry::WebView, window: &tao::window::Window) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+	use objc2_core_foundation::CGRect;
+	use tao::platform::macos::WindowExtMacOS;
+	use wry::WebViewExtMacOS;
+
+	let wk = wv.webview();
+	unsafe {
+		let parent: *mut AnyObject = msg_send![&*wk, superview];
+		if !parent.is_null() {
+			return;
+		}
+		let window = window.ns_window() as *mut AnyObject;
+		let content: *mut AnyObject = msg_send![window, contentView];
+		let bounds: CGRect = msg_send![content, bounds];
+		let _: () = msg_send![&*wk, setFrame: bounds];
+		let _: () = msg_send![content, addSubview: &*wk];
+		let _: bool = msg_send![window, makeFirstResponder: &*wk];
+	}
 }
 
 /// Push tab_id to front of MRU list, removing any prior occurrence.

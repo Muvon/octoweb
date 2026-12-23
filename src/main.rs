@@ -1230,6 +1230,7 @@ fn main() {
 	// Tab WebViews live in this view, which ends where the footer starts, so
 	// a docked Web Inspector stops above the footer too.
 	let page_area_view = unsafe { macos::add_page_area_view(browser_win.ns_window(), FOOTER_H_LOGICAL) } as usize;
+	agent_tabs::set_page_area(page_area_view);
 
 	let make_webview = {
 		let browser_win = Arc::clone(&browser_win);
@@ -1591,6 +1592,7 @@ fn main() {
 			content_rules::apply_to_webview(wv_ptr);
 			webview_utils::remove_ipc_global(wv_ptr);
 			webview_utils::expose_window_frame(wv_ptr);
+			agent_tabs::attach_before_popups(wv_ptr);
 			site_permissions::install(wv_ptr);
 			geolocation::install(wv_ptr);
 			site_proxy::inject_from_webview(wv_ptr);
@@ -1661,6 +1663,11 @@ fn main() {
 	// Background tabs an MCP agent is driving — kept rendering off-screen and
 	// out of hibernation's reach (see agent_tabs.rs).
 	let mut driven_tabs = agent_tabs::AgentTabs::default();
+	// What is hidden, by tab id and by overlay window: taken out of its window
+	// after a while, as WebKit keeps the drawn page of a hidden view.
+	let mut hidden_tabs = agent_tabs::OutOfSight::default();
+	let mut closed_overlays = agent_tabs::OutOfSight::default();
+	let mut out_of_sight_next_at = std::time::Instant::now();
 	let mut driven_sweep_next_at = std::time::Instant::now();
 
 	// Favicon cache: domain → base64 data-URI, persisted across sessions.
@@ -4706,8 +4713,8 @@ fn main() {
 			let wv = $wv;
 			let mut bounds = tab_bounds!();
 			bounds.position = tao::dpi::PhysicalPosition::new(agent_tabs::PARK_X, address_bar_h as i32).into();
-			let _ = wv.set_bounds(bounds);
 			TabPresentation::Parked.apply(wv);
+			let _ = wv.set_bounds(bounds);
 			agent_tabs::keep_rendering(wv, true);
 		}};
 	}
@@ -4729,8 +4736,8 @@ fn main() {
 			if let Some(wv) = workspace_manager.active().webviews.get(&target) {
 				// Re-pin bounds on every show — a tab created for a previous
 				// window size keeps stale bounds otherwise.
-				let _ = wv.set_bounds(tab_bounds!());
 				TabPresentation::Foreground.apply(wv);
+				let _ = wv.set_bounds(tab_bounds!());
 			}
 			active_wv_id = target;
 			pending_swap = None;
@@ -5002,6 +5009,7 @@ fn main() {
 			// workspace on the next open.
 			let _ = workspace_switcher_wv.evaluate_script("window.__resetSelection && window.__resetSelection()");
 			refresh_workspace_switcher!($mode, $tab_title);
+			macos::attach_window_page(&workspace_switcher_wv, &workspace_switcher_win);
 			workspace_switcher_win.set_visible(true);
 			workspace_switcher_win.set_focus();
 			workspace_switcher_visible.store(true, Ordering::Relaxed);
@@ -5931,6 +5939,40 @@ fn main() {
                     );
                     hibernation::hibernate(ws, victims, &mut pending_tabs, &mut media_playing_tabs);
                 }
+            }
+        }
+
+        // ── Views nobody sees: let WebKit drop what it drew for them ─────
+        if now >= out_of_sight_next_at {
+            out_of_sight_next_at = now + std::time::Duration::from_secs(5);
+            let on_screen = visible_tab_id(active_wv_id, pending_swap);
+            let mut hidden = Vec::new();
+            for ws in workspace_manager.list() {
+                let tabs = ws.tabs.lock().unwrap();
+                hidden.extend(ws.webviews.iter().filter_map(|(&id, wv)| {
+                    let in_use = id == active_wv_id
+                        || id == on_screen
+                        || driven_tabs.is_awake(id, now)
+                        || media_playing_tabs.contains(&id)
+                        || tabs.tabs().iter().any(|t| t.id == id && t.is_playing_audio)
+                        || site_permissions::is_capturing(objc2::rc::Retained::as_ptr(&wv.webview()) as usize);
+                    (!in_use).then_some(id)
+                }));
+            }
+            for id in hidden_tabs.due(hidden.into_iter(), now) {
+                if let Some(wv) = workspace_manager.webview_of_tab(id) {
+                    agent_tabs::detach(wv);
+                }
+            }
+            let overlays = [
+                (&overlay_wv, overlay_visible),
+                (&settings_wv, settings_visible),
+                (&shortcuts_wv, shortcuts_visible),
+                (&workspace_switcher_wv, workspace_switcher_visible.load(Ordering::Relaxed)),
+            ];
+            let closed = (0..overlays.len()).filter(|&i| !overlays[i].1);
+            for i in closed_overlays.due(closed, now) {
+                macos::detach_window_page(overlays[i].0);
             }
         }
 
@@ -8633,6 +8675,7 @@ fn main() {
                     let _ = settings_wv.evaluate_script(&history_import::settings_script());
                     system_permissions::refresh();
                     let _ = settings_wv.evaluate_script(&system_permissions::settings_script());
+                    macos::attach_window_page(&settings_wv, &settings_win);
                     settings_win.set_visible(true);
                     settings_win.set_focus();
                     settings_visible = true;
@@ -9577,6 +9620,7 @@ fn main() {
                             k.ui_json()
                         ));
                     }
+                    macos::attach_window_page(&shortcuts_wv, &shortcuts_win);
                     shortcuts_win.set_visible(true);
                     shortcuts_win.set_focus();
                     shortcuts_visible = true;
@@ -9618,6 +9662,7 @@ fn main() {
                         "window.__setSearchEngine && window.__setSearchEngine(`{se}`);\
                          window.__setItems && window.__setItems({json})"
                     ));
+                    macos::attach_window_page(&overlay_wv, &overlay_win);
                     overlay_win.set_visible(true);
                     overlay_win.set_focus();
                     objc2_app_kit::NSCursor::setHiddenUntilMouseMoves(true);
@@ -9954,8 +9999,8 @@ fn main() {
                             // whatever bounds it was born with, so a window
                             // resize since then left it painting under the footer.
                             if let Some(wv) = workspace_manager.active().webviews.get(&new_id) {
-                                let _ = wv.set_bounds(tab_bounds!());
                                 TabPresentation::Foreground.apply(wv);
+                                let _ = wv.set_bounds(tab_bounds!());
                             }
                             pending_swap_at = None;
                         } else {

@@ -21,6 +21,7 @@
 //! agent pauses for a model turn under memory pressure.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wry::WebViewExtMacOS;
@@ -57,7 +58,122 @@ impl TabPresentation {
 				let _: () = msg_send![&*wk, _setShouldSuppressFirstResponderChanges: self != Self::Foreground];
 			}
 		}
+		if self != Self::Hidden {
+			attach(objc2::rc::Retained::as_ptr(&wk) as *mut objc2::runtime::AnyObject);
+		}
 		wk.setHidden(self == Self::Hidden);
+	}
+}
+
+/// How long a view stays hidden before it leaves its window. Going back and
+/// forth between a few tabs never waits for a page to be drawn again.
+pub const DETACH_AFTER: Duration = Duration::from_secs(30);
+
+/// The view tab WebViews live in, set once at startup.
+static PAGE_AREA: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_page_area(view: usize) {
+	PAGE_AREA.store(view, Ordering::Relaxed);
+}
+
+/// Take a hidden tab's view out of the window. WebKit keeps everything it has
+/// drawn for a view that is merely hidden, some 50 MB for a large window, and
+/// lets go of it once the view is in no window. The page runs on as before.
+///
+/// wry unwraps the window in `set_bounds` and `focus`, so a tab is shown
+/// ([`TabPresentation::apply`]) before either is called.
+pub fn detach(wv: &wry::WebView) {
+	use objc2::runtime::AnyObject;
+	use objc2::{msg_send, sel};
+	let wk = wv.webview();
+	unsafe {
+		// A docked Web Inspector sits beside the page and is laid out with it.
+		if msg_send![&*wk, respondsToSelector: sel!(_inspector)] {
+			let inspector: *mut AnyObject = msg_send![&*wk, _inspector];
+			if msg_send![inspector, isVisible] {
+				return;
+			}
+		}
+		let _: () = msg_send![&*wk, removeFromSuperview];
+	}
+}
+
+fn attach(view: *mut objc2::runtime::AnyObject) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+	let page_area = PAGE_AREA.load(Ordering::Relaxed) as *mut AnyObject;
+	unsafe {
+		let parent: *mut AnyObject = msg_send![view, superview];
+		if parent.is_null() {
+			crate::macos::add_to_page_area(view, page_area);
+		}
+	}
+}
+
+/// The implementation wry gave its UI delegate for a page that opens a window.
+static OPEN_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+type OpenWindow = unsafe extern "C-unwind" fn(
+	*mut objc2::runtime::AnyObject,
+	objc2::runtime::Sel,
+	*mut objc2::runtime::AnyObject,
+	*mut objc2::runtime::AnyObject,
+	*mut objc2::runtime::AnyObject,
+	*mut objc2::runtime::AnyObject,
+) -> *mut objc2::runtime::AnyObject;
+
+/// Put a detached tab back, still hidden, before wry handles a window it
+/// opens: wry unwraps the page's window there, which would end the app. All
+/// WebViews share the delegate class, so the first tab does it for every one.
+pub fn attach_before_popups(wv_ptr: usize) {
+	use objc2::runtime::{AnyClass, AnyObject};
+	use objc2::{msg_send, sel};
+	if OPEN_WINDOW.load(Ordering::Relaxed) != 0 {
+		return;
+	}
+	unsafe {
+		let delegate: *mut AnyObject = msg_send![wv_ptr as *mut AnyObject, UIDelegate];
+		let class: *const AnyClass = msg_send![delegate, class];
+		let method = (*class)
+			.instance_method(sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:))
+			.expect("wry's UI delegate opens windows");
+		let ours = std::mem::transmute::<OpenWindow, objc2::runtime::Imp>(open_window);
+		OPEN_WINDOW.store(method.implementation() as usize, Ordering::Relaxed);
+		method.set_implementation(ours);
+	}
+}
+
+unsafe extern "C-unwind" fn open_window(
+	delegate: *mut objc2::runtime::AnyObject,
+	sel: objc2::runtime::Sel,
+	webview: *mut objc2::runtime::AnyObject,
+	configuration: *mut objc2::runtime::AnyObject,
+	action: *mut objc2::runtime::AnyObject,
+	features: *mut objc2::runtime::AnyObject,
+) -> *mut objc2::runtime::AnyObject {
+	attach(webview);
+	let original = std::mem::transmute::<usize, OpenWindow>(OPEN_WINDOW.load(Ordering::Relaxed));
+	original(delegate, sel, webview, configuration, action, features)
+}
+
+/// Since when each view (a tab, or the page of an overlay window) is hidden.
+#[derive(Default)]
+pub struct OutOfSight {
+	since: HashMap<usize, Instant>,
+}
+
+impl OutOfSight {
+	/// Takes the views hidden at `now` and returns those hidden for
+	/// [`DETACH_AFTER`]. A view missing from one call starts over.
+	pub fn due(&mut self, hidden: impl Iterator<Item = usize>, now: Instant) -> Vec<usize> {
+		self.since = hidden
+			.map(|id| (id, self.since.get(&id).copied().unwrap_or(now)))
+			.collect();
+		self.since
+			.iter()
+			.filter(|(_, &at)| now.duration_since(at) >= DETACH_AFTER)
+			.map(|(&id, _)| id)
+			.collect()
 	}
 }
 
@@ -166,6 +282,20 @@ mod tests {
 		tabs.touch(3, later);
 		assert!(tabs.is_awake(3, later));
 		assert_eq!(tabs.sweep(later), (vec![3], vec![]));
+	}
+
+	#[test]
+	fn a_tab_is_due_once_it_stayed_hidden_long_enough() {
+		let t0 = Instant::now();
+		let mut hidden = OutOfSight::default();
+		assert!(hidden.due([1, 2].into_iter(), t0).is_empty());
+		let just_before = t0 + DETACH_AFTER - Duration::from_millis(1);
+		assert!(hidden.due([1, 2].into_iter(), just_before).is_empty());
+		// Tab 2 is on screen for a moment, so its time starts over.
+		assert_eq!(hidden.due([1].into_iter(), t0 + DETACH_AFTER), [1]);
+		assert_eq!(hidden.due([1, 2].into_iter(), t0 + DETACH_AFTER * 2), [1]);
+		assert_eq!(hidden.due([2].into_iter(), t0 + DETACH_AFTER * 3), [2]);
+		assert!(hidden.due(std::iter::empty(), t0 + DETACH_AFTER * 4).is_empty());
 	}
 
 	#[test]
