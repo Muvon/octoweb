@@ -241,6 +241,7 @@ fn next_weekday(today: Date, wd: u32, next: bool) -> Date {
 
 /// Read `text` as of local `today` at `now_minute`.
 pub fn parse(text: &str, today: Date, now_minute: u32) -> Quick {
+	let mut named_weekday = false;
 	let words: Vec<&str> = text.split_whitespace().collect();
 	let lower: Vec<String> = words.iter().map(|w| w.to_ascii_lowercase()).collect();
 	let mut used = vec![false; words.len()];
@@ -342,6 +343,7 @@ pub fn parse(text: &str, today: Date, now_minute: u32) -> Quick {
 			take = 1;
 		} else if let Some(wd) = weekday(word) {
 			date = Some(next_weekday(today, wd, false));
+			named_weekday = true;
 			take = 1;
 		} else if word == "in" && lw(i + 1).parse::<u32>().is_ok() {
 			let n: i64 = lw(i + 1).parse().unwrap_or(0);
@@ -499,15 +501,16 @@ pub fn parse(text: &str, today: Date, now_minute: u32) -> Quick {
 
 	let start = start.or(default_time);
 	let timed = start.is_some() && !all_day;
+	let day_given = date.is_some();
 	let mut date = date.unwrap_or(today);
-	// A time already past today, with no day given, means tomorrow.
-	if timed
-		&& date == today
-		&& start.is_some_and(|s| s < now_minute)
-		&& !text.to_ascii_lowercase().contains("today")
-		&& recur.is_empty()
-	{
-		date = today.add_days(1);
+	// A time already past today, with no day given, means tomorrow, and with
+	// today's weekday the one next week. A date or "today" is meant as typed.
+	if timed && date == today && start.is_some_and(|s| s < now_minute) && recur.is_empty() {
+		if !day_given {
+			date = today.add_days(1);
+		} else if named_weekday {
+			date = today.add_days(7);
+		}
 	}
 	if recur == "weekdays" && matches!(date.weekday(), 0 | 6) {
 		date = next_weekday(date, 1, false);
@@ -585,6 +588,21 @@ mod tests {
 
 	fn hm(h: u32, m: u32) -> u32 {
 		h * 60 + m
+	}
+
+	#[test]
+	fn a_past_time_moves_only_a_day_that_was_not_given() {
+		// Wednesday, 23 December 2026, 10:00.
+		let today = Date::parse("2026-12-23").unwrap();
+		let day = |text: &str| parse(text, today, 10 * 60).date.iso();
+		assert_eq!(day("Standup 9am"), "2026-12-24");
+		assert_eq!(day("Standup 10am"), "2026-12-23");
+		assert_eq!(day("Standup wed 9am"), "2026-12-30");
+		assert_eq!(day("Standup wed 10am"), "2026-12-23");
+		assert_eq!(day("Standup thu 9am"), "2026-12-24");
+		assert_eq!(day("Standup today 9am"), "2026-12-23");
+		assert_eq!(day("Standup Dec 23 9am"), "2026-12-23");
+		assert_eq!(day("Todayish 9am"), "2026-12-24");
 	}
 
 	#[test]

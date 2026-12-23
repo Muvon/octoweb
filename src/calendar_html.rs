@@ -298,7 +298,7 @@ pub fn html(keybindings_json: &str) -> String {
     ws: null, accounts: [], calendars: [], hidden: [], prefs: {}, status: {},
     view: 'agenda', day: midnight(new Date()), events: [], range: null, loaded: false,
     sel: null, sheet: null, next: null, fullscreen: false, chords: {}, op: 0, ops: {}, answers: {},
-    quickId: 0, quick: null, syncing: false, pickedView: false,
+    quickId: 0, quickParsed: 0, quick: null, today: midnight(new Date()), syncing: false, pickedView: false,
     tasks: [], noted: [], preps: {}, ai: {}, aiMsg: {}
   };
 
@@ -891,7 +891,8 @@ pub fn html(keybindings_json: &str) -> String {
 
   // ── Quick add ──────────────────────────────────────────────────────────────
   const quick = $('quick-input'), preview = $('quick-preview');
-  let quickTimer = 0;
+  // Enter pressed before the answer for the last words came: true with ⌘.
+  let quickEnter = null;
   function quickSummary(d) {
     const c = cal(d.calendar);
     const bits = [];
@@ -909,21 +910,24 @@ pub fn html(keybindings_json: &str) -> String {
     return '<b>' + esc(d.title || 'Untitled') + '</b> · ' + esc(bits.join(' · ')) + ' <span class="hint">↩ add · ⌘↩ more</span>';
   }
   quick.addEventListener('input', function() {
-    clearTimeout(quickTimer);
+    quickEnter = null;
     const text = quick.value.trim();
     if (!text) { S.quick = null; preview.classList.remove('show'); return; }
-    quickTimer = setTimeout(function() {
-      const c = defaultCalendar();
-      ipc({ type: 'quick', id: ++S.quickId, text: text, calendar: c ? c.key : '' });
-    }, 90);
+    const c = defaultCalendar();
+    ipc({ type: 'quick', id: ++S.quickId, text: text, calendar: c ? c.key : '' });
   });
   quick.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); quick.value = ''; S.quick = null; preview.classList.remove('show'); $('view').focus(); return; }
     if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
-    if (!S.quick || !quick.value.trim()) { if (!quick.value.trim()) openForm(null); return; }
-    if (e.metaKey || !S.quick.calendar) { openForm(S.quick); quick.value = ''; S.quick = null; preview.classList.remove('show'); return; }
+    if (!quick.value.trim()) { openForm(null); return; }
+    // Never the event of an earlier, shorter text.
+    if (S.quickParsed !== S.quickId) { quickEnter = e.metaKey; return; }
+    addQuick(e.metaKey);
+  });
+  function addQuick(more) {
+    if (more || !S.quick.calendar) { openForm(S.quick); quick.value = ''; S.quick = null; preview.classList.remove('show'); return; }
     if (!S.quick.title.trim()) { preview.innerHTML = 'Add a title.'; return; }
     const op = ++S.op;
     S.ops[op] = 'quick';
@@ -932,7 +936,7 @@ pub fn html(keybindings_json: &str) -> String {
     preview.innerHTML = 'Adding <b>' + esc(S.quick.title) + '</b>…';
     quick.value = '';
     S.quick = null;
-  });
+  }
 
   // ── Calendars popover ──────────────────────────────────────────────────────
   function renderPop() {
@@ -1195,6 +1199,12 @@ pub fn html(keybindings_json: &str) -> String {
   function tick() {
     if (document.hidden) return;
     renderNext();
+    const today = midnight(new Date()), was = S.today;
+    if (today.getTime() !== was.getTime() && (!S.sheet || S.sheet.kind !== 'form')) {
+      S.today = today;
+      // Left on today, the pane is on today the next morning too.
+      if (S.day.getTime() === was.getTime()) { setDay(today); return; }
+    }
     if (S.accounts.length && (!S.sheet || S.sheet.kind !== 'form')) { S.keepScroll = true; if (S.view === 'agenda') renderAgenda(); else renderGrid(S.view === 'week' ? 7 : 1); }
   }
   setInterval(tick, 30000);
@@ -1213,6 +1223,7 @@ pub fn html(keybindings_json: &str) -> String {
       if (wsChanged) { S.sel = null; S.sheet = null; renderSheet(); S.loaded = false; S.events = []; }
       if (!S.pickedView) S.view = S.fullscreen ? 'week' : 'agenda';
       load();
+      S.keepScroll = !wsChanged;
       render();
       if ($('pop').classList.contains('open')) renderPop();
     },
@@ -1234,8 +1245,10 @@ pub fn html(keybindings_json: &str) -> String {
     parsed: function(id, d) {
       if (id !== S.quickId || !quick.value.trim()) return;
       S.quick = d;
+      S.quickParsed = id;
       preview.innerHTML = quickSummary(d);
       preview.classList.add('show');
+      if (quickEnter !== null) { const more = quickEnter; quickEnter = null; addQuick(more); }
     },
     done: function(op, ok, text) {
       const kind = S.ops[op];

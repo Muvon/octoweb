@@ -601,7 +601,7 @@ pub fn free_slots(
 		let end = t::local_ts(date, day_end);
 		let mut busy: Vec<(i64, i64)> = events
 			.iter()
-			.filter(|e| e.busy && !e.all_day && !e.declined() && e.end > cursor && e.start < end)
+			.filter(|e| e.busy && (!e.all_day || e.kind == "ooo") && !e.declined() && e.end > cursor && e.start < end)
 			.map(|e| (e.start, e.end))
 			.collect();
 		busy.sort();
@@ -866,8 +866,10 @@ impl Store {
 				.then(a.start.cmp(&b.start))
 				.then(a.end.cmp(&b.end))
 				.then_with(|| a.title.cmp(&b.title))
+				.then_with(|| b.attendees.iter().any(|p| p.me).cmp(&a.attendees.iter().any(|p| p.me)))
 		});
-		// One meeting on two of the user's calendars shows once.
+		// One meeting on two of the user's calendars shows once: the copy the
+		// user is a guest of, which is the one to answer.
 		let mut seen = HashSet::new();
 		out.retain(|e| e.all_day || seen.insert((e.title.clone(), e.start, e.end, e.join.clone())));
 		out
@@ -1124,7 +1126,14 @@ async fn ctx(src: &Source) -> Result<Ctx, ApiError> {
 		(Auth::Grant(client), _) => crate::mail_oauth::access_token(client)
 			.await
 			.map(Ctx::Bearer)
-			.map_err(ApiError::Auth),
+			// Offline is not signed out: only a refused grant needs the user.
+			.map_err(|m| {
+				if m.starts_with("Sign in again") {
+					ApiError::Auth(m)
+				} else {
+					ApiError::Other(m)
+				}
+			}),
 		(Auth::Password(pw), Backend::Dav { user, .. }) => Ok(Ctx::Basic(user.clone(), pw.clone())),
 		(Auth::Public, _) => Ok(Ctx::None),
 		(Auth::Connect, _) => Err(ApiError::Auth("Connect your calendar".into())),
@@ -1691,17 +1700,24 @@ pub fn next_meeting(events: &[CalEvent], now: i64) -> Option<&CalEvent> {
 	let ongoing = events
 		.iter()
 		.filter(|e| e.is_meeting() && e.start <= now && e.end > now)
-		.find(|e| {
+		.filter(|e| {
 			let len = e.end - e.start;
 			now - e.start < len * 2 / 3 || e.end - now > 5 * 60
-		});
+		})
+		// A call inside a day-long block is the meeting, not the block.
+		.max_by_key(|e| (!e.join.is_empty(), e.start));
 	let upcoming = events
 		.iter()
 		.filter(|e| e.is_meeting() && e.start > now && e.start - now < 12 * 3600)
 		.min_by_key(|e| e.start);
 	match (ongoing, upcoming) {
-		// A meeting about to start beats the tail of one that is ending.
-		(Some(o), Some(u)) if u.start - now <= 5 * 60 && o.end - now <= 10 * 60 => Some(u),
+		// A meeting about to start beats the tail of one that is ending, and a
+		// call about to start beats a block nobody can join.
+		(Some(o), Some(u))
+			if u.start - now <= 5 * 60 && (o.end - now <= 10 * 60 || (o.join.is_empty() && !u.join.is_empty())) =>
+		{
+			Some(u)
+		}
 		(Some(o), _) => Some(o),
 		(None, u) => u,
 	}
@@ -2182,6 +2198,37 @@ mod tests {
 		);
 		let fresh = event("fresh", now - 60, now + 1800);
 		assert_eq!(next_meeting(&[fresh, next], now).map(|e| e.key.as_str()), Some("fresh"));
+	}
+
+	#[test]
+	fn a_call_beats_the_block_around_it() {
+		let now = 100_000;
+		let block = event("office", now - 7200, now + 7200);
+		let mut call = event("call", now - 60, now + 1800);
+		call.join = "https://meet.example/x".into();
+		let key = |events: &[CalEvent]| next_meeting(events, now).map(|e| e.key.clone());
+		assert_eq!(key(&[block.clone(), call.clone()]).as_deref(), Some("call"));
+		// Without a link on either, the one that started last.
+		let talk = event("talk", now - 60, now + 1800);
+		assert_eq!(key(&[block.clone(), talk]).as_deref(), Some("talk"));
+		for (starts_in, expected) in [(300, "call"), (301, "office")] {
+			call.start = now + starts_in;
+			assert_eq!(key(&[block.clone(), call.clone()]).as_deref(), Some(expected));
+		}
+		assert_eq!(key(&[block]).as_deref(), Some("office"));
+	}
+
+	#[test]
+	fn a_day_out_of_office_is_not_free() {
+		// A Monday far enough ahead that none of it is past.
+		let monday = Date::parse("2031-10-20").unwrap();
+		let mut day = event("Away", t::local_midnight(monday), t::local_midnight(monday.add_days(1)));
+		day.all_day = true;
+		let free = |e: &CalEvent| free_slots(std::slice::from_ref(e), monday, 2, 540, 1080, 1800).len();
+		// Any other all-day event, a birthday or a deadline, leaves the day open.
+		assert_eq!(free(&day), 2);
+		day.kind = "ooo".into();
+		assert_eq!(free(&day), 1);
 	}
 
 	#[test]

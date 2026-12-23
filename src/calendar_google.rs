@@ -128,6 +128,9 @@ pub fn occurrence(e: &Value, cal: &Calendar, address: &str) -> Option<CalEvent> 
 	let id = e["id"].as_str()?.to_string();
 	let (start, start_date) = moment(&e["start"])?;
 	let (end, end_date) = moment(&e["end"])?;
+	// `self` is whoever the calendar belongs to: on a colleague's calendar
+	// shared here that is the colleague, and only the address tells the user.
+	let own = cal.primary;
 	let attendees: Vec<Attendee> = e["attendees"]
 		.as_array()
 		.into_iter()
@@ -136,7 +139,7 @@ pub fn occurrence(e: &Value, cal: &Calendar, address: &str) -> Option<CalEvent> 
 		.map(|a| {
 			let email = a["email"].as_str().unwrap_or_default().to_ascii_lowercase();
 			Attendee {
-				me: a["self"].as_bool() == Some(true) || email == address,
+				me: (own && a["self"].as_bool() == Some(true)) || email == address,
 				name: a["displayName"].as_str().unwrap_or_default().to_string(),
 				status: calendar::status_word(a["responseStatus"].as_str().unwrap_or("")),
 				organizer: a["organizer"].as_bool() == Some(true),
@@ -154,7 +157,7 @@ pub fn occurrence(e: &Value, cal: &Calendar, address: &str) -> Option<CalEvent> 
 		.as_str()
 		.unwrap_or_default()
 		.to_ascii_lowercase();
-	let mine = e["organizer"]["self"].as_bool() == Some(true) || organizer.is_empty() || organizer == address;
+	let mine = (own && e["organizer"]["self"].as_bool() == Some(true)) || organizer.is_empty() || organizer == address;
 	let video: Vec<&str> = e["conferenceData"]["entryPoints"]
 		.as_array()
 		.into_iter()
@@ -356,7 +359,13 @@ pub async fn rsvp(cal: &Calendar, ctx: &Ctx, event: &CalEvent, response: &str) -
 	let mut attendees = current["attendees"].as_array().cloned().unwrap_or_default();
 	let me = attendees
 		.iter_mut()
-		.find(|a| a["self"].as_bool() == Some(true))
+		.find(|a| {
+			let email = a["email"].as_str().unwrap_or_default();
+			event
+				.attendees
+				.iter()
+				.any(|e| e.me && e.email.eq_ignore_ascii_case(email))
+		})
 		.ok_or_else(|| ApiError::Other("You are not a guest of this event.".into()))?;
 	me["responseStatus"] = json!(response);
 	let url = format!("{}?sendUpdates=all", event_url(cal, &event.id));
@@ -474,6 +483,32 @@ mod tests {
 			writable: true,
 			url: String::new(),
 		}
+	}
+
+	#[test]
+	fn a_colleagues_calendar_does_not_make_the_colleague_me() {
+		let e = json!({
+			"id": "e", "summary": "Sync",
+			"start": { "dateTime": "2026-10-22T10:00:00Z" }, "end": { "dateTime": "2026-10-22T11:00:00Z" },
+			"organizer": { "email": "kim@x.com", "self": true },
+			"attendees": [
+				{ "email": "kim@x.com", "self": true, "responseStatus": "accepted" },
+				{ "email": "Me@x.com", "responseStatus": "needsAction" },
+			],
+		});
+		let shared = Calendar {
+			id: "kim@x.com".into(),
+			primary: false,
+			..cal()
+		};
+		let me = |cal: &Calendar| {
+			let o = occurrence(&e, cal, "me@x.com").unwrap();
+			let who: Vec<String> = o.attendees.into_iter().filter(|a| a.me).map(|a| a.email).collect();
+			who
+		};
+		assert_eq!(me(&shared), ["me@x.com"]);
+		// On the user's own calendar an alias they were invited under counts.
+		assert_eq!(me(&cal()), ["kim@x.com", "me@x.com"]);
 	}
 
 	#[test]
