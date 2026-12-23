@@ -314,7 +314,14 @@ pub fn html() -> String {
     if (current < 0) current = Math.max(0, rows.findIndex(function(row) { return row.dataset.rowKey === selectedKey; }));
     var down = e.key === 'ArrowDown' || (e.ctrlKey && (e.key === 'n' || e.key === 'N'));
     var up = e.key === 'ArrowUp' || (e.ctrlKey && (e.key === 'p' || e.key === 'P'));
-    if (down || up) {
+    if (e.altKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      // The keyboard's way to drag a workspace.
+      e.preventDefault();
+      var moving = rows[current], beside = rows[current + (down ? 1 : -1)];
+      if (viewMode !== 'switch' || !beside || moving.dataset.kind !== 'workspace' || beside.dataset.kind !== 'workspace') return;
+      pendingFocusKey = moving.dataset.rowKey;
+      ipc({ type: 'workspace_reorder', id: moving.dataset.workspaceId, target: beside.dataset.workspaceId, after: down });
+    } else if (down || up) {
       e.preventDefault();
       var delta = down ? 1 : -1;
       setSelection(rows[(current + delta + rows.length) % rows.length], true);

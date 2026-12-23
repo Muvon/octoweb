@@ -64,6 +64,13 @@ function createHoldReorder(container, options) {
     drag.frame = requestAnimationFrame(scroll);
   }
 
+  // Held but never moved, it is a slow click and stays one.
+  function pickUp() {
+    if (!drag.moved || suppressClick) return;
+    suppressClick = true;
+    container.setPointerCapture(drag.pointerId);
+  }
+
   document.addEventListener('pointerdown', function() { suppressClick = false; }, true);
   container.addEventListener('pointerdown', function(e) {
     if (e.button !== 0 || e.pointerType !== 'mouse' || drag) return;
@@ -76,8 +83,7 @@ function createHoldReorder(container, options) {
     d.timer = setTimeout(function() {
       if (drag !== d) return;
       d.active = true;
-      suppressClick = true;
-      container.setPointerCapture(d.pointerId);
+      pickUp();
       d.ghost = row.cloneNode(true);
       d.ghost.removeAttribute('id');
       d.ghost.setAttribute('aria-hidden', 'true');
@@ -94,7 +100,7 @@ function createHoldReorder(container, options) {
     drag.x = e.clientX;
     drag.y = e.clientY;
     drag.moved ||= Math.hypot(drag.x - drag.startX, drag.y - drag.startY) > 4;
-    if (drag.active) { e.preventDefault(); update(); }
+    if (drag.active) { e.preventDefault(); pickUp(); update(); }
   });
   document.addEventListener('pointerup', function(e) {
     if (!drag || e.pointerId !== drag.pointerId) return;
