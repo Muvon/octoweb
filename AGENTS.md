@@ -287,7 +287,8 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 - `TabManager::open()` → returns new tab ID
 - `TabManager::close()` → removes tab, caller removes WebView from HashMap
 - `TabManager::switch()` → changes active tab
-- WebView created/destroyed in `main.rs`, NOT in `TabManager`
+- WebView created/destroyed in `main.rs`, NOT in `TabManager`; every way a tab goes ends in `drop_tab!`, which clears
+  all that is kept per tab: a new per-tab map is cleared there
 - A tab hidden for 30 s (`agent_tabs::DETACH_AFTER`) is taken out of the window, which frees what WebKit drew for it
   (about 50 MB). wry unwraps the window in `set_bounds` and `focus`: call `TabPresentation::apply` first. The palette,
   settings, shortcuts and workspace windows do the same with their page (`macos::attach_window_page` before showing), and

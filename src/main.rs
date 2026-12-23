@@ -214,6 +214,11 @@ enum AppEvent {
 	AcpReconnect(u64, u64),                     // (session_id, gen) — scheduled reconnection attempt for given session
 	AcpSignIn(u64),                             // sidebar "Sign in" button — start `/login` for the session
 	AcpRefreshAccount(u64),                     // re-probe `/usage` (login poller tick, or manual refresh)
+	/// Take `entry` out of workspace `ws`'s notes.
+	RemoveNote {
+		ws: String,
+		entry: String,
+	},
 	/// AI-4: put the tasks found in a meeting's notes under its heading.
 	AddMeetingTasks {
 		ws: String,
@@ -407,6 +412,17 @@ fn closed_sessions_script(closed: &[config::AcpSessionSnapshot]) -> String {
 		.collect();
 	let escaped = webview_utils::escape_js_template(&serde_json::Value::Array(entries).to_string());
 	format!("window.__setClosedSessions && window.__setClosedSessions(`{escaped}`)")
+}
+
+/// How long a page has to live for its next crash to count as a first one. A
+/// finished load says nothing: some pages crash right after it, every time.
+const CRASH_QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn crashes_in_a_row(previous: Option<(u8, std::time::Instant)>, now: std::time::Instant) -> u8 {
+	match previous {
+		Some((crashes, at)) if now.duration_since(at) < CRASH_QUIET => crashes.saturating_add(1),
+		_ => 1,
+	}
 }
 
 fn close_affects_display(closed_id: usize, active_wv_id: usize, pending_swap: Option<(usize, usize)>) -> bool {
@@ -1787,7 +1803,7 @@ fn main() {
 	let mut page_index_saver: Option<std::thread::JoinHandle<()>> = None;
 	// Consecutive WebContent crashes per tab, cleared once a load completes.
 	// Bounds the reload-on-crash loop; see AppEvent::WebContentTerminated.
-	let mut webcontent_crashes: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+	let mut webcontent_crashes: HashMap<usize, (u8, std::time::Instant)> = HashMap::new();
 	// MCP navigate: tab_id → (inserted_at, pending oneshot response).
 	// Stored when browser_navigate is called; resolved when PageLoadFinished fires
 	// and the DOM stabilises (SPA hydration complete).
@@ -4829,6 +4845,39 @@ fn main() {
 			pending_swap_at = None;
 		}};
 	}
+	/// Take tab `$id` out of workspace `$ws` (its index) with everything kept for
+	/// it. An agent still waiting for it to load is told `$why`.
+	macro_rules! drop_tab {
+		($ws:expr, $id:expr, $why:expr) => {{
+			let id: usize = $id;
+			let ws = workspace_manager.at_mut($ws);
+			ws.tabs.lock().unwrap().close(id);
+			if let Some(wv) = ws.webviews.remove(&id) {
+				webview_utils::stop_media(&wv);
+				let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
+				nav_error_patch::unregister(wv_ptr);
+				site_proxy::unregister(wv_ptr);
+				site_permissions::forget(wv_ptr);
+				dialog_patch::unregister(wv_ptr);
+			}
+			ws.mru.retain(|&t| t != id);
+			tab_nav::forget(id);
+			driven_tabs.forget(id);
+			media_playing_tabs.remove(&id);
+			downloads.remove(&id);
+			download_only_tabs.remove(&id);
+			pending_tabs.remove(&id);
+			tab_snapshots.remove(&id);
+			deferred_nav.remove(&id);
+			restoring_tabs.remove(&id);
+			error_page_tabs.remove(&id);
+			webcontent_crashes.remove(&id);
+			sticky_hint_tabs.remove(&id);
+			if let Some((_, response)) = mcp_nav_pending.remove(&id) {
+				let _ = response.send(Err($why.into()));
+			}
+		}};
+	}
 
 	/// Switch visibility from the current active tab to `target`, handling pending_swap.
 	/// Also handles lazy loading: creates WebView on first access if tab was pending.
@@ -5164,6 +5213,7 @@ fn main() {
 	/// tab change. Used by `SwitchWorkspace`/`CreateWorkspace`/`DeleteWorkspace`.
 	macro_rules! reset_cross_workspace_ui_state {
 		() => {{
+			overlay_win.set_visible(false);
 			overlay_visible = false;
 			overlay_hotkey_visible.store(false, Ordering::Relaxed);
 			if find_bar_visible {
@@ -6833,7 +6883,7 @@ fn main() {
                     };
 
                     // Replace text in the original tab + reset cursor
-                    if let Some(wv) = workspace_manager.active().webviews.get(&inline_edit_tab_id) {
+                    if let Some(wv) = workspace_manager.webview_of_tab(inline_edit_tab_id) {
                         let escaped = webview_utils::escape_js_template(&result);
                         let _ = wv.evaluate_script(&format!(
                             "window.__inlineEditReplace && window.__inlineEditReplace(`{escaped}`)"
@@ -6855,7 +6905,7 @@ fn main() {
                 agent::AgentEvent::Error { message: err, .. } | agent::AgentEvent::TurnError(err) => {
                     tracing::warn!(error = %err, "inline edit agent error");
                     // Reset cursor on target tab
-                    if let Some(wv) = workspace_manager.active().webviews.get(&inline_edit_tab_id) {
+                    if let Some(wv) = workspace_manager.webview_of_tab(inline_edit_tab_id) {
                         let _ = wv.evaluate_script(
                             "document.documentElement.style.cursor=''"
                         );
@@ -7374,33 +7424,28 @@ fn main() {
                     McpCommand::CloseTab { tab_id, response } => {
                         tracing::debug!(tab_id, "MCP close_tab");
 
-                        // Validate before firing. Also guards against tab_id=0, which the
-                        // internal event treats as "close the active tab" — never an MCP intent.
-                        let exists = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == tab_id);
-                        if exists {
-                            // Remove from TabManager synchronously so an immediate
-                            // browser_get_tabs no longer lists it; the event tears
-                            // down the WebView (its close() re-run is a no-op).
-                            workspace_manager.at(ws_idx).tabs.lock().unwrap().close(tab_id);
-                            tab_nav::forget(tab_id);
-                            driven_tabs.forget(tab_id);
+                        // Also guards against tab_id=0, which the internal event
+                        // treats as "close the active tab" — never an MCP intent.
+                        let (exists, last) = {
+                            let tm = workspace_manager.at(ws_idx).tabs.lock().unwrap();
+                            (tm.tabs().iter().any(|t| t.id == tab_id), tm.tabs().len() == 1)
+                        };
+                        let _ = response.send(if !exists {
+                            Err(format!("Tab {tab_id} not found"))
+                        } else if last {
+                            // Closing the last tab quits the browser: the user's call.
+                            Err(format!("Tab {tab_id} is the workspace's last tab and stays open. Navigate it elsewhere instead."))
+                        } else {
                             if ws_idx == workspace_manager.active_index() {
+                                // Out of the list at once, so browser_get_tabs no
+                                // longer shows it; the event does the rest.
+                                workspace_manager.at(ws_idx).tabs.lock().unwrap().close(tab_id);
                                 let _ = proxy.send_event(AppEvent::CloseTab(tab_id));
                             } else {
-                                // CloseTab only reaches the active workspace's
-                                // WebViews, so drop this one here or it leaks a
-                                // live WKWebView with no tab behind it.
-                                if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&tab_id) {
-                                    webview_utils::stop_media(wv);
-                                }
-                                workspace_manager.at_mut(ws_idx).webviews.remove(&tab_id);
-                                pending_tabs.remove(&tab_id);
-                                workspace_manager.at_mut(ws_idx).mru.retain(|&t| t != tab_id);
+                                drop_tab!(ws_idx, tab_id, "Tab closed");
                             }
-                            let _ = response.send(Ok(()));
-                        } else {
-                            let _ = response.send(Err(format!("Tab {tab_id} not found")));
-                        }
+                            Ok(())
+                        });
                     }
                     McpCommand::GetPageInfo { tab_id, response, is_retry } => {
                         let tm = workspace_manager.at(ws_idx).tabs.lock().unwrap();
@@ -8801,16 +8846,9 @@ fn main() {
                             };
                             if ws_idx == workspace_manager.active_index() {
                                 let _ = proxy.send_event(AppEvent::CloseTab(tab_id));
-                            } else {
-                                // CloseTab only reaches the active workspace (see MCP close_tab).
-                                workspace_manager.at(ws_idx).tabs.lock().unwrap().close(tab_id);
-                                tab_nav::forget(tab_id);
-                                if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&tab_id) {
-                                    webview_utils::stop_media(wv);
-                                }
-                                workspace_manager.at_mut(ws_idx).webviews.remove(&tab_id);
-                                pending_tabs.remove(&tab_id);
-                                workspace_manager.at_mut(ws_idx).mru.retain(|&t| t != tab_id);
+                            } else if workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().len() > 1 {
+                                // Every workspace keeps a tab to come back to.
+                                drop_tab!(ws_idx, tab_id, "Tab closed");
                             }
                         }
                         extensions::Action::Load(tab_id, url) => {
@@ -9226,31 +9264,7 @@ fn main() {
                 }
                 // Detach — the same teardown as CloseTab, minus its
                 // quit-when-the-last-tab-goes rule.
-                workspace_manager.active().tabs.lock().unwrap().close(tab_id);
-                tab_nav::forget(tab_id);
-                driven_tabs.forget(tab_id);
-                if let Some(wv) = workspace_manager.active().webviews.get(&tab_id) {
-                    webview_utils::stop_media(wv);
-                    let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
-                    nav_error_patch::unregister(wv_ptr);
-                    site_proxy::unregister(wv_ptr);
-                    site_permissions::forget(wv_ptr);
-                    dialog_patch::unregister(wv_ptr);
-                }
-                workspace_manager.active_mut().webviews.remove(&tab_id);
-                media_playing_tabs.remove(&tab_id);
-                downloads.remove(&tab_id);
-                download_only_tabs.remove(&tab_id);
-                pending_tabs.remove(&tab_id);
-                tab_snapshots.remove(&tab_id);
-                deferred_nav.remove(&tab_id);
-                restoring_tabs.remove(&tab_id);
-                webcontent_crashes.remove(&tab_id);
-                sticky_hint_tabs.remove(&tab_id);
-                if let Some((_, response)) = mcp_nav_pending.remove(&tab_id) {
-                    let _ = response.send(Err("Tab moved to another workspace".into()));
-                }
-                workspace_manager.active_mut().mru.retain(|&x| x != tab_id);
+                drop_tab!(workspace_manager.active_index(), tab_id, "Tab moved to another workspace");
 
                 // Re-attach. Workspaces have separate WKWebsiteDataStores, so
                 // no cookies, storage, or back/forward history can come along —
@@ -9808,6 +9822,8 @@ fn main() {
             Event::UserEvent(
                 ref navigation @ (AppEvent::NavigateTo(ref raw, _) | AppEvent::NavigateAddressBar(ref raw)),
             ) => {
+                // Another app or an agent can cause this with the palette open.
+                overlay_win.set_visible(false);
                 overlay_visible = false;
                 overlay_hotkey_visible.store(false, Ordering::Relaxed);
                 let in_place = matches!(navigation, AppEvent::NavigateAddressBar(_));
@@ -10023,6 +10039,8 @@ fn main() {
 
             // ── Switch tab: hide current, show target — no reload ─────────
             Event::UserEvent(AppEvent::SwitchTab(tab_id)) => {
+                // Another app or an agent can cause this with the palette open.
+                overlay_win.set_visible(false);
                 overlay_visible = false;
                 overlay_hotkey_visible.store(false, Ordering::Relaxed);
                 // Hide find bar on tab switch — highlights are per-tab
@@ -10118,29 +10136,7 @@ fn main() {
                     if let Some(url) = closed_url {
                         push_closed(&mut workspace_manager.active_mut().closed_tabs, url, CLOSED_TAB_HISTORY);
                     }
-                    workspace_manager.active().tabs.lock().unwrap().close(id);
-                    tab_nav::forget(id);
-                    if let Some(wv) = workspace_manager.active().webviews.get(&id) {
-                        webview_utils::stop_media(wv);
-                        let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
-                        nav_error_patch::unregister(wv_ptr);
-                        site_proxy::unregister(wv_ptr);
-                        site_permissions::forget(wv_ptr);
-                        dialog_patch::unregister(wv_ptr);
-                    }
-                    workspace_manager.active_mut().webviews.remove(&id);
-                    media_playing_tabs.remove(&id);  // Clean up stale media state
-                    downloads.remove(&id);
-                    download_only_tabs.remove(&id);
-                    pending_tabs.remove(&id);  // Also remove if it was pending lazy load
-                    tab_snapshots.remove(&id);
-                    deferred_nav.remove(&id);
-                    restoring_tabs.remove(&id);
-                    sticky_hint_tabs.remove(&id);
-                    if let Some((_, response)) = mcp_nav_pending.remove(&id) {
-                        let _ = response.send(Err("Tab closed".into()));
-                    }
-                    workspace_manager.active_mut().mru.retain(|&x| x != id);
+                    drop_tab!(workspace_manager.active_index(), id, "Tab closed");
                     // Render a successor when closing either the visible tab or
                     // the selected loading tab. Closing an unrelated background
                     // tab must not re-switch tabs or steal the user's focus.
@@ -13046,15 +13042,15 @@ fn main() {
                 }
                 mail::Event::RemoveNote { ws, entry } => {
                     let ws = if ws.is_empty() { workspace_manager.active().id.clone() } else { ws };
-                    if let Ok(text) = notes::load(&ws) {
-                        if let Some(rest) = notes::remove_entry(&text, &entry) {
-                            match notes::save(&ws, &rest) {
-                                Ok(()) => {
-                                    notes_written!(ws.as_str(), false);
-                                }
-                                Err(e) => toast!(format!("Could not update notes: {e}"), "\u{26A0}\u{FE0F}", "Notes"),
-                            }
-                        }
+                    let p = proxy.clone();
+                    let remove = move || {
+                        let _ = p.send_event(AppEvent::RemoveNote { ws: ws.clone(), entry: entry.clone() });
+                    };
+                    // As for the meeting tasks: what is being typed is saved first.
+                    if notes_visible {
+                        let _ = notes_wv.evaluate_script_with_callback("window.__notesFlush()", move |_| remove());
+                    } else {
+                        remove();
                     }
                 }
                 mail::Event::Brief { ws, groups } => {
@@ -13207,6 +13203,19 @@ fn main() {
                 ));
             }
 
+            Event::UserEvent(AppEvent::RemoveNote { ws, entry }) => {
+                if let Ok(text) = notes::load(&ws) {
+                    if let Some(rest) = notes::remove_entry(&text, &entry) {
+                        match notes::save(&ws, &rest) {
+                            Ok(()) => {
+                                notes_written!(ws.as_str(), false);
+                            }
+                            Err(e) => toast!(format!("Could not update notes: {e}"), "\u{26A0}\u{FE0F}", "Notes"),
+                        }
+                    }
+                }
+            }
+
             Event::UserEvent(AppEvent::AddMeetingTasks { ws, key, start, heading, day, tasks }) => {
                 let today = calendar_time::local_date(calendar_time::now());
                 let entries: Vec<String> = tasks.iter().map(|t| notes::answer_task(t, today)).collect();
@@ -13245,7 +13254,12 @@ fn main() {
                     if *left == 0 {
                         downloads.remove(&tab_id);
                         if download_only_tabs.remove(&tab_id) && tab_id != active_wv_id {
-                            let _ = proxy.send_event(AppEvent::CloseTab(tab_id));
+                            if let Some(ws_idx) = workspace_manager.index_of_tab(tab_id) {
+                                if workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().len() > 1 {
+                                    drop_tab!(ws_idx, tab_id, "Tab closed");
+                                    refresh_overlay!();
+                                }
+                            }
                         }
                     }
                 }
@@ -13490,8 +13504,6 @@ fn main() {
                 }
             }
             Event::UserEvent(AppEvent::PageLoadFinished(tab_id, url)) => {
-                // A completed load means the renderer is healthy again.
-                webcontent_crashes.remove(&tab_id);
                 tracing::debug!(tab_id, active_wv_id, ?pending_swap, "PageLoadFinished");
                 // Deferred navigation: snapshot HTML just rendered — now load the real URL.
                 // The snapshot stays visible (WebKit paint-holding) until the real page paints.
@@ -13722,10 +13734,11 @@ fn main() {
                 // killed them, with nothing on screen to say so. Reload once,
                 // then hand the user the error page and a manual retry.
                 const MAX_CRASH_RELOADS: u8 = 1;
-                let crashes = webcontent_crashes.entry(tab_id).or_insert(0);
-                *crashes += 1;
-                if *crashes > MAX_CRASH_RELOADS {
-                    tracing::error!(tab_id, url = loggable_url, crashes = *crashes,
+                let now = std::time::Instant::now();
+                let crashes = crashes_in_a_row(webcontent_crashes.get(&tab_id).copied(), now);
+                webcontent_crashes.insert(tab_id, (crashes, now));
+                if crashes > MAX_CRASH_RELOADS {
+                    tracing::error!(tab_id, url = loggable_url, crashes,
                         "WebContent keeps crashing — showing error page instead of reloading");
                     if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
                         let html = error_page_html::html(&url, "renderer-crash");
@@ -13950,7 +13963,7 @@ fn main() {
                     inline_edit_visible = false;
                     inline_edit_pending = false;
                     inline_edit_hotkey_visible.store(false, Ordering::Relaxed);
-                    if let Some(wv) = workspace_manager.active().webviews.get(&inline_edit_tab_id) {
+                    if let Some(wv) = workspace_manager.webview_of_tab(inline_edit_tab_id) {
                         let _ = wv.evaluate_script(
                             "document.documentElement.style.cursor='wait'"
                         );
@@ -13964,7 +13977,7 @@ fn main() {
                 inline_edit_pending = false;
                 inline_edit_hotkey_visible.store(false, Ordering::Relaxed);
                 // Set loading cursor on the target tab while processing continues
-                if let Some(wv) = workspace_manager.active().webviews.get(&inline_edit_tab_id) {
+                if let Some(wv) = workspace_manager.webview_of_tab(inline_edit_tab_id) {
                     let _ = wv.evaluate_script(
                         "document.documentElement.style.cursor='wait'"
                     );
@@ -15984,6 +15997,17 @@ fn specialist_update_script(sid: u64, update: &specialist::Update, evicted: &[St
 #[cfg(test)]
 mod navigation_state_tests {
 	use super::*;
+
+	#[test]
+	fn a_page_that_crashes_after_every_load_is_given_up_on() {
+		let start = std::time::Instant::now();
+		assert_eq!(crashes_in_a_row(None, start), 1);
+		assert_eq!(crashes_in_a_row(Some((1, start)), start), 2);
+		let nearly = start + CRASH_QUIET - std::time::Duration::from_millis(1);
+		assert_eq!(crashes_in_a_row(Some((1, start)), nearly), 2);
+		assert_eq!(crashes_in_a_row(Some((9, start)), start + CRASH_QUIET), 1);
+		assert_eq!(crashes_in_a_row(Some((u8::MAX, start)), nearly), u8::MAX);
+	}
 
 	#[test]
 	fn visible_page_click_stays_foreground_during_deferred_swap() {
