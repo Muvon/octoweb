@@ -93,6 +93,11 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
     onResize();
   }
 
+  // Take what was found, or the draft again when nothing was searched for.
+  function acceptSearch() {
+    exitSearchMode(!searchQuery);
+  }
+
   function updateSearchDisplay() {
     inputEl.placeholder = "(reverse-i-search)`" + searchQuery + "':";
     inputEl.value = searchQuery;
@@ -127,16 +132,41 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
 
   // ── Input event ───────────────────────────────────────────────────────
 
-  inputEl.addEventListener('input', function() {
-    if (searchMode) return;
+  inputEl.addEventListener('input', function(e) {
+    if (searchMode) {
+      if (!e.isComposing) searchTyped();
+      return;
+    }
     onResize();
     updateGhost();
+  });
+
+  // Text that did not come key by key, as from an input method or dictation.
+  function searchTyped() {
+    searchQuery = inputEl.value;
+    searchIdx = 0;
+    updateSearchDisplay();
+  }
+  inputEl.addEventListener('compositionend', function() {
+    if (searchMode) searchTyped();
+  });
+  // Clicking Send must send the prompt on show, not the letters searched for.
+  inputEl.addEventListener('blur', function() {
+    if (searchMode) acceptSearch();
   });
 
   // ── Keyboard handler ──────────────────────────────────────────────────
   // Returns true if the event was handled (caller should NOT process it).
 
+  // On a layout without Latin letters the key is known by its position.
+  function isCtrl(e, letter) {
+    if (!e.ctrlKey) return false;
+    return e.key === letter || (/^[^\x00-\x7f]$/.test(e.key) && e.code === 'Key' + letter.toUpperCase());
+  }
+
   function handleKeydown(e) {
+    // An input method has these keys first.
+    if (e.isComposing || e.keyCode === 229) return false;
     // ── Search mode ─────────────────────────────────────────────────────
     if (searchMode) {
       if (e.key === 'Escape') {
@@ -144,19 +174,19 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
         exitSearchMode(true);
         return true;
       }
-      if (e.ctrlKey && e.key === 'r') {
+      if (isCtrl(e, 'r')) {
         e.preventDefault();
         cycleSearchNext();
         return true;
       }
       if (e.key === 'Enter') {
         e.preventDefault();
-        exitSearchMode(false);
+        acceptSearch();
         return true;
       }
-      if (e.ctrlKey && e.key === 'e') {
+      if (isCtrl(e, 'e')) {
         e.preventDefault();
-        exitSearchMode(false);
+        acceptSearch();
         return true;
       }
       if (e.key === 'Backspace') {
@@ -177,18 +207,23 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
         updateSearchDisplay();
         return true;
       }
+      // ⌘V and the like act on the prompt that was found.
+      if (e.metaKey && e.key !== 'Meta') {
+        acceptSearch();
+        return false;
+      }
       e.preventDefault();
       return true;
     }
 
     // ── Normal mode ─────────────────────────────────────────────────────
-    if (e.ctrlKey && e.key === 'r') {
+    if (isCtrl(e, 'r')) {
       if (history.length === 0) return false;
       e.preventDefault();
       enterSearchMode();
       return true;
     }
-    if (e.ctrlKey && e.key === 'p') {
+    if (isCtrl(e, 'p')) {
       if (history.length === 0) return false;
       e.preventDefault();
       if (histIdx === -1) {
@@ -204,7 +239,7 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
       onResize();
       return true;
     }
-    if (e.ctrlKey && e.key === 'n') {
+    if (isCtrl(e, 'n')) {
       if (histIdx === -1) return false;
       e.preventDefault();
       if (histIdx > 0) {
@@ -218,7 +253,7 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
       onResize();
       return true;
     }
-    if (e.ctrlKey && e.key === 'e') {
+    if (isCtrl(e, 'e')) {
       if (ghostText) {
         e.preventDefault();
         inputEl.value = ghostText;
@@ -229,7 +264,7 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
       }
       return false;
     }
-    if (e.ctrlKey && e.key === 'u') {
+    if (isCtrl(e, 'u')) {
       e.preventDefault();
       var pos = inputEl.selectionStart;
       inputEl.value = inputEl.value.substring(pos);
@@ -289,4 +324,57 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
   };
 }
 "#
+}
+
+#[cfg(test)]
+mod tests {
+	const CHECKS: &str = r##"
+const on = {};
+const input = { value: '', selectionStart: 0, addEventListener: (type, f) => { on[type] = f; } };
+const prompts = createPromptHistory(input, { innerHTML: '' }, 'Ask', () => {});
+const key = (k, more) => {
+  const e = Object.assign({ key: k, code: '', stopped: false, preventDefault() { e.stopped = true; }, stopImmediatePropagation() {} }, more);
+  on.keydown(e);
+  return e.stopped;
+};
+const eq = (got, want, name) => { if (got !== want) { console.error(name + ': ' + JSON.stringify(got)); process.exitCode = 1; } };
+const search = draft => { prompts.setHistory(['deploy the site', 'fix the deposit']); input.value = draft; key('r', { ctrlKey: true, code: 'KeyR' }); };
+
+search('draft'); for (const k of 'dep') key(k);
+on.blur();
+eq(input.value, 'deploy the site', 'clicking Send takes the match');
+eq(prompts.isInSearchMode(), false, 'and ends the search');
+
+search('draft'); on.blur();
+eq(input.value, 'draft', 'nothing searched keeps the draft');
+search('draft'); key('Enter');
+eq(input.value, 'draft', 'also on Return');
+
+search(''); for (const k of 'dep') key(k);
+key('Meta', { metaKey: true });
+eq(prompts.isInSearchMode(), true, 'pressing Command alone changes nothing');
+eq(key('v', { metaKey: true }), false, 'Command-V reaches the field');
+eq(input.value, 'deploy the site', 'with the match in it');
+
+prompts.setHistory(['one', 'two']); input.value = '';
+key('з', { ctrlKey: true, code: 'KeyP' });
+eq(input.value, 'one', 'Control-P on a Russian layout');
+key('n', { ctrlKey: true, code: 'KeyL' });
+eq(input.value, '', 'a Latin layout goes by letter');
+eq(key('l', { ctrlKey: true, code: 'KeyP' }), false, 'and not by position');
+
+prompts.setHistory(['日本']); key('r', { ctrlKey: true }); input.value = '日';
+eq(key('日', { isComposing: true }), false, 'an input method has the key');
+on.input({ isComposing: true }); on.compositionend(); on.blur();
+eq(input.value, '日本', 'and what it wrote is searched for');
+"##;
+
+	#[test]
+	fn searching_prompts_keeps_what_is_on_show() {
+		let source = format!("{}\n{CHECKS}", super::prompt_history_js());
+		let Some(out) = crate::a2ui_js::run_node("prompt_history", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	}
 }
