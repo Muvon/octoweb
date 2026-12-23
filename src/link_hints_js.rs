@@ -378,6 +378,8 @@ const SCRIPT: &str = r#"(function (mode) {
   function onKey(e) {
     if (e.metaKey || e.altKey || e.ctrlKey) return; // let real shortcuts through
     var k = e.key;
+    // A layout without Latin letters types something else on the same keys.
+    if (k && k.length === 1 && k.charCodeAt(0) > 127 && /^Key[A-Z]$/.test(e.code)) k = e.code.charAt(3).toLowerCase();
     if (sticky) {
       // A text field keeps its keys; Escape hands them back to the hints.
       var f = focused();

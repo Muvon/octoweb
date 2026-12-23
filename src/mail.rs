@@ -421,6 +421,32 @@ pub fn save_secret(slot: &str, value: &str) -> Result<(), String> {
 	})
 }
 
+/// Store `new` wherever `old` is stored. A sign-in since then stored another
+/// value, which stays.
+pub fn replace_secret(old: &str, new: &str) {
+	let replaced = with_secrets(|secrets| {
+		let Some(next) = with_value_replaced(secrets, old, new) else {
+			return Ok(());
+		};
+		write_secrets(&next)?;
+		*secrets = next;
+		Ok(())
+	});
+	if let Err(e) = replaced {
+		tracing::warn!(error = %e, "failed to store a renewed sign-in in the Keychain");
+	}
+}
+
+fn with_value_replaced(secrets: &Secrets, old: &str, new: &str) -> Option<Secrets> {
+	let mut next = secrets.clone();
+	let mut found = false;
+	for value in next.values_mut().filter(|value| *value == old) {
+		*value = new.to_string();
+		found = true;
+	}
+	found.then_some(next)
+}
+
 pub fn forget_secret(slot: &str) {
 	let forgotten = with_secrets(|secrets| {
 		let mut next = secrets.clone();
@@ -5816,6 +5842,20 @@ mod tests {
 		.await;
 		assert!(state.store().drafts().is_empty());
 		assert!(rx.try_recv().is_err());
+	}
+
+	#[test]
+	fn a_renewed_sign_in_replaces_only_the_one_it_renews() {
+		let secrets: Secrets = [("mail", "A"), ("calendar", "A"), ("other", "B")]
+			.map(|(slot, value)| (slot.to_string(), value.to_string()))
+			.into_iter()
+			.collect();
+		let next = with_value_replaced(&secrets, "A", "A2").unwrap();
+		assert_eq!((next["mail"].as_str(), next["calendar"].as_str()), ("A2", "A2"));
+		assert_eq!(next["other"], "B");
+		// Signed in again meanwhile, or signed out: nothing to renew.
+		assert!(with_value_replaced(&next, "A", "A3").is_none());
+		assert!(with_value_replaced(&Secrets::default(), "A", "A3").is_none());
 	}
 
 	#[tokio::test]

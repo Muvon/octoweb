@@ -288,6 +288,13 @@ fn token_cache() -> &'static Mutex<HashMap<String, (String, i64)>> {
 	CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// The refresh token in use now, by the one the account was loaded with.
+/// Microsoft sends a new one with every refresh, and the old one runs out.
+fn rotated() -> &'static Mutex<HashMap<String, String>> {
+	static ROTATED: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+	ROTATED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// A valid access token for `client`, refreshed when it is about to expire.
 pub async fn access_token(client: &Client) -> Result<String, String> {
 	let now = std::time::SystemTime::now()
@@ -298,9 +305,15 @@ pub async fn access_token(client: &Client) -> Result<String, String> {
 			return Ok(token.clone());
 		}
 	}
+	let current = rotated()
+		.lock()
+		.unwrap()
+		.get(&client.refresh_token)
+		.cloned()
+		.unwrap_or_else(|| client.refresh_token.clone());
 	let mut pairs = vec![
 		("grant_type", "refresh_token"),
-		("refresh_token", client.refresh_token.as_str()),
+		("refresh_token", current.as_str()),
 		("client_id", client.client_id.as_str()),
 	];
 	if !client.client_secret.is_empty() {
@@ -314,6 +327,13 @@ pub async fn access_token(client: &Client) -> Result<String, String> {
 		.access_token
 		.clone()
 		.ok_or_else(|| format!("Sign in again: {}", token_error(&r)))?;
+	if let Some(next) = r.refresh_token.as_ref().filter(|next| **next != current) {
+		rotated()
+			.lock()
+			.unwrap()
+			.insert(client.refresh_token.clone(), next.clone());
+		crate::mail::replace_secret(&current, next);
+	}
 	token_cache().lock().unwrap().insert(
 		client.refresh_token.clone(),
 		(token.clone(), now + r.expires_in.unwrap_or(3600)),

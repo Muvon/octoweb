@@ -68,24 +68,34 @@ impl Drop for RestartGuard {
 /// Blocking — call it off the main thread. Concurrent callers wait for the
 /// one start rather than racing their own.
 pub fn endpoint() -> anyhow::Result<Endpoint> {
+	if let Some(endpoint) = live(&mut SERVER.lock().unwrap_or_else(|p| p.into_inner())) {
+		return Ok(endpoint);
+	}
+	// Before the lock: the first run downloads octomind, and quitting waits for
+	// the lock.
+	crate::agent::ensure_octomind("octomind");
 	let mut server = SERVER.lock().unwrap_or_else(|p| p.into_inner());
 	if QUITTING.load(Ordering::SeqCst) {
 		anyhow::bail!("octoweb is quitting — no octomind server is started");
 	}
-	if let Some(running) = server.as_mut() {
-		match running.child.try_wait() {
-			Ok(None) => return Ok(running.endpoint.clone()),
-			Ok(Some(status)) => {
-				tracing::warn!(%status, "octomind server exited — restarting");
-			}
-			Err(e) => tracing::warn!(error = %e, "octomind server state unknown — restarting"),
-		}
-		*server = None;
+	if let Some(endpoint) = live(&mut server) {
+		return Ok(endpoint);
 	}
 	let running = start()?;
 	let endpoint = running.endpoint.clone();
 	*server = Some(running);
 	Ok(endpoint)
+}
+
+/// Where the server in `slot` listens; one that has died is cleared.
+fn live(slot: &mut Option<Running>) -> Option<Endpoint> {
+	match slot.as_mut()?.child.try_wait() {
+		Ok(None) => return slot.as_ref().map(|running| running.endpoint.clone()),
+		Ok(Some(status)) => tracing::warn!(%status, "octomind server exited — restarting"),
+		Err(e) => tracing::warn!(error = %e, "octomind server state unknown — restarting"),
+	}
+	*slot = None;
+	None
 }
 
 /// Stop the server, if one runs. Called on quit: `ControlFlow::Exit` skips
@@ -142,6 +152,7 @@ pub fn restart() -> anyhow::Result<Endpoint> {
 	}
 	let _restarting = RestartGuard;
 
+	crate::agent::ensure_octomind("octomind");
 	let mut server = SERVER.lock().unwrap_or_else(|p| p.into_inner());
 	if QUITTING.load(Ordering::SeqCst) {
 		anyhow::bail!("Octoweb is quitting.");
@@ -281,7 +292,6 @@ fn is_octomind_server(command: &str) -> bool {
 
 fn start() -> anyhow::Result<Running> {
 	reap_orphan();
-	crate::agent::ensure_octomind("octomind");
 
 	// The shared directory: the server's own cwd and `--sandbox` root, and the
 	// place it loads `.env` (the octohub key) from. Sessions run in their own

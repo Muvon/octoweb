@@ -214,6 +214,9 @@ enum AppEvent {
 	AcpReconnect(u64, u64),                     // (session_id, gen) — scheduled reconnection attempt for given session
 	AcpSignIn(u64),                             // sidebar "Sign in" button — start `/login` for the session
 	AcpRefreshAccount(u64),                     // re-probe `/usage` (login poller tick, or manual refresh)
+	/// A form was sent to a site that has its own proxy: a new tab for that proxy
+	/// could not carry what was typed.
+	ProxiedFormRefused,
 	/// Take `entry` out of workspace `ws`'s notes.
 	RemoveNote {
 		ws: String,
@@ -1687,8 +1690,12 @@ fn main() {
 			geolocation::install(wv_ptr);
 			site_proxy::inject_from_webview(wv_ptr);
 			extensions::hook_context_menu(wv_ptr);
-			site_proxy::register(wv_ptr, proxy_rule.map(|rule| rule.id), move |url| {
-				let _ = p7.send_event(AppEvent::OpenInNewTab(url, Some(tab_id)));
+			site_proxy::register(wv_ptr, proxy_rule.map(|rule| rule.id), move |url, sends_data| {
+				let _ = p7.send_event(if sends_data {
+					AppEvent::ProxiedFormRefused
+				} else {
+					AppEvent::OpenInNewTab(url, Some(tab_id))
+				});
 			});
 
 			// Tune WKPreferences via the live shared reference inside configuration.
@@ -1762,6 +1769,7 @@ fn main() {
 	let mut download_only_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 	// New tabs that have shown nothing yet, by the tab that was on screen before.
 	let mut opened_over: HashMap<usize, usize> = HashMap::new();
+	let mut external_link: Option<(String, std::time::Instant)> = None;
 	let mut closed_overlays = agent_tabs::OutOfSight::default();
 	let mut closed_panes = agent_tabs::OutOfSight::default();
 	let mut out_of_sight_next_at = std::time::Instant::now();
@@ -9413,6 +9421,14 @@ fn main() {
 
             // ── A link another app opened: its site may belong to a workspace ──
             Event::UserEvent(AppEvent::OpenExternalLink(raw)) => {
+                // macOS can hand one click over twice, to tao and to `cold_open`.
+                const TWIN: std::time::Duration = std::time::Duration::from_millis(300);
+                let now = std::time::Instant::now();
+                let twin = external_link.as_ref().is_some_and(|(url, at)| *url == raw && now.duration_since(*at) < TWIN);
+                if twin {
+                    return;
+                }
+                external_link = Some((raw.clone(), now));
                 let routed = workspace::workspace_for_link(&cfg.link_routes, &raw)
                     .filter(|id| workspace_manager.index_of(id).is_some())
                     .map(str::to_string);
@@ -13223,6 +13239,9 @@ fn main() {
                 ));
             }
 
+            Event::UserEvent(AppEvent::ProxiedFormRefused) => {
+                toast!("This form goes to a site that uses a proxy. Open that site in its own tab and send it from there.".to_string(), "\u{26A0}\u{FE0F}", "Form not sent");
+            }
             Event::UserEvent(AppEvent::RemoveNote { ws, entry }) => {
                 if let Ok(text) = notes::load(&ws) {
                     if let Some(rest) = notes::remove_entry(&text, &entry) {

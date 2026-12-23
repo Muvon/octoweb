@@ -37,7 +37,7 @@ static RULES: RwLock<Vec<ProxyRule>> = RwLock::new(Vec::new());
 struct TabEntry {
 	/// Rule the WebView was built with.
 	proxy_id: Option<[u8; 16]>,
-	reopen: Box<dyn Fn(String) + Send>,
+	reopen: Box<dyn Fn(String, bool) + Send>,
 }
 
 /// Live tab WebViews, keyed by WKWebView pointer.
@@ -114,7 +114,7 @@ pub fn wry_config(rule: &ProxyRule) -> wry::ProxyConfig {
 
 /// Track a tab WebView built with `proxy_id`. `reopen` receives main-frame
 /// URLs that need a different proxy.
-pub fn register(ptr: usize, proxy_id: Option<[u8; 16]>, reopen: impl Fn(String) + Send + 'static) {
+pub fn register(ptr: usize, proxy_id: Option<[u8; 16]>, reopen: impl Fn(String, bool) + Send + 'static) {
 	tabs().lock().unwrap().insert(
 		ptr,
 		TabEntry {
@@ -224,7 +224,12 @@ unsafe fn reopened_elsewhere(webview: *mut AnyObject, action: *mut AnyObject) ->
 		return false;
 	}
 	tracing::debug!(%url, "navigation needs another proxy — reopening in a proxied tab");
-	(tab.reopen)(url);
+	let method: *mut AnyObject = msg_send![&*request, HTTPMethod];
+	let sends_data = !method.is_null() && {
+		let get: bool = msg_send![&*method, isEqualToString: &*objc2_foundation::NSString::from_str("GET")];
+		!get
+	};
+	(tab.reopen)(url, sends_data);
 	true
 }
 

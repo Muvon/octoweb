@@ -687,8 +687,11 @@ pub fn sync(wm: &WorkspaceManager) {
 			dropped = gone;
 		}
 		let mut changes = Vec::new();
-		if !s.installed.is_empty() {
-			for space in &mut s.spaces {
+		// With the last extension gone, tabs told about earlier are still held
+		// here: a closed one stays in memory until it is let go.
+		let extensions = !s.installed.is_empty();
+		for space in &mut s.spaces {
+			if extensions || !space.tabs.is_empty() {
 				let Some(i) = wm.index_of(&space.workspace) else {
 					continue;
 				};
