@@ -1542,7 +1542,11 @@ pub const CORE: &str = r##"
       const idx = blocks.push('<pre class="a2ui-md-pre" data-lang="' + lang + '"><code>' + code + '</code></pre>') - 1;
       return 'CB' + idx + '';
     });
-    s = s.replace(/`([^`\n]+?)`/g, '<code class="a2ui-md-code">$1</code>');
+    // Held back like the blocks: __init__ in code is not bold.
+    s = s.replace(/`([^`\n]+?)`/g, (_, code) => {
+      const idx = blocks.push('<code class="a2ui-md-code">' + code + '</code>') - 1;
+      return 'CB' + idx + '';
+    });
     s = s.replace(/^####\s+(.+)$/gm, '<h4>$1</h4>');
     s = s.replace(/^###\s+(.+)$/gm, '<h3>$1</h3>');
     s = s.replace(/^##\s+(.+)$/gm, '<h2>$1</h2>');
