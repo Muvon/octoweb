@@ -67,54 +67,41 @@ const SENSITIVE_PATH_SEGMENTS: &[&str] = &[
 	"/credit-card",
 ];
 
-/// Sanitize a URL by replacing sensitive query parameter values with `[REDACTED]`.
-///
-/// Preserves the URL structure (path, fragment, non-sensitive params) so navigation
-/// still works if the sanitized URL is used for display. The original URL is never
-/// modified — a new String is returned.
-///
-/// Handles edge cases: invalid URLs returned as-is, fragments preserved.
+/// Sanitize a URL by replacing sensitive parameter values with `[REDACTED]`,
+/// in the query and in the fragment: OAuth's implicit flow puts the access
+/// token after the `#`, and single-page apps keep a whole route with its own
+/// query there. Everything else stays as it was.
 pub fn sanitize_url(url: &str) -> String {
-	// Fast path: no query string → nothing to sanitize
-	let Some(q_pos) = url.find('?') else {
-		return url.to_string();
+	let Some((base, fragment)) = url.split_once('#') else {
+		return redact_query(url);
 	};
-
-	// Split at fragment (#) if present
-	let (url_no_frag, fragment) = match url.find('#') {
-		Some(f_pos) if f_pos < q_pos => {
-			// '#' before '?' means '?' is inside the fragment — no real query string
-			return url.to_string();
-		}
-		Some(f_pos) => (&url[..f_pos], Some(&url[f_pos..])),
-		None => (url, None),
+	let fragment = if fragment.contains('?') {
+		redact_query(fragment)
+	} else {
+		redact_pairs(fragment)
 	};
+	format!("{}#{fragment}", redact_query(base))
+}
 
-	let base = &url_no_frag[..q_pos];
-	let query = &url_no_frag[q_pos + 1..];
-
-	if query.is_empty() {
-		return url.to_string();
+/// Redact what follows the first `?`, if anything does.
+fn redact_query(text: &str) -> String {
+	match text.split_once('?') {
+		Some((base, query)) => format!("{base}?{}", redact_pairs(query)),
+		None => text.to_string(),
 	}
+}
 
-	let mut sanitized_params = Vec::new();
-	for pair in query.split('&') {
-		if let Some((key, _value)) = pair.split_once('=') {
-			if SENSITIVE_PARAMS.iter().any(|&s| key.eq_ignore_ascii_case(s)) {
-				sanitized_params.push(format!("{key}=[REDACTED]"));
-			} else {
-				sanitized_params.push(pair.to_string());
+fn redact_pairs(pairs: &str) -> String {
+	let redacted: Vec<String> = pairs
+		.split('&')
+		.map(|pair| match pair.split_once('=') {
+			Some((key, _)) if SENSITIVE_PARAMS.iter().any(|s| key.eq_ignore_ascii_case(s)) => {
+				format!("{key}=[REDACTED]")
 			}
-		} else {
-			sanitized_params.push(pair.to_string());
-		}
-	}
-
-	let mut result = format!("{base}?{}", sanitized_params.join("&"));
-	if let Some(frag) = fragment {
-		result.push_str(frag);
-	}
-	result
+			_ => pair.to_string(),
+		})
+		.collect();
+	redacted.join("&")
 }
 
 /// Check whether a URL points to a sensitive page (login, auth, payment, etc.).
@@ -292,6 +279,21 @@ mod tests {
 			sanitize_url("https://example.com?page=1&token=secret&sort=date"),
 			"https://example.com?page=1&token=[REDACTED]&sort=date"
 		);
+	}
+
+	#[test]
+	fn test_sanitize_url_redacts_the_fragment() {
+		assert_eq!(
+			sanitize_url("https://a.com/cb#access_token=abc&token_type=bearer"),
+			"https://a.com/cb#access_token=[REDACTED]&token_type=bearer"
+		);
+		assert_eq!(
+			sanitize_url("https://a.com/?code=1#/route?token=abc&tab=2"),
+			"https://a.com/?code=[REDACTED]#/route?token=[REDACTED]&tab=2"
+		);
+		for untouched in ["https://a.com/#", "https://a.com/?#top", "https://a.com/#a=b", "https://a.com/?"] {
+			assert_eq!(sanitize_url(untouched), untouched);
+		}
 	}
 
 	#[test]
