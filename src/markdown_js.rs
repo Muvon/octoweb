@@ -7,9 +7,10 @@ pub const INSTALL: &str = r#"window.__octowebMarkdown = window.__octowebMarkdown
   var SKIP = {SCRIPT:1,STYLE:1,NOSCRIPT:1,TEMPLATE:1,SVG:1,NAV:1,HEADER:1,FOOTER:1,ASIDE:1,IFRAME:1,BUTTON:1,FORM:1,INPUT:1,SELECT:1,TEXTAREA:1,CANVAS:1};
   var root = document.querySelector('main, article, [role=main]') || document.body;
   var INLINE = {A:1,ABBR:1,B:1,BDI:1,BDO:1,BR:1,CITE:1,CODE:1,DEL:1,DFN:1,EM:1,FONT:1,I:1,IMG:1,INS:1,KBD:1,MARK:1,Q:1,S:1,SAMP:1,SMALL:1,SPAN:1,STRONG:1,SUB:1,SUP:1,TIME:1,U:1,VAR:1,WBR:1};
-  // A link around a whole card holds blocks, and is read as one.
+  // A link around a whole card holds blocks, and is read as one. So is a label
+  // laid out as a box of its own, which often has no space beside it.
   function flows(el) {
-    return INLINE[el.tagName] && !el.querySelector('address,article,blockquote,div,dl,figure,h1,h2,h3,h4,h5,h6,hr,ol,p,pre,section,table,ul');
+    return INLINE[el.tagName] && /^(inline|contents)/.test(getComputedStyle(el).display) && !el.querySelector('address,article,blockquote,div,dl,figure,h1,h2,h3,h4,h5,h6,hr,ol,p,pre,section,table,ul');
   }
   function inline(node) {
     var out = '';
@@ -102,6 +103,7 @@ const el = (tag, props, ...kids) => {
   return node;
 };
 let root;
+const getComputedStyle = node => ({ display: node.display || 'inline' });
 const window = {}, location = { href: 'https://a.test/' };
 const document = { title: 'T', querySelector: () => root };
 const check = (name, want, ...kids) => {
@@ -120,6 +122,7 @@ check('paragraphs stay apart', 'Before\n\nInside\n\nAfter', el('DIV', {}, 'Befor
 check('a link around a card', '## Title\n\nText', link('', el('H2', {}, 'Title'), el('P', {}, 'Text')));
 check('code in a sentence', 'Run `ls` now', el('DIV', {}, 'Run ', el('CODE', {}, 'ls'), ' now'));
 check('nothing between blocks', 'A\n\nB', ' ', el('P', {}, 'A'), '\n ', el('P', {}, 'B'), ' ');
+check('boxes side by side', 'Price\n\n5 EUR', el('DIV', {}, el('SPAN', { display: 'block' }, 'Price'), el('SPAN', { display: 'block' }, '5 EUR')));
 check('an empty page', '');
 "##;
 
