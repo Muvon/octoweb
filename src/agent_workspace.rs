@@ -78,15 +78,19 @@ fn remove_legacy_render_ui(workspace: &Path, home: &Path) {
 		workspace.join(".agents/tools/render_ui"),
 		home.join(".agents/tools/render_ui"),
 	];
+	let mut removed = false;
 	for script in scripts {
 		if !is_legacy_render_ui(&script) {
 			continue;
 		}
 		match fs::remove_file(&script) {
-			Ok(()) => tracing::info!(
-				path = %script.display(),
-				"removed legacy render_ui script — superseded by octoweb:render_ui"
-			),
+			Ok(()) => {
+				removed = true;
+				tracing::info!(
+					path = %script.display(),
+					"removed legacy render_ui script — superseded by octoweb:render_ui"
+				);
+			}
 			Err(e) => tracing::warn!(
 				path = %script.display(),
 				error = %e,
@@ -94,8 +98,11 @@ fn remove_legacy_render_ui(workspace: &Path, home: &Path) {
 			),
 		}
 	}
-	let _ = fs::remove_dir_all(workspace.join("a2ui"));
-	let _ = fs::remove_dir_all(home.join(".local/share/a2ui"));
+	// Without its script, a folder of that name is somebody else's.
+	if removed {
+		let _ = fs::remove_dir_all(workspace.join("a2ui"));
+		let _ = fs::remove_dir_all(home.join(".local/share/a2ui"));
+	}
 }
 
 /// Every shipped version of the legacy script carried both markers: the A2UI
@@ -196,6 +203,13 @@ mod tests {
 				shared.join("AGENTS.md")
 			);
 		}
+		fs::create_dir_all(shared.join("a2ui")).unwrap();
+		prepare_in(&home, "first", "octoweb").unwrap();
+		assert!(shared.join("a2ui").exists(), "a folder of the assistant's own");
+		let legacy = "# A2UI v0.9\nqueue=\"${HOME}/.local/share/a2ui\"";
+		fs::write(user_tools.join("render_ui"), legacy).unwrap();
+		prepare_in(&home, "first", "octoweb").unwrap();
+		assert!(!user_tools.join("render_ui").exists() && !shared.join("a2ui").exists());
 		fs::write(first.join("draft.md"), "First workspace").unwrap();
 		assert!(!second.join("draft.md").exists());
 		fs::write(shared.join(".env"), "TEST_KEY=updated").unwrap();
