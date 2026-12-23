@@ -5842,7 +5842,7 @@ fn main() {
             let (tab_count, active_url) = {
                 let tm = workspace_manager.active().tabs.lock().unwrap();
                 let count = tm.tabs().len();
-                let url = tm.active_tab().map(|t| t.url.clone()).unwrap_or_default();
+                let url = tm.active_tab().map(|t| crash_report::loggable_url(&t.url, t.incognito)).unwrap_or_default().to_string();
                 (count, url)
             };
             crash_report::log_health(&crash_report::HealthSnapshot {
@@ -13546,7 +13546,9 @@ fn main() {
                     })
                     .unwrap_or_default();
                 restoring_tabs.remove(&tab_id);
-                tracing::warn!(tab_id, %url, "WebContent process terminated — reloading");
+                let incognito = is_isolated_tab(&workspace_manager, tab_id);
+                let loggable_url = crash_report::loggable_url(&url, incognito);
+                tracing::warn!(tab_id, url = loggable_url, "WebContent process terminated — reloading");
                 // Log to crash.log for post-mortem analysis.
                 let (pid, rss_mb) = workspace_manager.webview_of_tab(tab_id)
                     .map(|wv| {
@@ -13559,7 +13561,7 @@ fn main() {
                         (pid, rss_mb)
                     })
                     .unwrap_or((None, 0));
-                crash_report::log_webcontent_terminated(tab_id, &url, pid, rss_mb);
+                crash_report::log_webcontent_terminated(tab_id, loggable_url, pid, rss_mb);
                 // A page that reliably kills its WebContent process used to be
                 // reloaded forever, spawning XPC processes as fast as the OS
                 // killed them, with nothing on screen to say so. Reload once,
@@ -13568,7 +13570,7 @@ fn main() {
                 let crashes = webcontent_crashes.entry(tab_id).or_insert(0);
                 *crashes += 1;
                 if *crashes > MAX_CRASH_RELOADS {
-                    tracing::error!(tab_id, %url, crashes = *crashes,
+                    tracing::error!(tab_id, url = loggable_url, crashes = *crashes,
                         "WebContent keeps crashing — showing error page instead of reloading");
                     if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
                         let html = error_page_html::html(&url, "renderer-crash");
@@ -14585,14 +14587,16 @@ fn build_learning_prompt(tabs: &browser::TabManager, active_wv_id: usize, active
 		.find(|t| t.id == active_wv_id)
 		.map(|t| t.url.as_str())
 		.unwrap_or("");
-	let on_sensitive_page = sanitize::is_sensitive_page(active_url);
+	let on_private_tab = tab_list.iter().any(|t| t.id == active_wv_id && t.incognito);
+	let omit_page_text = on_private_tab || sanitize::is_sensitive_page(active_url);
 
 	let mut out = String::with_capacity(BUDGET);
 
 	// Open tabs (compact: title + sanitized URL per line)
 	if !tab_list.is_empty() {
 		out.push_str("Open tabs:\n");
-		for t in tab_list {
+		// Private tabs leave no trace, here neither.
+		for t in tab_list.iter().filter(|t| !t.incognito) {
 			let marker = if t.id == active_wv_id { " *" } else { "" };
 			let safe_url = sanitize::sanitize_url(&t.url);
 			let line = format!("- {}{} | {}\n", t.title, marker, safe_url);
@@ -14625,7 +14629,7 @@ fn build_learning_prompt(tabs: &browser::TabManager, active_wv_id: usize, active
 	}
 
 	// Active tab page text — skip entirely on sensitive pages
-	if !active_tab_text.is_empty() && !on_sensitive_page {
+	if !active_tab_text.is_empty() && !omit_page_text {
 		out.push_str("Active page text:\n");
 		// Clean: collapse whitespace, strip control chars
 		let cleaned: String = active_tab_text
@@ -14652,7 +14656,7 @@ fn build_learning_prompt(tabs: &browser::TabManager, active_wv_id: usize, active
 		let sanitized = sanitize::sanitize_text(trimmed.trim());
 		out.push_str(&sanitized);
 		out.push('\n');
-	} else if on_sensitive_page {
+	} else if omit_page_text {
 		out.push_str("Active page: [sensitive page — content omitted]\n");
 	}
 
@@ -16116,6 +16120,17 @@ mod persistence_and_paging_tests {
 		assert!(workspaces
 			.iter()
 			.all(|ws| !ws.tabs.lock().unwrap().has_visited_host("example.com")));
+	}
+
+	#[test]
+	fn the_learning_prompt_never_mentions_private_tabs() {
+		let mut tabs = browser::TabManager::new(10);
+		tabs.open("https://open.example/".into());
+		let private = tabs.open_incognito("https://private.example/".into());
+		tabs.ensure_contiguous();
+		let prompt = build_learning_prompt(&tabs, private, "secret page text").unwrap();
+		assert!(prompt.contains("open.example"));
+		assert!(!prompt.contains("private.example") && !prompt.contains("secret page text"));
 	}
 
 	#[test]

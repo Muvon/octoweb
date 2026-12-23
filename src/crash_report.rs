@@ -156,6 +156,15 @@ pub struct HealthSnapshot<'a> {
 	pub active_url: &'a str,
 }
 
+/// The URL as it may be written to disk: a private tab's never is.
+pub fn loggable_url(url: &str, incognito: bool) -> &str {
+	if incognito {
+		"(private tab)"
+	} else {
+		url
+	}
+}
+
 /// Append a HEALTH line — called every 30 s from the event loop.
 pub fn log_health(snap: &HealthSnapshot<'_>) {
 	append_line(&format!(
