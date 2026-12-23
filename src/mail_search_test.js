@@ -133,6 +133,11 @@ function identity(key, address, ...aliases) {
   return { key, address, default_from: address, identities: [address, ...aliases].map(a => ({ address: a, name: '' })) };
 }
 
+// A draft picked in the list: the page asks for it, and Rust sends the stored one.
+function openStored(page, stored) {
+  const ask = page.messages.filter(m => m.type === 'draft').pop();
+  page.mail.draft(Object.assign({}, stored.find(d => d.key === ask.key)));
+}
 // What Rust keeps of a page's drafts (mail.rs store_draft): the last write of
 // a key wins, attachments only when they come, newest first.
 function storedDrafts(messages, ws) {
@@ -592,6 +597,8 @@ function checkSearch(html) {
   const message = { id: 7, date: 1, subject: 'Proposal', from: {addr: 'a@x'}, to: [], cc: [], text: 'Context', seen: true, body_loaded: true };
   mail.thread({ account: 'from', thread: 'same', messages: [{ ...message, subject: 'Wrong conversation' }] });
   list.listeners.get('click')[0]({ target: { closest: selector => selector === '.row' ? { dataset: {i: '0'} } : null } });
+  assert.deepEqual(last(), { ws: 'team', type: 'draft', key: reply.key });
+  openStored({ messages, mail }, [reply]);
   assert.deepEqual(last(), { ws: 'team', type: 'thread', account: 'owner', thread: 'same' });
   mail.thread({ account: 'owner', thread: 'same', messages: [message] });
   assert.match(nodes.get('detail-pane').innerHTML, /<h1 class="subject">Proposal<\/h1>/);
@@ -638,6 +645,7 @@ function checkSearch(html) {
   mail.inbox({ view: { new_senders: [], important: [], other: [] }, drafts: [whole] });
   assert.match(list.innerHTML, /Typed more/);
   list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  openStored(page, [whole]);
   assert.match(nodes.get('detail-pane').innerHTML, /value="Typed more"/);
   assert.match(nodes.get('detail-pane').innerHTML, /shot\.png/);
   // A send that cannot go leaves the draft open and kept, as typed.
@@ -654,8 +662,10 @@ function checkSearch(html) {
   const view = { new_senders: [], important: [], other: [] };
   const again = boot(html);
   again.mail.setup({ ws: 'work', ai: true, accounts });
-  again.mail.inbox({ view, drafts: storedDrafts(messages, 'work') });
+  // The list can be a refresh behind, and never has the files.
+  again.mail.inbox({ view, drafts: storedDrafts(messages, 'work').map(d => Object.assign({}, d, { subject: 'Older words', attachments: [] })) });
   again.list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  openStored(again, storedDrafts(messages, 'work'));
   const pane = again.nodes.get('detail-pane').innerHTML;
   assert.ok(again.nodes.get('panel').classList.contains('detail'));
   assert.match(pane, /value="Typed more"/);
@@ -707,6 +717,7 @@ function checkSearch(html) {
   // Send carries the whole draft, attachments included, and a cancelled send
   // brings the draft back whole.
   third.list.listeners.get('click')[0]({ target: { closest: s => s === '.row' ? { dataset: { i: '0' } } : null } });
+  openStored(third, left);
   assert.match(third.nodes.get('detail-pane').innerHTML, /Resumed/);
   third.nodes.get('c-send').fire('click');
   const sent = third.messages.filter(m => m.type === 'send').pop();

@@ -3337,7 +3337,7 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 					|(id, account, at, thread)| serde_json::json!({"id": id, "account": account, "at": at, "thread": thread}),
 				)
 				.collect();
-			let drafts: Vec<serde_json::Value> = shared
+			let drafts: Vec<Draft> = shared
 				.store()
 				.drafts()
 				.into_iter()
@@ -3348,10 +3348,8 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				.map(|mut d| {
 					// Megabytes, and the list only says who it is for: the page
 					// asks for the draft (`PageRequest::Draft`) to open it.
-					let files = !std::mem::take(&mut d.attachments).is_empty();
-					let mut listed = serde_json::json!(d);
-					listed["files"] = files.into();
-					listed
+					d.attachments.clear();
+					d
 				})
 				.collect();
 			to_page(script(
@@ -5643,9 +5641,7 @@ mod tests {
 		.await;
 		let reopened = payload("thread");
 		assert_eq!(reopened["messages"][0]["subject"], "Contract");
-		let mut listed = inbox["drafts"][0].clone();
-		assert_eq!(listed.as_object_mut().unwrap().remove("files"), Some(false.into()));
-		assert_eq!(reopened["draft"], listed);
+		assert_eq!(reopened["draft"], inbox["drafts"][0]);
 		state.store().insert("a", INBOX, Some(1), true, true, &parsed);
 		assert!(mcp(&state, "work".into(), ids.clone(), create("", "")).await.is_err());
 		mcp(&state, "work".into(), ids.clone(), create("b", "My subject"))
@@ -5780,7 +5776,7 @@ mod tests {
 		assert_eq!(kept.subject, "Latest");
 		assert_eq!(kept.attachments.len(), 1);
 		assert_eq!(kept.attachments[0].data, "QUJD");
-		// The list says it has files, and only opening the draft brings them.
+		// The list goes without its files: only opening the draft brings them.
 		while rx.try_recv().is_ok() {}
 		let sent = || match rx.try_recv() {
 			Ok(Event::ToPage { script, .. }) => Some(script),
@@ -5788,7 +5784,7 @@ mod tests {
 		};
 		page(&state, "work".into(), ids.clone(), PageRequest::Inbox).await;
 		let inbox = sent().unwrap();
-		assert!(inbox.contains(r#""files":true"#) && !inbox.contains("QUJD"));
+		assert!(inbox.contains("new:k") && !inbox.contains("QUJD"));
 		let open = || PageRequest::Draft { key: "new:k".into() };
 		page(&state, "work".into(), ids.clone(), open()).await;
 		assert!(sent().unwrap().contains("QUJD"));

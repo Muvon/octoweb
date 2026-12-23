@@ -1000,7 +1000,8 @@ pub fn html(keybindings_json: &str) -> String {
       openThread(r.thread.account, r.thread.thread, false);
       detail.focus({ preventScroll: true });
     } else if (r.draft) {
-      if (r.draft.files) ipc({ type: 'draft', key: r.draft.key }); else openComposer(r.draft);
+      // The store has the latest words; this row has them as of the last refresh.
+      ipc({ type: 'draft', key: r.draft.key });
     }
   }
   function backToInbox() {
