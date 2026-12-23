@@ -920,7 +920,7 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
 
   query.addEventListener('input', function() { findMatch(false, true); });
   find.addEventListener('keydown', function(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') returnToShell();
     else if (e.key === 'Enter' && e.target === query) findMatch(e.shiftKey, false);
     else return;

@@ -2184,7 +2184,7 @@ pub fn html(keybindings_json: &str) -> String {
       if (label) label.textContent = writeLabel(d);
     });
     body.addEventListener('keydown', function(e) {
-      if (!e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      if (!e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return;
       const f = FORMATS.find(function(x) { return x.code === e.code && !!x.shift === e.shiftKey; });
       if (!f) return;
       e.preventDefault(); e.stopPropagation();
@@ -2207,7 +2207,7 @@ pub fn html(keybindings_json: &str) -> String {
     });
     const link = $('c-link');
     link.addEventListener('keydown', function(e) {
-      if (e.isComposing || (e.key !== 'Enter' && e.key !== 'Escape')) return;
+      if (e.isComposing || e.keyCode === 229 || (e.key !== 'Enter' && e.key !== 'Escape')) return;
       // Esc here closes the link field, not the composer.
       e.preventDefault(); e.stopPropagation();
       closeLink(e.key === 'Enter' ? linkUrl(link.value) : null);
@@ -2469,7 +2469,7 @@ pub fn html(keybindings_json: &str) -> String {
   }
   function wireWriter(d, box) {
     box.addEventListener('keydown', function(e) {
-      if (e.isComposing || !e.metaKey || e.shiftKey || e.altKey || e.ctrlKey || e.key.toLowerCase() !== 'j' || !canWrite(d)) return;
+      if (e.isComposing || e.keyCode === 229 || !e.metaKey || e.shiftKey || e.altKey || e.ctrlKey || e.key.toLowerCase() !== 'j' || !canWrite(d)) return;
       e.preventDefault(); e.stopPropagation();
       if (e.repeat) return;
       if (S.writers.has(d.key)) closeWriter(d); else openWriter(d);
@@ -2600,7 +2600,7 @@ pub fn html(keybindings_json: &str) -> String {
     return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
   }
   function onKey(e) {
-    if (e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
     // A held Escape must not dismiss the next layer after the first keydown.
     if (e.key === 'Escape' && e.repeat) { e.preventDefault(); return; }
     if (PV.m) {

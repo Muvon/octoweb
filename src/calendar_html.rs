@@ -919,7 +919,7 @@ pub fn html(keybindings_json: &str) -> String {
   });
   quick.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); quick.value = ''; S.quick = null; preview.classList.remove('show'); $('view').focus(); return; }
-    if (e.key !== 'Enter' || e.isComposing) return;
+    if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     e.stopPropagation();
     if (!S.quick || !quick.value.trim()) { if (!quick.value.trim()) openForm(null); return; }
@@ -1110,7 +1110,7 @@ pub fn html(keybindings_json: &str) -> String {
 
   function typing(e) { const t = e.target; return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
   document.addEventListener('keydown', function(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.target && e.target.id === 'sub-url') {
       if (e.key === 'Enter') { e.preventDefault(); subscribe(); }
       if (e.key === 'Escape') { e.preventDefault(); togglePop(false); }

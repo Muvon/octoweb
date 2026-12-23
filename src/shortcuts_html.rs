@@ -156,7 +156,7 @@ pub fn html() -> String {
         <div class="shortcut-list" id="global-list"></div>
       </div>
       <div class="shortcut-column">
-        <div class="col-title">Command palette <span id="cp-trigger" class="kbd">⌘⇧P</span></div>
+        <div class="col-title">Command palette <span id="cp-trigger" class="kbd">⇧⌘P</span></div>
         <div class="shortcut-list">
           <div class="row"><span class="row-label">Remove item</span><span class="keys"><kbd class="kbd">⌘</kbd><kbd class="kbd">W</kbd></span></div>
           <div class="row"><span class="row-label">Move down / up</span><span class="keys"><kbd class="kbd">⌃</kbd><kbd class="kbd">N</kbd>/<kbd class="kbd">P</kbd></span></div>
@@ -171,7 +171,7 @@ pub fn html() -> String {
         </div>
       </div>
       <div class="shortcut-column">
-        <div class="col-title">AI editor <span id="ie-trigger" class="kbd">⌘⇧E</span></div>
+        <div class="col-title">AI editor <span id="ie-trigger" class="kbd">⇧⌘E</span></div>
         <div class="shortcut-list">
           <div class="row"><span class="row-label">History older / newer</span><span class="keys"><kbd class="kbd">⌃</kbd><kbd class="kbd">P</kbd>/<kbd class="kbd">N</kbd></span></div>
           <div class="row"><span class="row-label">Submit</span><span class="keys"><kbd class="kbd">↵</kbd></span></div>

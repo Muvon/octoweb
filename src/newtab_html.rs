@@ -38,7 +38,7 @@ pub fn html(slots_json: &str, later_json: &str) -> String {
   <div class="slots" id="slots"></div>
   <p class="hint">
     <span><kbd class="kbd">⌘1</kbd>–<kbd class="kbd">⌘0</kbd> open slots</span>
-    <span><kbd class="kbd">⌘⇧1</kbd>–<kbd class="kbd">⌘⇧0</kbd> save current page</span>
+    <span><kbd class="kbd">⇧⌘1</kbd>–<kbd class="kbd">⇧⌘0</kbd> save current page</span>
   </p>
   <section class="later" id="later" hidden>
     <h2 class="later-title">Later <span id="later-count"></span> <span class="later-hint"><kbd class="kbd" id="later-shortcut"></kbd> saves the current page</span></h2>

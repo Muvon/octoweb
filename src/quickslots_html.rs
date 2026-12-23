@@ -332,7 +332,7 @@ pub fn html() -> String {
         lbl.textContent = 'Save page';
         el.appendChild(lbl);
 
-        el.title = 'Save current page (⌘⇧' + ((i + 1) % 10) + ')';
+        el.title = 'Save current page (⇧⌘' + ((i + 1) % 10) + ')';
 
         el.addEventListener('click', function() {
           window.ipc.postMessage(JSON.stringify({ type: 'quickslot_save', slot: i }));

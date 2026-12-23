@@ -511,7 +511,7 @@ pub fn html(keybindings_json: &str) -> String {
   text.addEventListener('click', function(e) { clickIn(text, e); });
 
   text.addEventListener('keydown', function(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       ipc({ type: 'hide' });
@@ -1056,7 +1056,7 @@ pub fn html(keybindings_json: &str) -> String {
   }
 
   addEl.addEventListener('keydown', function(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       addTask(e.shiftKey);
@@ -1089,7 +1089,7 @@ pub fn html(keybindings_json: &str) -> String {
   }
 
   listEl.addEventListener('keydown', function(e) {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     const k = e.key;
     // In a task's notes every key is text; Esc goes back to its row.
     if (e.target !== listEl) {

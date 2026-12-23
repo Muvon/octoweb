@@ -139,7 +139,7 @@ pub fn html() -> String {
     font-size: 11px;
     color: var(--label-2);
     line-height: 1.35;
-    max-width: 240px;
+    max-width: 340px;
   }
 
   .row-error {
@@ -478,7 +478,7 @@ pub fn html() -> String {
 
     <div class="tabs" role="tablist" aria-label="Settings">
       <button class="tab active" data-pane="tab-general">General</button>
-      <button class="tab" data-pane="tab-keybindings">Keyboard shortcuts</button>
+      <button class="tab" data-pane="tab-keybindings">Shortcuts</button>
       <button class="tab" data-pane="tab-mcp">MCP</button>
       <button class="tab" data-pane="tab-proxies">Proxies</button>
       <button class="tab" data-pane="tab-extensions">Extensions</button>
@@ -538,14 +538,14 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="max_history">Max history</label>
-          <span class="row-hint">Keep 0 or more total entries across sessions.</span>
+          <span class="row-hint">How many pages the history keeps. 0 keeps none.</span>
         </div>
         <input type="number" id="max_history" data-key="max_history" min="0" step="1">
       </div>
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" id="link_hints_sticky_label" for="link_hints_sticky">Keep link hints on</label>
-          <span class="row-hint"><span id="follow-link-key">⌘⇧F</span> hints stay through clicks, scrolling and page loads until you press it again.</span>
+          <span class="row-hint"><span id="follow-link-key">⇧⌘F</span> hints stay through clicks, scrolling and page loads until you press it again.</span>
         </div>
         <button class="toggle" id="link_hints_sticky" data-key="link_hints_sticky" role="switch" aria-checked="false" aria-labelledby="link_hints_sticky_label"></button>
       </div>
@@ -585,14 +585,14 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="window_width">Default width</label>
-          <span class="row-hint">Use an initial window width of at least 400 pixels.</span>
+          <span class="row-hint">Width of the window at launch, in pixels. At least 400.</span>
         </div>
         <input type="number" id="window_width" data-key="window_width" min="400" step="10">
       </div>
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="window_height">Default height</label>
-          <span class="row-hint">Use an initial window height of at least 300 pixels.</span>
+          <span class="row-hint">Height of the window at launch, in pixels. At least 300.</span>
         </div>
         <input type="number" id="window_height" data-key="window_height" min="300" step="10">
       </div>
@@ -610,7 +610,7 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="max_tabs">Max open tabs</label>
-          <span class="row-hint">Close least-recently-used tabs above this non-negative limit while keeping pages in history; 0 disables the limit.</span>
+          <span class="row-hint">Above this many tabs, the ones unused the longest close. Their pages stay in history. 0 means no limit.</span>
         </div>
         <input type="number" id="max_tabs" data-key="max_tabs" min="0" step="1">
       </div>
@@ -621,21 +621,21 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" id="ai_edit_auto_hide_label" for="ai_edit_auto_hide">Hide the editor after applying</label>
-          <span class="row-hint">Hide the <span id="inline-edit-key">⌘⇧E</span> modal after submit; show a loading cursor instead.</span>
+          <span class="row-hint">Hide the <span id="inline-edit-key">⇧⌘E</span> modal after submit; show a loading cursor instead.</span>
         </div>
         <button class="toggle" id="ai_edit_auto_hide" data-key="ai_edit_auto_hide" role="switch" aria-checked="false" aria-labelledby="ai_edit_auto_hide_label"></button>
       </div>
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="max_prompt_history">Editor prompt history size</label>
-          <span class="row-hint">Keep at least 10 prompts for recall via ⌃P / ⌃N inside the editor.</span>
+          <span class="row-hint">How many past prompts ⌃P and ⌃N bring back in the editor. At least 10.</span>
         </div>
         <input type="number" id="max_prompt_history" data-key="max_prompt_history" min="10" step="10">
       </div>
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="max_ai_prompt_history">Assistant prompt history size</label>
-          <span class="row-hint">Keep at least 10 prompts available for recall in the assistant sidebar.</span>
+          <span class="row-hint">How many past prompts ⌃P and ⌃N bring back in the assistant sidebar. At least 10.</span>
         </div>
         <input type="number" id="max_ai_prompt_history" data-key="max_ai_prompt_history" min="10" step="10">
       </div>
@@ -649,7 +649,7 @@ pub fn html() -> String {
       <div class="row with-hint">
         <div class="row-label-stack">
           <label class="row-label" for="learning_interval_min">Learning interval (min)</label>
-          <span class="row-hint">Run the learning agent at intervals of at least 5 minutes.</span>
+          <span class="row-hint">Minutes between runs of the learning agent. At least 5.</span>
         </div>
         <input type="number" id="learning_interval_min" data-key="learning_interval_min" min="5" step="5">
       </div>
@@ -1962,7 +1962,7 @@ pub fn html() -> String {
     mailList.innerHTML = mailAccounts.length
       ? mailAccounts.map(mailCard).join('')
       : '<div class="section proxy-empty"><div class="row-label">No mail accounts yet</div>' +
-        '<span class="kb-note">Add Gmail, iCloud, Namecheap Private Email or any IMAP account. Open the inbox with ⌘⇧I.</span></div>';
+        '<span class="kb-note">Add Gmail, iCloud, Namecheap Private Email or any IMAP account. Open the inbox with ⇧⌘I.</span></div>';
     var el = focusSelector && mailList.querySelector(focusSelector);
     if (el) el.focus();
   }

@@ -3133,8 +3133,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       <button class="suggestion-btn" data-prompt="Open the docs for this library and find the setup instructions">Find setup instructions in the docs</button>
     </div>
     <div id="welcome-shortcuts">
-      <div class="shortcut-row"><kbd>⌘⇧A</kbd> <span>Toggle this panel</span></div>
-      <div class="shortcut-row"><kbd>⌘⇧↩</kbd> <span>Fullscreen assistant</span></div>
+      <div class="shortcut-row"><kbd>⇧⌘A</kbd> <span>Toggle this panel</span></div>
+      <div class="shortcut-row"><kbd>⇧⌘↩</kbd> <span>Fullscreen assistant</span></div>
       <div class="shortcut-row"><kbd>⌘T</kbd> <span>New session</span></div>
       <div class="shortcut-row"><kbd>⌘W</kbd> <span>Close session</span></div>
       <div class="shortcut-row"><kbd>Tab</kbd> <span>Switch session</span></div>
