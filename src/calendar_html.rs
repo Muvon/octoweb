@@ -1053,6 +1053,8 @@ pub fn html(keybindings_json: &str) -> String {
       const op = ++S.op;
       S.ops[op] = 'rsvp';
       S.sheet.pending = true;
+      // Kept for a refusal: this is the very object the list holds.
+      S.sheet.answered = S.sheet.event.me;
       S.sheet.event.me = rsvp.dataset.rsvp;
       ipc({ type: 'rsvp', op: op, key: S.sheet.event.key, response: rsvp.dataset.rsvp });
       renderSheet();
@@ -1189,10 +1191,13 @@ pub fn html(keybindings_json: &str) -> String {
   window.addEventListener('blur', function() { ipc({ type: 'blur' }); });
 
   // The minute ticks: countdowns, the now line, and past events fading.
-  setInterval(function() {
+  function tick() {
+    if (document.hidden) return;
     renderNext();
-    if (!S.sheet || S.sheet.kind !== 'form') { S.keepScroll = true; if (S.view === 'agenda') renderAgenda(); else renderGrid(S.view === 'week' ? 7 : 1); }
-  }, 30000);
+    if (S.accounts.length && (!S.sheet || S.sheet.kind !== 'form')) { S.keepScroll = true; if (S.view === 'agenda') renderAgenda(); else renderGrid(S.view === 'week' ? 7 : 1); }
+  }
+  setInterval(tick, 30000);
+  document.addEventListener('visibilitychange', tick);
 
   // ── From Rust ──────────────────────────────────────────────────────────────
   window.__cal = {
@@ -1241,7 +1246,7 @@ pub fn html(keybindings_json: &str) -> String {
       if (kind === 'import' && S.sheet && S.sheet.kind === 'import') {
         if (ok) closeSheet(); else { S.sheet.saving = false; S.sheet.error = text; renderSheet(); }
       }
-      if (kind === 'rsvp' && S.sheet && S.sheet.kind === 'detail') { S.sheet.pending = false; if (!ok) { S.sheet.event.me = (find(S.sheet.key) || {}).me || S.sheet.event.me; } renderSheet(); }
+      if (kind === 'rsvp' && S.sheet && S.sheet.kind === 'detail') { S.sheet.pending = false; if (!ok) S.sheet.event.me = S.sheet.answered; renderSheet(); }
     },
     open: function(e) { if (!e) return; S.day = midnight(new Date(e.start * 1000)); load(); render(); openDetail(e); },
     draft: function(d) { openForm(d); },

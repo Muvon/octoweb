@@ -515,7 +515,8 @@ pub fn parse(text: &str, today: Date, now_minute: u32) -> Quick {
 	if timed {
 		let s = start.unwrap();
 		let len = match (end, length) {
-			(Some(e), _) => e.saturating_sub(s).max(5),
+			// An end before the start is on the next day: 10pm-2am.
+			(Some(e), _) => ((e + 1440 - s) % 1440).max(5),
 			(None, Some(l)) => l,
 			(None, None) => 60,
 		};
@@ -634,6 +635,14 @@ mod tests {
 
 		let q = p("Call at noon today");
 		assert_eq!((q.title.as_str(), q.date, q.start), ("Call", TODAY, hm(12, 0)));
+	}
+
+	#[test]
+	fn a_range_past_midnight_ends_the_next_day() {
+		let today = Date::parse("2026-10-20").unwrap();
+		let q = parse("Release night 10pm-2am", today, 9 * 60);
+		assert_eq!((q.date, q.start), (today, 22 * 60));
+		assert_eq!((q.end_date, q.end), (today.add_days(1), 2 * 60));
 	}
 
 	#[test]

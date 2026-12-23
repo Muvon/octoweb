@@ -216,6 +216,27 @@ pub async fn events(address: &str, cal: &Calendar, ctx: &Ctx, from: i64, to: i64
 	Ok(items.iter().filter_map(|e| occurrence(e, cal, address)).collect())
 }
 
+/// Everyone an edited event goes to. Replacing the list is all Graph offers, so
+/// the rooms, which the pane does not show, and who is optional come from the
+/// event as it is there.
+fn merged_attendees(current: &Value, draft: &Draft) -> Value {
+	let email = |a: &Value| a["emailAddress"]["address"].as_str().unwrap_or_default().to_ascii_lowercase();
+	let wanted: Vec<String> = draft.attendees.iter().map(|a| a.trim().to_ascii_lowercase()).collect();
+	let mut merged: Vec<Value> = current["attendees"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|a| a["type"].as_str() == Some("resource") || wanted.contains(&email(a)))
+		.map(|a| json!({ "emailAddress": a["emailAddress"], "type": a["type"] }))
+		.collect();
+	for address in &wanted {
+		if !merged.iter().any(|a| email(a) == *address) {
+			merged.push(json!({ "emailAddress": { "address": address }, "type": "required" }));
+		}
+	}
+	Value::Array(merged)
+}
+
 pub fn body(draft: &Draft, creating: bool) -> Value {
 	let when = |ts: i64, date: &str| {
 		if draft.all_day {
@@ -276,7 +297,10 @@ pub async fn save(cal: &Calendar, ctx: &Ctx, draft: &Draft, existing: Option<&Ca
 		}
 		Some(e) => {
 			let url = format!("{API}/me/events/{}", http::encode(&e.id));
+			let current = Request::new("GET", &format!("{url}?$select=attendees"));
+			let current: Value = check(http::send(ctx.apply(current)).await?)?;
 			let mut patch = body(draft, false);
+			patch["attendees"] = merged_attendees(&current, draft);
 			// Plain text in the pane: an unchanged body keeps its formatting.
 			if calendar::plain(&draft.description) == e.description {
 				patch.as_object_mut().expect("object").remove("body");
@@ -519,5 +543,26 @@ mod tests {
 		assert_eq!(b["recurrence"]["pattern"]["daysOfWeek"][0], "thursday");
 		assert_eq!(b["isOnlineMeeting"], true);
 		assert!(body(&d, false).get("recurrence").is_none());
+	}
+
+	#[test]
+	fn an_edit_keeps_rooms_and_optional_guests() {
+		let current = json!({ "attendees": [
+			{ "type": "optional", "emailAddress": { "address": "Anna@x.com", "name": "Anna" }, "status": { "response": "accepted" } },
+			{ "type": "required", "emailAddress": { "address": "gone@x.com" } },
+			{ "type": "resource", "emailAddress": { "address": "room1@x.com" } }
+		] });
+		let draft = Draft {
+			attendees: vec!["anna@x.com".into(), " New@x.com".into()],
+			..Default::default()
+		};
+		let merged = merged_attendees(&current, &draft);
+		let who: Vec<(&str, &str)> = merged
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|a| (a["emailAddress"]["address"].as_str().unwrap(), a["type"].as_str().unwrap()))
+			.collect();
+		assert_eq!(who, [("Anna@x.com", "optional"), ("room1@x.com", "resource"), ("new@x.com", "required")]);
 	}
 }

@@ -236,11 +236,20 @@ fn event_url(cal: &Calendar, id: &str) -> String {
 pub fn body(draft: &Draft, current: Option<&Value>) -> Value {
 	let zone = t::local_zone();
 	let when = |ts: i64, date: &str| {
-		if draft.all_day {
+		let mut when = if draft.all_day {
 			json!({ "date": date })
 		} else {
 			json!({ "dateTime": t::rfc3339_utc(ts), "timeZone": zone })
+		};
+		// An edit is merged into what is there, and an event with both a date and
+		// a time is refused: switching between them has to clear the other.
+		if current.is_some() {
+			let other: &[&str] = if draft.all_day { &["dateTime", "timeZone"] } else { &["date"] };
+			for field in other {
+				when[*field] = Value::Null;
+			}
 		}
+		when
 	};
 	let mut body = json!({
 		"summary": draft.title.trim(),
@@ -545,6 +554,12 @@ mod tests {
 		assert_eq!(emails, ["me@x.com", "anna@x.com", "new@x.com"]);
 		assert_eq!(edited["attendees"][1]["responseStatus"], "accepted");
 		assert!(edited.get("recurrence").is_none() && edited.get("conferenceData").is_none());
+		assert!(created["start"].get("date").is_none());
+		assert_eq!(edited["start"].get("date"), Some(&Value::Null), "a timed edit clears the all-day date");
+		draft.all_day = true;
+		draft.start_date = "2026-10-22".into();
+		let all_day = body(&draft, Some(&current));
+		assert_eq!(all_day["start"], json!({ "date": "2026-10-22", "dateTime": null, "timeZone": null }));
 	}
 
 	#[test]

@@ -437,6 +437,13 @@ fn duration(v: &str) -> Option<i64> {
 }
 
 /// The VEVENTs of a calendar object; alarms and other nested parts skipped.
+/// An attendee that is a room or a thing, not a person.
+fn is_resource(attendee: &Prop) -> bool {
+	attendee
+		.param("CUTYPE")
+		.is_some_and(|c| c.eq_ignore_ascii_case("ROOM") || c.eq_ignore_ascii_case("RESOURCE"))
+}
+
 pub fn parse_ics(text: &str, address: &str) -> Vec<VEvent> {
 	let mut out = Vec::new();
 	let mut current: Option<VEvent> = None;
@@ -492,9 +499,7 @@ pub fn parse_ics(text: &str, address: &str) -> Vec<VEvent> {
 			"TRANSP" => ev.transparent = p.value.eq_ignore_ascii_case("TRANSPARENT"),
 			"ORGANIZER" => ev.organizer = mailto(&p.value),
 			"ATTENDEE" => {
-				if p.param("CUTYPE")
-					.is_some_and(|c| c.eq_ignore_ascii_case("ROOM") || c.eq_ignore_ascii_case("RESOURCE"))
-				{
+				if is_resource(&p) {
 					continue;
 				}
 				let email = mailto(&p.value);
@@ -1151,7 +1156,9 @@ pub fn edit_ics(text: &str, draft: &Draft, address: &str, keep_description: bool
 				"ORGANIZER" => organizer = mailto(&value),
 				"ATTENDEE" => {
 					let email = mailto(&value);
-					if email != organizer && !wanted.contains(&email) {
+					// The pane shows no rooms, so the draft cannot say they stay.
+					let room = parse_line(&line).is_some_and(|p| is_resource(&p));
+					if email != organizer && !room && !wanted.contains(&email) {
 						continue;
 					}
 					seen_attendees.push(email);
@@ -1691,12 +1698,13 @@ END:VCALENDAR\r\n";
 		edit.attendees = vec![];
 		edit.start += 3600;
 		edit.end += 3600;
-		let original = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nX-KEEP:yes\r\nSEQUENCE:2\r\nSUMMARY:old\r\nDTSTART:20261022T080000Z\r\nDURATION:PT1H\r\nORGANIZER:mailto:me@x.com\r\nATTENDEE:mailto:me@x.com\r\nATTENDEE:mailto:anna@x.com\r\nBEGIN:VALARM\r\nDESCRIPTION:a\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+		let original = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u1\r\nX-KEEP:yes\r\nSEQUENCE:2\r\nSUMMARY:old\r\nDTSTART:20261022T080000Z\r\nDURATION:PT1H\r\nORGANIZER:mailto:me@x.com\r\nATTENDEE:mailto:me@x.com\r\nATTENDEE:mailto:anna@x.com\r\nATTENDEE;CUTYPE=ROOM:mailto:room1@x.com\r\nBEGIN:VALARM\r\nDESCRIPTION:a\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 		let edited = edit_ics(original, &edit, "me@x.com", false);
 		assert!(
 			edited.contains("X-KEEP:yes\r\n") && edited.contains("SEQUENCE:3\r\n") && edited.contains("BEGIN:VALARM")
 		);
 		assert!(!edited.contains("anna@x.com") && !edited.contains("DURATION"));
+		assert!(edited.contains("room1@x.com"), "a room stays booked");
 		let e = &parse_ics(&edited, "me@x.com")[0];
 		assert_eq!(e.summary, "Lunch");
 		assert_eq!(e.start.as_ref().unwrap().ts(), 1_792_659_600);

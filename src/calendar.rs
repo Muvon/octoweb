@@ -692,6 +692,12 @@ pub fn free_times(
 		hidden,
 	);
 	let mut slots = free_slots(&events, today, span, day_start, day_end, 30 * 60);
+	keep_first_days(&mut slots, days);
+	availability_text(&slots, &t::local_zone())
+}
+
+/// Drop what lies past the first `days` days that have a slot.
+fn keep_first_days(slots: &mut Vec<(i64, i64)>, days: i64) {
 	let mut seen_days = Vec::new();
 	slots.retain(|(s, _)| {
 		let d = t::local_date(*s);
@@ -700,7 +706,6 @@ pub fn free_times(
 		}
 		seen_days.len() as i64 <= days
 	});
-	availability_text(&slots, &t::local_zone())
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────────
@@ -1947,7 +1952,7 @@ pub fn answer(
 				t::local_midnight(first.add_days(span)),
 				hidden,
 			);
-			let slots = free_slots(
+			let mut slots = free_slots(
 				&events,
 				first,
 				span,
@@ -1955,6 +1960,7 @@ pub fn answer(
 				day.1,
 				minutes.unwrap_or(30).clamp(5, 480) * 60,
 			);
+			keep_first_days(&mut slots, days);
 			let text = availability_text(&slots, &t::local_zone());
 			Ok(if text.is_empty() {
 				"No free time in working hours on those days.".into()
@@ -2178,6 +2184,18 @@ mod tests {
 		);
 		let fresh = event("fresh", now - 60, now + 1800);
 		assert_eq!(next_meeting(&[fresh, next], now).map(|e| e.key.as_str()), Some("fresh"));
+	}
+
+	#[test]
+	fn free_time_covers_no_more_days_than_asked() {
+		let monday = Date::parse("2026-10-19").unwrap();
+		let slot = |day: i64, hour: u32| {
+			let start = t::local_ts(monday.add_days(day), hour * 60);
+			(start, start + 3600)
+		};
+		let mut slots = vec![slot(0, 9), slot(0, 14), slot(1, 9), slot(4, 9)];
+		keep_first_days(&mut slots, 1);
+		assert_eq!(slots, [slot(0, 9), slot(0, 14)]);
 	}
 
 	#[test]
