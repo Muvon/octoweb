@@ -20,7 +20,7 @@
 //! it — discarding typed text, scroll position and SPA state — as soon as the
 //! agent pauses for a model turn under memory pressure.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -247,9 +247,135 @@ impl AgentTabs {
 	}
 }
 
+/// How long a call waits for its tab to load. Well within the 30 s it has.
+pub const LOAD_WAIT: Duration = Duration::from_secs(8);
+
+/// Calls for a tab that had to be loaded first. Run on the blank or frozen page
+/// it starts as, they would read or click nothing.
+pub struct WaitingCalls<T> {
+	/// Tabs loaded again after sleeping, until their page has finished.
+	waking: HashSet<usize>,
+	held: HashMap<usize, (Instant, Vec<T>)>,
+	/// Calls whose tab is loaded, or gone, or took too long, with that tab: one
+	/// sent to "the current tab" stays with the tab that was current.
+	ready: VecDeque<(usize, T)>,
+}
+
+impl<T> Default for WaitingCalls<T> {
+	fn default() -> Self {
+		Self {
+			waking: HashSet::new(),
+			held: HashMap::new(),
+			ready: VecDeque::new(),
+		}
+	}
+}
+
+impl<T> WaitingCalls<T> {
+	pub fn tab_wakes(&mut self, tab: usize) {
+		self.waking.insert(tab);
+	}
+
+	/// Whether a call for `tab` waits. Behind another that does, it does too:
+	/// calls run in the order they came.
+	pub fn must_wait(&self, tab: usize) -> bool {
+		self.waking.contains(&tab) || self.held.contains_key(&tab)
+	}
+
+	pub fn hold(&mut self, tab: usize, call: T, now: Instant) {
+		self.held.entry(tab).or_insert_with(|| (now, Vec::new())).1.push(call);
+	}
+
+	/// `tab` has loaded, or is gone: its calls run.
+	pub fn release(&mut self, tab: usize) {
+		self.waking.remove(&tab);
+		if let Some((_, calls)) = self.held.remove(&tab) {
+			self.ready.extend(calls.into_iter().map(|call| (tab, call)));
+		}
+	}
+
+	/// Release the calls that waited long enough. Returns their tabs.
+	pub fn release_overdue(&mut self, now: Instant) -> Vec<usize> {
+		let overdue = |since: Instant| now.duration_since(since) >= LOAD_WAIT;
+		let tabs: Vec<usize> = self
+			.held
+			.iter()
+			.filter(|(_, (since, _))| overdue(*since))
+			.map(|(&tab, _)| tab)
+			.collect();
+		for &tab in &tabs {
+			self.release(tab);
+		}
+		tabs
+	}
+
+	pub fn next_ready(&mut self) -> Option<(usize, T)> {
+		self.ready.pop_front()
+	}
+
+	/// Drop every call that has not run. The tabs go on loading.
+	pub fn drop_calls(&mut self) {
+		self.held.clear();
+		self.ready.clear();
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn calls_wait_for_their_tab_and_run_in_order() {
+		let t0 = Instant::now();
+		let mut calls = WaitingCalls::default();
+		assert!(!calls.must_wait(1), "a tab that is awake");
+		calls.tab_wakes(1);
+		calls.tab_wakes(2);
+		assert!(calls.must_wait(1), "woken by a click, with no call yet");
+		calls.hold(1, "snapshot", t0);
+		calls.hold(2, "other tab", t0);
+		calls.hold(1, "click", t0);
+		assert!(calls.next_ready().is_none());
+		calls.release(1);
+		assert!(!calls.must_wait(1) && calls.must_wait(2));
+		assert_eq!(calls.next_ready(), Some((1, "snapshot")));
+		assert_eq!(calls.next_ready(), Some((1, "click")));
+		assert!(calls.next_ready().is_none());
+		// The page finishing again, or the tab closing after, runs nothing twice.
+		calls.release(1);
+		assert!(calls.next_ready().is_none());
+	}
+
+	#[test]
+	fn calls_for_a_page_that_never_loads_run_after_the_wait() {
+		let t0 = Instant::now();
+		let mut calls = WaitingCalls::default();
+		calls.tab_wakes(1);
+		calls.hold(1, "first", t0);
+		calls.hold(1, "late", t0 + LOAD_WAIT / 2);
+		assert!(calls
+			.release_overdue(t0 + LOAD_WAIT - Duration::from_millis(1))
+			.is_empty());
+		assert_eq!(calls.release_overdue(t0 + LOAD_WAIT), [1]);
+		assert_eq!(calls.next_ready(), Some((1, "first")));
+		assert_eq!(calls.next_ready(), Some((1, "late")));
+		assert!(!calls.must_wait(1), "the next call does not wait again");
+		assert!(calls.release_overdue(t0 + LOAD_WAIT * 2).is_empty());
+	}
+
+	#[test]
+	fn dropped_calls_never_run() {
+		let t0 = Instant::now();
+		let mut calls = WaitingCalls::default();
+		calls.tab_wakes(1);
+		calls.hold(1, "held", t0);
+		calls.tab_wakes(2);
+		calls.hold(2, "ready", t0);
+		calls.release(2);
+		calls.drop_calls();
+		calls.release(1);
+		assert!(calls.next_ready().is_none());
+	}
 
 	#[test]
 	fn touched_tab_is_awake_then_protected_then_forgotten() {
