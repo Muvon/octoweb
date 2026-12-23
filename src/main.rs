@@ -1886,8 +1886,7 @@ fn main() {
 	let overall_active_url = session
 		.as_ref()
 		.and_then(|s| s.workspaces.iter().find(|ws| ws.id == overall_active_workspace_id))
-		.map(|ws| ws.active_tab_url.as_str())
-		.filter(|s| !s.is_empty())
+		.and_then(|ws| ws.tab_to_show())
 		.unwrap_or(&start_url)
 		.to_string();
 

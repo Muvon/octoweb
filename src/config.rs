@@ -30,6 +30,15 @@ pub struct WorkspaceSession {
 	pub active_tab_url: String,
 }
 
+impl WorkspaceSession {
+	/// The address of the tab to open on. The active one is not among the saved
+	/// tabs when it was private: then it is the first, never a blank window.
+	pub fn tab_to_show(&self) -> Option<&str> {
+		let active = self.tabs.iter().find(|t| t.url == self.active_tab_url);
+		active.or(self.tabs.first()).map(|t| t.url.as_str())
+	}
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SessionData {
 	pub workspaces: Vec<WorkspaceSession>,
@@ -1293,6 +1302,33 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_restored_window_always_opens_on_a_saved_tab() {
+		let session = |tabs: &[&str], active: &str| WorkspaceSession {
+			id: "default".into(),
+			name: String::new(),
+			color: String::new(),
+			data_store_id: None,
+			tabs: tabs
+				.iter()
+				.map(|url| SessionTab {
+					url: url.to_string(),
+					title: String::new(),
+					block_autoplay: false,
+				})
+				.collect(),
+			active_tab_url: active.into(),
+		};
+		assert_eq!(session(&["a", "b"], "b").tab_to_show(), Some("b"));
+		assert_eq!(
+			session(&["a", "b"], "").tab_to_show(),
+			Some("a"),
+			"a private tab was active"
+		);
+		assert_eq!(session(&["a"], "gone").tab_to_show(), Some("a"));
+		assert_eq!(session(&[], "b").tab_to_show(), None, "the home page opens");
+	}
 
 	#[test]
 	fn a_history_update_touches_only_its_part() {
