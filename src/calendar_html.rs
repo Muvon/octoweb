@@ -297,7 +297,7 @@ pub fn html(keybindings_json: &str) -> String {
   const S = {
     ws: null, accounts: [], calendars: [], hidden: [], prefs: {}, status: {},
     view: 'agenda', day: midnight(new Date()), events: [], range: null, loaded: false,
-    sel: null, sheet: null, next: null, fullscreen: false, chords: {}, op: 0, ops: {},
+    sel: null, sheet: null, next: null, fullscreen: false, chords: {}, op: 0, ops: {}, answers: {},
     quickId: 0, quick: null, syncing: false, pickedView: false,
     tasks: [], noted: [], preps: {}, ai: {}, aiMsg: {}
   };
@@ -1053,8 +1053,9 @@ pub fn html(keybindings_json: &str) -> String {
       const op = ++S.op;
       S.ops[op] = 'rsvp';
       S.sheet.pending = true;
-      // Kept for a refusal: this is the very object the list holds.
-      S.sheet.answered = S.sheet.event.me;
+      // Put back on a refusal, whatever is open by then: this is the very
+      // object the list holds.
+      S.answers[op] = { event: S.sheet.event, me: S.sheet.event.me };
       S.sheet.event.me = rsvp.dataset.rsvp;
       ipc({ type: 'rsvp', op: op, key: S.sheet.event.key, response: rsvp.dataset.rsvp });
       renderSheet();
@@ -1246,7 +1247,12 @@ pub fn html(keybindings_json: &str) -> String {
       if (kind === 'import' && S.sheet && S.sheet.kind === 'import') {
         if (ok) closeSheet(); else { S.sheet.saving = false; S.sheet.error = text; renderSheet(); }
       }
-      if (kind === 'rsvp' && S.sheet && S.sheet.kind === 'detail') { S.sheet.pending = false; if (!ok) S.sheet.event.me = S.sheet.answered; renderSheet(); }
+      if (kind === 'rsvp') {
+        const answer = S.answers[op];
+        delete S.answers[op];
+        if (!ok) answer.event.me = answer.me;
+        if (S.sheet && S.sheet.kind === 'detail') { if (S.sheet.event === answer.event) S.sheet.pending = false; renderSheet(); }
+      }
     },
     open: function(e) { if (!e) return; S.day = midnight(new Date(e.start * 1000)); load(); render(); openDetail(e); },
     draft: function(d) { openForm(d); },

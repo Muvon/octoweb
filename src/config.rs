@@ -61,7 +61,14 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 	name.push(format!(".{pid}.{n}.tmp"));
 	let tmp = path.with_file_name(name);
 
-	if let Err(e) = fs::write(&tmp, contents).and_then(|()| fs::rename(&tmp, path)) {
+	let written = fs::write(&tmp, contents).and_then(|()| {
+		// A file the user made private stays so.
+		if let Ok(current) = fs::metadata(path) {
+			fs::set_permissions(&tmp, current.permissions())?;
+		}
+		fs::rename(&tmp, path)
+	});
+	if let Err(e) = written {
 		// Unique tmp names are never reused, so remove it or it is orphaned.
 		let _ = fs::remove_file(&tmp);
 		return Err(e);
@@ -1474,10 +1481,13 @@ mod tests {
 		let first = r#"{"version":"0.1"}"#;
 		write_atomic(&path, first).unwrap();
 		assert_eq!(fs::read_to_string(&path).unwrap(), first);
+		use std::os::unix::fs::PermissionsExt;
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 		// Second write
 		let second = r#"{"ver":"0.2"}"#;
 		write_atomic(&path, second).unwrap();
 		assert_eq!(fs::read_to_string(&path).unwrap(), second);
+		assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

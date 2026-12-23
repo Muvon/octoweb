@@ -1690,7 +1690,12 @@ pub fn html() -> String {
     if (!permOpen || !permState) return;
     if (permMode === 'prompt' && !permState.prompt) permMode = 'manage';
     // Each state change rebuilds the popover: keep the keyboard on its button.
-    var focused = Array.prototype.indexOf.call(permPop.querySelectorAll('button'), document.activeElement);
+    // Not when it turns into a question: Return meant for the button that was
+    // there would allow what the page asks.
+    var shows = permMode === 'prompt' ? 'prompt ' + permState.prompt.id : permMode;
+    var focused = permPop.dataset.shows === shows
+      ? Array.prototype.indexOf.call(permPop.querySelectorAll('button'), document.activeElement) : -1;
+    permPop.dataset.shows = shows;
     permPop.replaceChildren();
     if (permMode === 'prompt') renderPermPrompt(); else renderPermManage();
     var buttons = permPop.querySelectorAll('button');

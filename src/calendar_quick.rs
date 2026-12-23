@@ -445,7 +445,7 @@ pub fn parse(text: &str, today: Date, now_minute: u32) -> Quick {
 			let s = start.unwrap();
 			if let Some((s2, e)) = clock_range(&min_to_clock(s), raw) {
 				start = Some(s2.max(s));
-				end = Some(if e <= s { e + 12 * 60 } else { e });
+				end = Some(e);
 			}
 			take = 2;
 		} else if matches!(word, "noon" | "midday" | "midnight") {
@@ -643,6 +643,16 @@ mod tests {
 		let q = parse("Release night 10pm-2am", today, 9 * 60);
 		assert_eq!((q.date, q.start), (today, 22 * 60));
 		assert_eq!((q.end_date, q.end), (today.add_days(1), 2 * 60));
+		for text in ["Release night 10pm to 2am", "Release night 22:00 to 2am"] {
+			let q = parse(text, today, 9 * 60);
+			assert_eq!(
+				(q.start, q.end_date, q.end),
+				(22 * 60, today.add_days(1), 2 * 60),
+				"{text}"
+			);
+		}
+		let q = parse("Lunch 11am to 1", today, 9 * 60);
+		assert_eq!((q.start, q.end_date, q.end), (11 * 60, today, 13 * 60));
 	}
 
 	#[test]

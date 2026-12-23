@@ -667,7 +667,10 @@ pub const COMBINED_SCRIPT: &str = r#"
       var nodes = [], walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), n;
       // Numeric whatToShow is ~10x faster than a callback-based filter.
       while ((n = walker.nextNode())) {
-        if (n.parentElement.checkVisibility({ visibilityProperty: true })) nodes.push(n);
+        var box = n.parentElement;
+        // `display: contents` has no box of its own, though its text shows.
+        while (box && !box.checkVisibility({ visibilityProperty: true }) && getComputedStyle(box).display === 'contents') box = box.parentElement;
+        if (box && box.checkVisibility({ visibilityProperty: true })) nodes.push(n);
       }
       return nodes;
     }
@@ -783,25 +786,42 @@ pub const COMBINED_SCRIPT: &str = r#"
   window.__inlineEditReplace = function(newText) {
     var edit = window.__octoweb_edit;
     if (!edit) return;
+    window.__octoweb_edit = null;
+
+    // The user may have gone on to another field while the answer was written.
+    var sel = window.getSelection();
+    var was = document.activeElement;
+    var kept = sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
 
     // Typed in rather than set, so ⌘Z takes it back and the page's own editor
     // hears of it: React puts back a value set by script.
     if (edit.type === 'input') {
       edit.element.focus();
-      edit.element.setSelectionRange(edit.start, edit.end);
+      // Gone or disabled by now: the text would land in some other field.
+      if (document.activeElement !== edit.element) return;
+      // Email and number fields have no positions; the caret is where it was.
+      if (edit.start !== null) edit.element.setSelectionRange(edit.start, edit.end);
     } else {
-      var sel = window.getSelection();
       sel.removeAllRanges();
       sel.addRange(edit.range);
     }
-    var typed = newText ? document.execCommand('insertText', false, newText) : document.execCommand('delete');
+    var typed;
+    if (newText) typed = document.execCommand('insertText', false, newText);
+    // With nothing selected, deleting would take the character before the caret.
+    else typed = edit.type === 'input' && edit.start === edit.end ? true : document.execCommand('delete');
     // Text of the page itself, which cannot be typed into.
     if (!typed && edit.type === 'range') {
       edit.range.deleteContents();
       edit.range.insertNode(document.createTextNode(newText));
     }
 
-    window.__octoweb_edit = null;
+    if (was && was !== document.body && was !== document.activeElement) {
+      was.focus();
+      if (was.isContentEditable && kept) {
+        sel.removeAllRanges();
+        sel.addRange(kept);
+      }
+    }
   };
 
   // ── MCP observability: console + network ring buffers, listener tagging ──

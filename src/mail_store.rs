@@ -980,10 +980,7 @@ impl Store {
 		let mut view = InboxView::default();
 		let mut other: HashMap<String, SenderGroup> = HashMap::new();
 		for account in accounts {
-			let mut stmt = self
-				.conn
-				.prepare_cached(threads)
-				.expect("inbox threads");
+			let mut stmt = self.conn.prepare_cached(threads).expect("inbox threads");
 			let threads: Vec<String> = stmt
 				.query_map(params![account.key], |r| r.get(0))
 				.expect("inbox threads")
@@ -1424,14 +1421,16 @@ impl Store {
 			.collect()
 	}
 
-	/// Next time a snooze or reminder falls due, to sleep until then.
-	pub fn next_due(&self) -> Option<i64> {
+	/// The next time after `now` a snooze, reminder or queued message falls due,
+	/// to sleep until then. What was due and is still there waits for something
+	/// else, such as the password of its account.
+	pub fn next_due(&self, now: i64) -> Option<i64> {
 		self.conn
 			.query_row(
 				"SELECT MIN(t) FROM (SELECT snooze_until AS t FROM threads WHERE snooze_until IS NOT NULL
                    UNION ALL SELECT remind_at FROM threads WHERE remind_at IS NOT NULL
-                   UNION ALL SELECT send_at FROM outbox)",
-				[],
+                   UNION ALL SELECT send_at FROM outbox) WHERE t > ?1",
+				[now],
 				|r| r.get(0),
 			)
 			.expect("next due")

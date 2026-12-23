@@ -1366,9 +1366,7 @@ fn counts(shared: &Shared) {
 	let store = shared.store();
 	let counts = accounts
 		.iter()
-		.map(|a| {
-			(a.key.clone(), store.unread_important(a, now))
-		})
+		.map(|a| (a.key.clone(), store.unread_important(a, now)))
 		.collect();
 	drop(store);
 	shared.emit(Event::Counts(counts));
@@ -4611,11 +4609,8 @@ async fn clock(shared: Arc<Shared>) {
 			changed(&shared, accounts);
 		}
 		send_due(&shared).await;
-		let next = shared.store().next_due();
-		// What was due and is still there waits for something else, such as the
-		// password of its account: looking again every second would not help.
+		let next = shared.store().next_due(now);
 		let sleep = next
-			.filter(|t| *t > now)
 			.map(|t| Duration::from_secs((t - now) as u64).min(CLOCK_MAX_SLEEP))
 			.unwrap_or(CLOCK_MAX_SLEEP);
 		tokio::select! {

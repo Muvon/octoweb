@@ -98,7 +98,17 @@ fn looks_like_localhost(input: &str) -> bool {
 }
 
 fn ipv4_host(input: &str) -> Option<std::net::Ipv4Addr> {
-	host_part(input).split(':').next()?.parse().ok()
+	// Not `Ipv4Addr::parse`: it refuses the leading zeros routers are fond of.
+	let mut octets = [0u8; 4];
+	let mut parts = host_part(input).split(':').next()?.split('.');
+	for octet in &mut octets {
+		let part = parts.next()?;
+		if !part.chars().all(|c| c.is_ascii_digit()) {
+			return None;
+		}
+		*octet = part.parse().ok()?;
+	}
+	parts.next().is_none().then(|| octets.into())
 }
 
 fn looks_like_domain(input: &str) -> bool {
@@ -113,10 +123,7 @@ fn looks_like_domain(input: &str) -> bool {
 		return false;
 	}
 	// No top-level domain is all digits: `3.14` and `2.0.1` are searches.
-	if labels
-		.last()
-		.is_some_and(|tld| tld.chars().all(|c| c.is_ascii_digit()))
-	{
+	if labels.last().is_some_and(|tld| tld.chars().all(|c| c.is_ascii_digit())) {
 		return false;
 	}
 
@@ -233,10 +240,21 @@ mod tests {
 
 	#[test]
 	fn local_network_addresses_get_plain_http() {
-		for host in ["127.0.0.1:3000", "192.168.1.1", "10.0.0.2/admin", "172.16.0.1", "0.0.0.0:8000"] {
+		for host in [
+			"127.0.0.1:3000",
+			"192.168.1.1",
+			"192.168.001.001",
+			"10.0.0.2/admin",
+			"172.16.0.1",
+			"0.0.0.0:8000",
+		] {
 			assert_eq!(resolve_url(host, SEARCH), format!("http://{host}"));
 		}
-		assert_eq!(resolve_url("172.32.0.1", SEARCH), "https://172.32.0.1", "not a private range");
+		assert_eq!(
+			resolve_url("172.32.0.1", SEARCH),
+			"https://172.32.0.1",
+			"not a private range"
+		);
 	}
 
 	#[test]

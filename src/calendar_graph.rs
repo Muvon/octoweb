@@ -220,7 +220,12 @@ pub async fn events(address: &str, cal: &Calendar, ctx: &Ctx, from: i64, to: i64
 /// the rooms, which the pane does not show, and who is optional come from the
 /// event as it is there.
 fn merged_attendees(current: &Value, draft: &Draft) -> Value {
-	let email = |a: &Value| a["emailAddress"]["address"].as_str().unwrap_or_default().to_ascii_lowercase();
+	let email = |a: &Value| {
+		a["emailAddress"]["address"]
+			.as_str()
+			.unwrap_or_default()
+			.to_ascii_lowercase()
+	};
 	let wanted: Vec<String> = draft.attendees.iter().map(|a| a.trim().to_ascii_lowercase()).collect();
 	let mut merged: Vec<Value> = current["attendees"]
 		.as_array()
@@ -561,8 +566,20 @@ mod tests {
 			.as_array()
 			.unwrap()
 			.iter()
-			.map(|a| (a["emailAddress"]["address"].as_str().unwrap(), a["type"].as_str().unwrap()))
+			.map(|a| {
+				(
+					a["emailAddress"]["address"].as_str().unwrap(),
+					a["type"].as_str().unwrap(),
+				)
+			})
 			.collect();
-		assert_eq!(who, [("Anna@x.com", "optional"), ("room1@x.com", "resource"), ("new@x.com", "required")]);
+		assert_eq!(
+			who,
+			[
+				("Anna@x.com", "optional"),
+				("room1@x.com", "resource"),
+				("new@x.com", "required")
+			]
+		);
 	}
 }

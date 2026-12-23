@@ -302,7 +302,10 @@ const WINDOWS_ZONES: &[(&str, &str)] = &[
 
 fn zone(tzid: &str) -> Option<objc2::rc::Retained<NSTimeZone>> {
 	let mut name = tzid.trim().trim_matches('"').trim_start_matches('/');
-	if let Some((_, iana)) = WINDOWS_ZONES.iter().find(|(windows, _)| windows.eq_ignore_ascii_case(name)) {
+	if let Some((_, iana)) = WINDOWS_ZONES
+		.iter()
+		.find(|(windows, _)| windows.eq_ignore_ascii_case(name))
+	{
 		name = iana;
 	}
 	// Some clients prefix the IANA name: `/mozilla.org/20050126_1/Europe/Berlin`.
@@ -444,7 +447,10 @@ mod tests {
 			zone_ts("Eastern Standard Time", day, 9 * 60),
 			zone_ts("America/New_York", day, 9 * 60)
 		);
-		assert_eq!(zone_name("\"w. europe standard time\"").as_deref(), Some("Europe/Berlin"));
+		assert_eq!(
+			zone_name("\"w. europe standard time\"").as_deref(),
+			Some("Europe/Berlin")
+		);
 		for (windows, iana) in WINDOWS_ZONES {
 			assert!(zone(windows).is_some(), "{windows}: the system does not know {iana}");
 		}

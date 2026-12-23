@@ -1977,6 +1977,12 @@ pub fn html() -> String {
   function renderMailKeepFocus() {
     var active = document.activeElement;
     if (active && mailList.contains(active) && active.tagName !== 'BUTTON') {
+      // Aliases that arrived have no rows to update in place.
+      var rowsMatch = mailAccounts.every(function(a, i) {
+        var card = mailList.querySelector('[data-mail-i="' + i + '"]');
+        return !card || !card.querySelector('.proxy-status') || card.querySelectorAll('.alias-group').length === (a.aliases || []).length;
+      });
+      if (!rowsMatch) { renderMailAfterEdit(); return; }
       mailAccounts.forEach(function(_, i) { refreshMailCard(i); });
       return;
     }
@@ -2120,7 +2126,7 @@ pub fn html() -> String {
     if (!el.dataset.mail) return;
     var field = el.dataset.mail;
     var value = field === 'signature' ? el.value : el.value.trim();
-    var shape = function() { return [a.provider, a.auth, a.has_password, a.has_client_secret].join(); };
+    var shape = function() { return [a.provider, a.auth, a.has_password, a.has_client_secret, ownClient(a)].join(); };
     var before = shape();
     if (field === 'password') {
       if (!el.value) return;
