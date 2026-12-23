@@ -1126,7 +1126,7 @@ pub fn html(keybindings_json: &str) -> String {
   function typing(e) { const t = e.target; return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable); }
   document.addEventListener('keydown', function(e) {
     if (e.isComposing || e.keyCode === 229) return;
-    if (e.target && e.target.id === 'sub-url') {
+    if (e.target && e.target.id === 'sub-url' && e.key !== 'Tab') {
       if (e.key === 'Enter') { e.preventDefault(); subscribe(); }
       if (e.key === 'Escape') { e.preventDefault(); togglePop(false); }
       return;

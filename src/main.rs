@@ -1827,6 +1827,8 @@ fn main() {
 	// restored with a snapshot — the snapshot HTML loads first, then on
 	// PageLoadFinished we navigate to the real URL.
 	let mut deferred_nav: HashMap<usize, String> = HashMap::new();
+	// Tabs loaded again after sleeping, until their page has finished.
+	let mut waking_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 	// Tabs currently mid-snapshot-restore.  While a tab is in this set,
 	// BrowserUrlChanged events carrying "about:blank" are suppressed so the
 	// real URL in TabManager is not clobbered by the transient snapshot load.
@@ -1850,8 +1852,20 @@ fn main() {
 	// Commands for a tab that had to be loaded first, with when it began: run on
 	// the blank or frozen page it starts as, they would read or click nothing.
 	let mut mcp_held: HashMap<usize, (std::time::Instant, Vec<(Option<String>, mcp::McpCommand)>)> = HashMap::new();
-	// Held commands whose tab is ready, or gone, or took too long.
-	let mut mcp_ready: std::collections::VecDeque<(Option<String>, mcp::McpCommand)> = std::collections::VecDeque::new();
+	// Held commands whose tab is ready, or gone, or took too long, with that tab:
+	// one sent to "the current tab" stays with the tab that was current.
+	let mut mcp_ready: std::collections::VecDeque<(usize, Option<String>, mcp::McpCommand)> =
+		std::collections::VecDeque::new();
+	/// Let the commands held for tab $id run.
+	macro_rules! release_held {
+		($id:expr) => {{
+			let id: usize = $id;
+			waking_tabs.remove(&id);
+			if let Some((_, held)) = mcp_held.remove(&id) {
+				mcp_ready.extend(held.into_iter().map(|(ws, cmd)| (id, ws, cmd)));
+			}
+		}};
+	}
 	// MCP navigate: tab_id → (inserted_at, pending oneshot response).
 	// Stored when browser_navigate is called; resolved when PageLoadFinished fires
 	// and the DOM stabilises (SPA hydration complete).
@@ -4120,6 +4134,7 @@ fn main() {
                         let _ = wv.zoom(zoom_level);
                     }
                     TabPresentation::Hidden.apply(&wv);
+                    waking_tabs.insert(target);
                     workspace_manager.at_mut(ws_i).webviews.insert(target, wv);
                 }
             }
@@ -4957,7 +4972,7 @@ fn main() {
 			error_page_tabs.remove(&id);
 			webcontent_crashes.remove(&id);
 			sticky_hint_tabs.remove(&id);
-			mcp_ready.extend(mcp_held.remove(&id).into_iter().flat_map(|(_, held)| held));
+			release_held!(id);
 			if let Some((_, response)) = mcp_nav_pending.remove(&id) {
 				let _ = response.send(Err($why.into()));
 			}
@@ -7308,14 +7323,18 @@ fn main() {
         // Drain MCP commands and execute on main thread (WebView is not thread-safe).
         let overdue: Vec<usize> = mcp_held.iter().filter(|(_, (since, _))| since.elapsed() >= MCP_LOAD_WAIT).map(|(&id, _)| id).collect();
         for id in overdue {
-            mcp_ready.extend(mcp_held.remove(&id).into_iter().flat_map(|(_, held)| held));
+            release_held!(id);
             // Its frozen picture never finished loading: go to the page itself.
             if let (Some(url), Some(wv)) = (deferred_nav.remove(&id), workspace_manager.webview_of_tab(id)) {
                 let _ = wv.load_url(&url);
             }
         }
         if let Some(ref mut handle) = mcp_handle {
-            while let Some((mcp_ws_id, cmd)) = mcp_ready.pop_front().or_else(|| handle.poll()) {
+            while let Some((held_tab, mcp_ws_id, cmd)) = mcp_ready
+                .pop_front()
+                .map(|(id, ws, cmd)| (Some(id), ws, cmd))
+                .or_else(|| handle.poll().map(|(ws, cmd)| (None, ws, cmd)))
+            {
                 tracing::info!(tool = cmd.name(), workspace = ?mcp_ws_id, "MCP call");
 
                 // Commands act on the workspace whose token they carried, never
@@ -7338,7 +7357,9 @@ fn main() {
                 // That workspace's own foreground tab — the default target when a
                 // tool omits `tab_id`. `active_wv_id` is the tab visible on
                 // screen, which may belong to a different workspace entirely.
-                let mcp_default_tab = {
+                let mcp_default_tab = if let Some(id) = held_tab {
+                    id
+                } else {
                     let tm = workspace_manager.at(ws_idx).tabs.lock().unwrap();
                     tm.active_id()
                         .or_else(|| tm.tabs().first().map(|t| t.id))
@@ -7402,7 +7423,7 @@ fn main() {
                 if let Some(id) = page_tab.filter(|_| !matches!(cmd, McpCommand::Navigate { .. })) {
                     let has_page = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == id && t.url != "about:blank");
                     let asleep = !workspace_manager.at(ws_idx).webviews.contains_key(&id);
-                    if has_page && (asleep || deferred_nav.contains_key(&id) || mcp_held.contains_key(&id)) {
+                    if has_page && (asleep || waking_tabs.contains(&id) || mcp_held.contains_key(&id)) {
                         let _ = mcp_ensure_tab!(ws_idx, id);
                         hold = Some(id);
                     }
@@ -7621,10 +7642,8 @@ fn main() {
                     }
                     McpCommand::GetPageInfo { tab_id, response, is_retry } => {
                         let tm = workspace_manager.at(ws_idx).tabs.lock().unwrap();
-                        let target_id = tab_id.or(tm.active_id());
-                        let base_info = target_id.and_then(|id| {
-                            tm.tabs().iter().find(|t| t.id == id).map(|t| (id, t.title.clone(), t.url.clone()))
-                        });
+                        let id = tab_id.unwrap_or(mcp_default_tab);
+                        let base_info = tm.tabs().iter().find(|t| t.id == id).map(|t| (id, t.title.clone(), t.url.clone()));
                         drop(tm);
                         match base_info {
                             Some((id, title, url)) => {
@@ -9600,6 +9619,9 @@ fn main() {
             // ── Address bar's agent chip: pause or resume every MCP agent ──
             Event::UserEvent(AppEvent::ToggleAgentPause) => {
                 if !mcp::AGENTS_PAUSED.fetch_xor(true, Ordering::Relaxed) {
+                    // Not started yet: they answer as paused (send_command_within).
+                    mcp_held.clear();
+                    mcp_ready.clear();
                     video::cancel();
                 }
                 push_agent_chip!();
@@ -13716,7 +13738,7 @@ fn main() {
                     // Don't hide progress bar yet — the real page load will fire its own events.
                     return;
                 }
-                mcp_ready.extend(mcp_held.remove(&tab_id).into_iter().flat_map(|(_, held)| held));
+                release_held!(tab_id);
                 if !error_page_tabs.contains(&tab_id)
                     && workspace_manager.index_of_tab(tab_id).is_some_and(|i| {
                         workspace_manager.at(i).tabs.lock().unwrap().finish_terminal_link(tab_id, &url)

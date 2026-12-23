@@ -1398,8 +1398,12 @@ impl McpServer {
 			.map_err(|e| McpError::internal_error(e, None))?;
 		// (workspace_id is stamped by `call_tool`, which resolves the request's
 		// workspace header before dispatching into any of these tools.)
-		tokio::time::timeout(timeout, rx)
-			.await
+		let answer = tokio::time::timeout(timeout, rx).await;
+		// Pausing drops the calls that still wait for their tab to load.
+		if matches!(answer, Ok(Err(_))) && AGENTS_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+			return Ok(Err(PAUSED_MESSAGE.to_string()));
+		}
+		answer
 			.map_err(|_| {
 				McpError::internal_error(format!("browser did not respond within {} s", timeout.as_secs()), None)
 			})?
