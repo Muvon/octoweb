@@ -93,9 +93,9 @@ function createPromptHistory(inputEl, ghostEl, defaultPlaceholder, onResize) {
     onResize();
   }
 
-  // Take what was found, or the draft again when nothing was searched for.
+  // Take what was found, or the draft again when nothing was.
   function acceptSearch() {
-    exitSearchMode(!searchQuery);
+    exitSearchMode(!searchMatch);
   }
 
   function updateSearchDisplay() {
@@ -347,6 +347,9 @@ eq(prompts.isInSearchMode(), false, 'and ends the search');
 
 search('draft'); on.blur();
 eq(input.value, 'draft', 'nothing searched keeps the draft');
+search('draft'); for (const k of 'xyz') key(k);
+on.blur();
+eq(input.value, 'draft', 'nothing found keeps the draft');
 search('draft'); key('Enter');
 eq(input.value, 'draft', 'also on Return');
 
