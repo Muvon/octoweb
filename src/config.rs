@@ -134,9 +134,14 @@ where
 		.collect())
 }
 
+/// A file's text. A damaged byte costs its character, not the whole file.
+fn read_text(path: &Path) -> std::io::Result<String> {
+	Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
 pub fn load_session() -> Option<SessionData> {
 	let path = session_path();
-	let raw = fs::read_to_string(&path).ok()?;
+	let raw = read_text(&path).ok()?;
 	if let Ok(data) = serde_json::from_str::<SessionData>(&raw) {
 		return Some(data);
 	}
@@ -684,7 +689,7 @@ impl ChatStore {
 		let index = match self.index() {
 			Ok(Some(index)) => index,
 			Ok(None) => {
-				let raw = fs::read_to_string(&self.single_file).ok()?;
+				let raw = read_text(&self.single_file).ok()?;
 				if parse_acp_history(&raw).is_none() {
 					tracing::warn!("chat history is damaged, kept aside");
 					let _ = fs::rename(&self.single_file, self.single_file.with_extension("json.invalid"));
@@ -774,7 +779,7 @@ impl ChatStore {
 	fn update(&self, workspace: &str, update: &AcpHistoryUpdate) -> std::io::Result<()> {
 		let mut index = match self.index()? {
 			Some(index) => index,
-			None => match fs::read_to_string(&self.single_file) {
+			None => match read_text(&self.single_file) {
 				Ok(raw) => self.move_in(&raw)?.1,
 				Err(e) if e.kind() == std::io::ErrorKind::NotFound => ChatIndex::default(),
 				Err(e) => return Err(e),
@@ -1787,6 +1792,15 @@ mod tests {
 		store.save(&history).unwrap();
 		assert_eq!(fs::read_to_string(profile.join("chats/a/7.json.invalid")).unwrap(), "{");
 		assert!(store.load().unwrap().incomplete, "its images are kept, too");
+		fs::remove_dir_all(&profile).unwrap();
+
+		// One bad byte in the single file costs no chat.
+		let (profile, store) = chat_store("bad-byte");
+		let mut bytes = old.to_string().into_bytes();
+		let at = bytes.windows(5).position(|w| w == b"hello").unwrap();
+		bytes[at] = 0xff;
+		fs::write(&store.single_file, bytes).unwrap();
+		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["one"]);
 		fs::remove_dir_all(&profile).unwrap();
 
 		// So is a damaged single file, and new chats are saved.
