@@ -290,7 +290,8 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 - WebView created/destroyed in `main.rs`, NOT in `TabManager`
 - A tab hidden for 30 s (`agent_tabs::DETACH_AFTER`) is taken out of the window, which frees what WebKit drew for it
   (about 50 MB). wry unwraps the window in `set_bounds` and `focus`: call `TabPresentation::apply` first. The palette,
-  settings, shortcuts and workspace windows do the same with their page (`macos::attach_window_page` before showing)
+  settings, shortcuts and workspace windows do the same with their page (`macos::attach_window_page` before showing), and
+  so do the assistant, terminal, notes, mail and calendar panes (`macos::attach_pane`, which `layout_terminal!` calls)
 
 **History:**
 - Pushed on every URL change via `update_url()`

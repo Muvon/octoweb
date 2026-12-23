@@ -1722,10 +1722,11 @@ fn main() {
 	// Background tabs an MCP agent is driving — kept rendering off-screen and
 	// out of hibernation's reach (see agent_tabs.rs).
 	let mut driven_tabs = agent_tabs::AgentTabs::default();
-	// What is hidden, by tab id and by overlay window: taken out of its window
+	// What is hidden, by tab id, overlay window and pane: taken out of its window
 	// after a while, as WebKit keeps the drawn page of a hidden view.
 	let mut hidden_tabs = agent_tabs::OutOfSight::default();
 	let mut closed_overlays = agent_tabs::OutOfSight::default();
+	let mut closed_panes = agent_tabs::OutOfSight::default();
 	let mut out_of_sight_next_at = std::time::Instant::now();
 	let mut driven_sweep_next_at = std::time::Instant::now();
 
@@ -4285,15 +4286,19 @@ fn main() {
 	macro_rules! layout_terminal {
 		() => {{
 			if terminal_visible {
+				macos::attach_pane(&terminal_wv);
 				let _ = terminal_wv.set_bounds(terminal_bounds!());
 			}
 			if notes_visible {
+				macos::attach_pane(&notes_wv);
 				let _ = notes_wv.set_bounds(pane_bounds!());
 			}
 			if mail_visible {
+				macos::attach_pane(&mail_wv);
 				let _ = mail_wv.set_bounds(pane_bounds!());
 			}
 			if calendar_visible {
+				macos::attach_pane(&calendar_wv);
 				let _ = calendar_wv.set_bounds(pane_bounds!());
 			}
 		}};
@@ -6028,6 +6033,17 @@ fn main() {
             let closed = (0..overlays.len()).filter(|&i| !overlays[i].1);
             for i in closed_overlays.due(closed, now) {
                 macos::detach_window_page(overlays[i].0);
+            }
+            let panes = [
+                (&sidebar_wv, sidebar_visible),
+                (&terminal_wv, terminal_visible),
+                (&notes_wv, notes_visible),
+                (&mail_wv, mail_visible),
+                (&calendar_wv, calendar_visible),
+            ];
+            let closed = (0..panes.len()).filter(|&i| !panes[i].1);
+            for i in closed_panes.due(closed, now) {
+                macos::detach_pane(panes[i].0);
             }
         }
 
@@ -10262,6 +10278,7 @@ fn main() {
                     );
                     let w = if sidebar_fullscreen { sz.width } else { sidebar_w };
                     let x = if sidebar_fullscreen { 0u32 } else { sz.width.saturating_sub(sidebar_w) };
+                    macos::attach_pane(&sidebar_wv);
                     let _ = sidebar_wv.set_bounds(wry::Rect {
                         position: tao::dpi::PhysicalPosition::new(x, 0u32).into(),
                         size: tao::dpi::PhysicalSize::new(w, sz.height).into(),

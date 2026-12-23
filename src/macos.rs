@@ -851,6 +851,40 @@ pub unsafe fn add_to_page_area(tab_view: *mut objc2::runtime::AnyObject, page_ar
 	let _: () = msg_send![page_area, addSubview: tab_view, positioned: NS_WINDOW_BELOW, relativeTo: std::ptr::null_mut::<AnyObject>()];
 }
 
+thread_local! {
+	/// Views standing in for panes that left their window, by the pane's view.
+	static STAND_INS: std::cell::RefCell<std::collections::HashMap<usize, objc2::rc::Retained<objc2_app_kit::NSView>>> =
+		std::cell::RefCell::default();
+}
+
+/// Take a hidden pane out of the window it shares with others, for the same
+/// reason as [`detach_window_page`]. An empty view keeps its place among them.
+pub fn detach_pane(wv: &wry::WebView) {
+	use wry::WebViewExtMacOS;
+	let wk = wv.webview();
+	// SAFETY: called on the main thread from the tao event loop.
+	let mtm = unsafe { objc2_foundation::MainThreadMarker::new_unchecked() };
+	let Some(parent) = (unsafe { wk.superview() }) else {
+		return;
+	};
+	let stand_in = objc2_app_kit::NSView::new(mtm);
+	stand_in.setHidden(true);
+	parent.replaceSubview_with(&wk, &stand_in);
+	STAND_INS.with_borrow_mut(|s| s.insert(objc2::rc::Retained::as_ptr(&wk) as usize, stand_in));
+}
+
+/// Put a pane back where it was. wry unwraps the window in `set_bounds` and
+/// `focus`, so this comes before either. Does nothing if it never left.
+pub fn attach_pane(wv: &wry::WebView) {
+	use wry::WebViewExtMacOS;
+	let wk = wv.webview();
+	let stand_in = STAND_INS.with_borrow_mut(|s| s.remove(&(objc2::rc::Retained::as_ptr(&wk) as usize)));
+	if let Some(stand_in) = stand_in {
+		let parent = unsafe { stand_in.superview() }.expect("a stand-in stays in the window");
+		parent.replaceSubview_with(&stand_in, &wk);
+	}
+}
+
 /// Take the page out of an overlay window that is closed. WebKit keeps what it
 /// has drawn for as long as the page is in a window, shown or not.
 pub fn detach_window_page(wv: &wry::WebView) {
