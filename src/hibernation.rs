@@ -1,9 +1,10 @@
 //! Smart tab hibernation driven by macOS memory pressure.
 //!
-//! Follows the kernel's own memory pressure level and scores background tabs for hibernation. When memory is tight, the highest-scoring tabs have
-//! their WebViews destroyed (freeing the XPC WebContent process) while tab
-//! metadata (URL, title, favicon) is preserved. The tab is restored on demand
-//! via the existing `pending_tabs` lazy-load mechanism.
+//! Follows the kernel's own memory pressure level and scores background tabs
+//! for hibernation. When memory is tight, the highest-scoring tabs have their
+//! WebViews destroyed (freeing the XPC WebContent process) while tab metadata
+//! (URL, title, favicon) is preserved. The tab is restored on demand via the
+//! existing `pending_tabs` lazy-load mechanism.
 //!
 //! Zero configuration — thresholds are derived from actual system state.
 

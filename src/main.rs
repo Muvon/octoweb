@@ -5857,7 +5857,8 @@ fn main() {
         if let Some(save_at) = page_index_save_at {
             if now >= save_at {
                 page_index_save_at = None;
-                page_index.save();
+                let snapshot = page_index.clone();
+                std::thread::spawn(move || snapshot.save());
             }
         }
 
@@ -10048,6 +10049,9 @@ fn main() {
                 if remove_history_from_workspaces(workspace_manager.list(), &url) {
                     history_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
                 }
+                if page_index.remove(&url) {
+                    page_index_save_at.get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                }
                 // Refresh overlay so the removed entry disappears
                 refresh_overlay!();
             }
@@ -13070,6 +13074,9 @@ fn main() {
                 crash_report::log_exit_trigger("Quit");
                 tunnels.stop_all();
                 config::save_terminals(&terminal_snapshot!());
+                if page_index_save_at.take().is_some() {
+                    page_index.save();
+                }
                 save_and_exit(
                     &workspace_manager,
                     &favicon_cache,
@@ -13966,6 +13973,9 @@ fn main() {
                         crash_report::log_exit_trigger("CloseRequested");
                         tunnels.stop_all();
                         config::save_terminals(&terminal_snapshot!());
+                        if page_index_save_at.take().is_some() {
+                            page_index.save();
+                        }
                         save_and_exit(
                             &workspace_manager,
                             &favicon_cache,

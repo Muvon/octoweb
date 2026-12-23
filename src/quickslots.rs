@@ -39,7 +39,9 @@ pub fn save_all(all: &AllQuickSlots) {
 	}
 	match serde_json::to_string(all) {
 		Ok(s) => {
-			let _ = fs::write(&path, s);
+			if let Err(e) = crate::config::write_atomic(&path, &s) {
+				tracing::warn!(error = %e, "Failed to write quickslots");
+			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize quickslots"),
 	}

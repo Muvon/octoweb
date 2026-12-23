@@ -106,7 +106,7 @@ pub fn save(store: &Store) {
 	}
 	match serde_json::to_string_pretty(store) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&path, s) {
+			if let Err(e) = crate::config::write_atomic(&path, &s) {
 				tracing::warn!(error = %e, "Failed to write extensions.json");
 			}
 		}

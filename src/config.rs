@@ -50,7 +50,7 @@ struct LegacySessionData {
 /// Atomic rename: a crash or kill mid-save leaves either the old file or the new one,
 /// never a partial one.
 /// Not durable across power loss: the data is not fsynced before the rename.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
 	static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 	let pid = std::process::id();
 	let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1170,24 +1170,29 @@ impl Config {
 			cfg.save();
 			return cfg;
 		}
+		Self::read_or_set_aside(&path)
+	}
 
-		let raw = match fs::read_to_string(&path) {
-			Ok(s) => s,
-			Err(e) => {
-				tracing::error!(path = %path.display(), error = %e, "Failed to read config");
-				return Config::default();
-			}
-		};
-
-		match toml::from_str::<Config>(&raw) {
+	/// The config at `path`. One that cannot be read is copied next to it before
+	/// the defaults take over: the first save would otherwise erase the user's
+	/// accounts and settings over one typo.
+	fn read_or_set_aside(path: &Path) -> Self {
+		let parsed = fs::read_to_string(path)
+			.map_err(|e| e.to_string())
+			.and_then(|raw| toml::from_str::<Config>(&raw).map_err(|e| e.to_string()));
+		match parsed {
 			Ok(mut cfg) => {
 				// Floor matches the settings UI — a zero/tiny interval would make
 				// the learning agent run back-to-back, continuously spending tokens.
 				cfg.learning_interval_min = cfg.learning_interval_min.max(5);
 				cfg
 			}
-			Err(e) => {
-				tracing::error!(path = %path.display(), error = %e, "Invalid config");
+			Err(error) => {
+				let backup = path.with_extension("toml.invalid");
+				match fs::copy(path, &backup) {
+					Ok(_) => tracing::error!(%error, backup = %backup.display(), "Invalid config, using defaults"),
+					Err(e) => tracing::error!(%error, copy_error = %e, "Invalid config, and it could not be copied"),
+				}
 				Config::default()
 			}
 		}
@@ -1200,7 +1205,10 @@ impl Config {
 		}
 		match toml::to_string_pretty(self) {
 			Ok(s) => {
-				if let Err(e) = fs::write(&path, s) {
+				// A config kept elsewhere through a symlink stays one: the
+				// atomic rename has to replace the file, not the link.
+				let target = fs::canonicalize(&path).unwrap_or(path);
+				if let Err(e) = write_atomic(&target, &s) {
 					tracing::warn!(error = %e, "Failed to write config");
 				}
 			}
@@ -1216,6 +1224,23 @@ fn config_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_invalid_config_is_kept_beside_the_defaults() {
+		let dir = std::env::temp_dir().join(format!("octoweb-invalid-config-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("config.toml");
+		let broken = "home_page = \"https://mine.example\nmax_history = 5\n";
+		fs::write(&path, broken).unwrap();
+		assert_eq!(Config::read_or_set_aside(&path).home_page, Config::default().home_page);
+		assert_eq!(fs::read_to_string(dir.join("config.toml.invalid")).unwrap(), broken);
+
+		let valid = dir.join("valid.toml");
+		fs::write(&valid, toml::to_string_pretty(&Config::default()).unwrap()).unwrap();
+		Config::read_or_set_aside(&valid);
+		assert!(!dir.join("valid.toml.invalid").exists());
+		fs::remove_dir_all(&dir).unwrap();
+	}
 
 	#[test]
 	fn mail_footer_defaults_on_and_preserves_opt_out() {

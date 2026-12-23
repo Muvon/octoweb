@@ -1,23 +1,18 @@
 //! Full-text memory of visited pages — "I saw it somewhere last week".
 //!
-//! An in-memory inverted index over the first few KB of each page's visible
-//! text. Persisted as plain JSON next to history.json and rebuilt on load.
-//! Private tabs never reach it — callers skip them before indexing.
-//!
-//! ponytail: capped at MAX_DOCS × MAX_TEXT chars (~12 MB worst case) and
-//! rebuilt on startup; move to SQLite FTS5 if the cap bites.
+//! The first few KB of each page's visible text, kept in memory and scanned per
+//! query: at the cap that is about 12 MB, a few milliseconds, and an index of
+//! its words would take more memory than the text. Persisted as plain JSON next
+//! to history.json. Private tabs never reach it — callers skip them first.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 const MAX_DOCS: usize = 2000;
 const MAX_TEXT: usize = 6000;
 const MIN_TERM_LEN: usize = 2;
 const SNIPPET_CHARS: usize = 140;
-/// Prefix expansion stops here so a one-letter query can't fan out to the
-/// whole vocabulary.
-const MAX_PREFIX_KEYS: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Doc {
@@ -35,14 +30,10 @@ pub struct Hit {
 	pub snippet: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PageIndex {
-	/// Insertion order; oldest first so eviction is a front pop.
-	docs: Vec<(u64, Doc)>,
-	/// term → doc ids, ascending. Ids of removed docs are pruned on a
-	/// reindex or eviction, and terms with no ids left are dropped.
-	terms: BTreeMap<String, Vec<u64>>,
-	next_id: u64,
+	/// Oldest visit first.
+	docs: Vec<Doc>,
 }
 
 impl PageIndex {
@@ -51,11 +42,7 @@ impl PageIndex {
 			.ok()
 			.and_then(|s| serde_json::from_str(&s).ok())
 			.unwrap_or_default();
-		let mut idx = Self::default();
-		for d in docs {
-			idx.push(d);
-		}
-		idx
+		Self { docs }
 	}
 
 	pub fn save(&self) {
@@ -63,10 +50,11 @@ impl PageIndex {
 		if let Some(parent) = p.parent() {
 			let _ = std::fs::create_dir_all(parent);
 		}
-		let docs: Vec<&Doc> = self.docs.iter().map(|(_, d)| d).collect();
-		match serde_json::to_string(&docs) {
+		match serde_json::to_string(&self.docs) {
 			Ok(s) => {
-				let _ = std::fs::write(&p, s);
+				if let Err(e) = crate::config::write_atomic(&p, &s) {
+					tracing::warn!(error = %e, "Failed to write page index");
+				}
 			}
 			Err(e) => tracing::warn!(error = %e, "Failed to serialize page index"),
 		}
@@ -79,26 +67,16 @@ impl PageIndex {
 	}
 
 	fn index_capped(&mut self, url: &str, title: &str, text: &str, max_docs: usize) {
-		let text = collapse_ws(text);
+		let mut text = collapse_ws(text);
 		if text.is_empty() {
 			return;
 		}
-		let key = url.trim_end_matches('/');
-		let removed: Vec<_> = self
-			.docs
-			.extract_if(.., |(_, d)| d.url.trim_end_matches('/') == key)
-			.collect();
-		for (id, doc) in removed {
-			self.unindex(id, &doc);
-		}
-
-		while self.docs.len() >= max_docs {
-			let (id, doc) = self.docs.remove(0);
-			self.unindex(id, &doc);
-		}
-		let mut text = text;
 		text.truncate(floor_char_boundary(&text, MAX_TEXT));
-		self.push(Doc {
+		self.remove(url);
+		if self.docs.len() >= max_docs {
+			self.docs.drain(..=self.docs.len() - max_docs);
+		}
+		self.docs.push(Doc {
 			url: url.to_string(),
 			title: title.to_string(),
 			visited_at: unix_now(),
@@ -106,26 +84,12 @@ impl PageIndex {
 		});
 	}
 
-	fn push(&mut self, doc: Doc) {
-		let id = self.next_id;
-		self.next_id += 1;
-		for term in tokenize(&format!("{} {}", doc.title, doc.text)) {
-			self.terms.entry(term).or_default().push(id);
-		}
-		self.docs.push((id, doc));
-	}
-
-	/// Undo `push` for a removed doc: drop `id` from every term tokenized from
-	/// its title and text, and drop terms left with no ids.
-	fn unindex(&mut self, id: u64, doc: &Doc) {
-		for term in tokenize(&format!("{} {}", doc.title, doc.text)) {
-			if let Some(ids) = self.terms.get_mut(&term) {
-				ids.retain(|&x| x != id);
-				if ids.is_empty() {
-					self.terms.remove(&term);
-				}
-			}
-		}
+	/// Forget a page. Returns whether it was known.
+	pub fn remove(&mut self, url: &str) -> bool {
+		let key = url.trim_end_matches('/');
+		let before = self.docs.len();
+		self.docs.retain(|d| d.url.trim_end_matches('/') != key);
+		self.docs.len() != before
 	}
 
 	/// AND over every query word, each matched as a prefix. Most recent first.
@@ -134,31 +98,15 @@ impl PageIndex {
 		if words.is_empty() {
 			return Vec::new();
 		}
-		let live: HashMap<u64, &Doc> = self.docs.iter().map(|(id, d)| (*id, d)).collect();
-		let mut matched: Option<HashSet<u64>> = None;
-		for w in &words {
-			let mut ids = HashSet::new();
-			for (key, posting) in self.terms.range(w.clone()..).take(MAX_PREFIX_KEYS) {
-				if !key.starts_with(w.as_str()) {
-					break;
-				}
-				ids.extend(posting.iter().copied().filter(|id| live.contains_key(id)));
-			}
-			matched = Some(match matched {
-				None => ids,
-				Some(prev) => prev.intersection(&ids).copied().collect(),
-			});
-			if matched.as_ref().is_some_and(|m| m.is_empty()) {
-				return Vec::new();
-			}
-		}
-		let mut docs: Vec<&Doc> = matched
-			.unwrap_or_default()
-			.into_iter()
-			.filter_map(|id| live.get(&id).copied())
-			.collect();
-		docs.sort_by_key(|a| std::cmp::Reverse(a.visited_at));
-		docs.into_iter()
+		self.docs
+			.iter()
+			.rev()
+			.filter(|d| {
+				let (title, text) = (d.title.to_lowercase(), d.text.to_lowercase());
+				words
+					.iter()
+					.all(|w| has_word_prefix(&text, w) || has_word_prefix(&title, w))
+			})
 			.take(limit)
 			.map(|d| Hit {
 				title: d.title.clone(),
@@ -168,6 +116,12 @@ impl PageIndex {
 			})
 			.collect()
 	}
+}
+
+/// Whether a word of `text` starts with `prefix`; both are lowercase.
+fn has_word_prefix(text: &str, prefix: &str) -> bool {
+	text.match_indices(prefix)
+		.any(|(i, _)| !text[..i].ends_with(char::is_alphanumeric))
 }
 
 fn path() -> PathBuf {
@@ -181,8 +135,7 @@ fn unix_now() -> u64 {
 		.unwrap_or(0)
 }
 
-/// Lowercase alphanumeric runs, deduplicated. Order is irrelevant for the
-/// index; a set keeps postings free of duplicates.
+/// Lowercase alphanumeric runs, deduplicated.
 fn tokenize(text: &str) -> HashSet<String> {
 	text.to_lowercase()
 		.split(|c: char| !c.is_alphanumeric())
@@ -279,31 +232,31 @@ mod tests {
 	}
 
 	#[test]
-	fn reindex_or_cap_prunes_old_terms() {
-		let mut i = idx();
-		i.index("https://a.example/pricing/", "Acme pricing", "Now free for everyone");
-		assert!(!i.terms.contains_key("dollars"), "old keys pruned from terms");
-
-		i.index_capped("https://c.example", "C", "third page", 2);
-		assert!(!i.terms.contains_key("lifetimes"), "old keys evicted from terms");
+	fn a_word_matches_from_its_start_whatever_the_case() {
+		let mut i = PageIndex::default();
+		i.index("https://a.example", "Über uns", "Warehouse, in-house and WAREHOUSES");
+		assert_eq!(i.search("wareHOUSE", 10).len(), 1);
+		assert_eq!(i.search("über", 10).len(), 1, "the title counts");
+		assert_eq!(i.search("house", 10).len(), 1, "a hyphen starts a word");
+		assert!(i.search("arehouse", 10).is_empty(), "not from inside a word");
 	}
 
 	#[test]
-	fn shared_terms_preserved_for_live_page_after_reindex_and_cap() {
+	fn a_removed_page_is_not_found() {
 		let mut i = idx();
-		i.index("https://d.example/notes/", "Travel notes", "train schedule for Kyoto");
-		assert_eq!(i.terms["notes"], vec![1, 2]);
-		assert_eq!(i.search("notes", 10).len(), 2);
-		i.index(
-			"https://b.example/blog/",
-			"Rust essays",
-			"Borrow checker essay about lifetimes and seats",
-		);
-		assert_eq!(i.terms["notes"], vec![2]);
-		assert_eq!(i.search("notes", 10).len(), 1);
+		assert!(i.remove("https://a.example/pricing/"), "the trailing slash does not matter");
+		assert!(!i.remove("https://a.example/pricing"));
+		assert!(i.search("dollar", 10).is_empty());
+		assert_eq!(i.search("borrow", 10).len(), 1);
+	}
 
-		i.index_capped("https://c.example", "C", "third page", 2);
-		assert_eq!(i.terms.get("notes"), None);
-		assert_eq!(i.search("notes", 10).len(), 0);
+	#[test]
+	fn the_limit_keeps_the_latest_visits() {
+		let mut i = PageIndex::default();
+		for n in 0..5 {
+			i.index(&format!("https://{n}.example"), "page", "shared words");
+		}
+		let urls: Vec<String> = i.search("shared", 2).into_iter().map(|h| h.url).collect();
+		assert_eq!(urls, ["https://4.example", "https://3.example"]);
 	}
 }
