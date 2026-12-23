@@ -144,7 +144,14 @@ pub fn load_session() -> Option<SessionData> {
 	// and fails the parse above — wrap it into a single "Default" workspace
 	// on the default persistent data store. Only migrates in memory; the
 	// file itself is rewritten in the new shape on the next save_session().
-	let legacy: LegacySessionData = serde_json::from_str(&raw).ok()?;
+	let legacy: LegacySessionData = match serde_json::from_str(&raw) {
+		Ok(legacy) => legacy,
+		Err(e) => {
+			tracing::warn!(error = %e, "session file is damaged, kept aside");
+			let _ = fs::rename(&path, path.with_extension("json.invalid"));
+			return None;
+		}
+	};
 	Some(SessionData {
 		workspaces: vec![WorkspaceSession {
 			id: "default".to_string(),
@@ -439,6 +446,9 @@ pub struct WorkspaceAcpHistory {
 pub struct AcpHistory {
 	/// Keyed by `Workspace::id`.
 	pub workspaces: std::collections::HashMap<String, WorkspaceAcpHistory>,
+	/// Some chats could not be read and are kept aside on disk.
+	#[serde(skip)]
+	pub incomplete: bool,
 }
 
 impl AcpHistory {
@@ -483,9 +493,14 @@ pub fn save_acp_history(history: &AcpHistory) {
 	}
 }
 
-pub fn update_acp_history(workspace_id: &str, update: AcpHistoryUpdate) {
-	if let Err(e) = ChatStore::of_profile().update(workspace_id, update) {
-		tracing::warn!(error = %e, "Failed to update ACP history");
+pub fn update_acp_history(workspace_id: &str, update: &AcpHistoryUpdate) -> std::io::Result<()> {
+	ChatStore::of_profile().update(workspace_id, update)
+}
+
+/// Delete the chats of a workspace the user deleted.
+pub fn forget_acp_workspace(workspace_id: &str) {
+	if let Err(e) = ChatStore::of_profile().forget(workspace_id) {
+		tracing::warn!(error = %e, "Failed to delete a workspace's chats");
 	}
 }
 
@@ -578,10 +593,12 @@ impl ChatStore {
 	/// The index as the chat files tell it. The order of the open ones is lost.
 	fn index_from_files(&self) -> std::io::Result<ChatIndex> {
 		let mut index = ChatIndex::default();
+		let mut closed_at = std::collections::HashMap::new();
 		for (workspace, id, _) in self.files()? {
 			let Some(chat) = self.read_chat(&workspace, id) else {
 				continue;
 			};
+			closed_at.insert((workspace.clone(), id), chat.closed_at);
 			let chats = index.workspaces.entry(workspace).or_default();
 			if chat.closed_at == 0 {
 				chats.sessions.push(id);
@@ -589,9 +606,9 @@ impl ChatStore {
 				chats.closed.push(id);
 			}
 		}
-		for chats in index.workspaces.values_mut() {
+		for (workspace, chats) in &mut index.workspaces {
 			chats.sessions.sort_unstable();
-			chats.closed.sort_unstable();
+			chats.closed.sort_by_key(|id| closed_at[&(workspace.clone(), *id)]);
 			chats.active_id = chats.sessions.last().copied().unwrap_or(0);
 		}
 		Ok(index)
@@ -647,11 +664,32 @@ impl ChatStore {
 		}
 	}
 
+	/// Whether a damaged file is waiting to be repaired by hand.
+	fn has_set_aside(&self) -> bool {
+		let invalid = |path: PathBuf| path.extension().is_some_and(|e| e == "invalid");
+		let folders = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+		self.single_file.with_extension("json.invalid").exists()
+			|| folders
+				.filter_map(|folder| fs::read_dir(folder.path()).ok())
+				.any(|files| files.flatten().any(|file| invalid(file.path())))
+	}
+
 	fn load(&self) -> Option<AcpHistory> {
+		let mut history = self.read()?;
+		history.incomplete = self.has_set_aside();
+		Some(history)
+	}
+
+	fn read(&self) -> Option<AcpHistory> {
 		let index = match self.index() {
 			Ok(Some(index)) => index,
 			Ok(None) => {
 				let raw = fs::read_to_string(&self.single_file).ok()?;
+				if parse_acp_history(&raw).is_none() {
+					tracing::warn!("chat history is damaged, kept aside");
+					let _ = fs::rename(&self.single_file, self.single_file.with_extension("json.invalid"));
+					return None;
+				}
 				return match self.move_in(&raw) {
 					Ok((history, _)) => Some(history),
 					// Tried again at the next save; until then the file is there.
@@ -680,13 +718,16 @@ impl ChatStore {
 				(id, history)
 			})
 			.collect();
-		Some(AcpHistory { workspaces })
+		Some(AcpHistory {
+			workspaces,
+			incomplete: false,
+		})
 	}
 
 	/// Fill the store from the single file's content. The index comes last, once
 	/// every chat has been read back: until then the single file is what counts.
 	fn move_in(&self, raw: &str) -> std::io::Result<(AcpHistory, ChatIndex)> {
-		let mut history = parse_acp_history(raw).unwrap_or_default();
+		let mut history = parse_acp_history(raw).ok_or_else(|| std::io::Error::other("the chat history is damaged"))?;
 		let chats = |h: &AcpHistory| -> Vec<u64> {
 			let all = h.workspaces.values().flat_map(|w| w.sessions.iter().chain(&w.closed));
 			all.map(|c| c.id).collect()
@@ -711,13 +752,26 @@ impl ChatStore {
 		Ok((history, index))
 	}
 
+	/// Store the workspaces of `history`. One it does not have stays: only
+	/// `forget` deletes, as the list of workspaces may have failed to load.
 	fn save(&self, history: &AcpHistory) -> std::io::Result<()> {
-		self.index()?;
-		let index = self.write_chats(history)?;
+		let mut index = self.index()?.unwrap_or_default();
+		index.workspaces.extend(self.write_chats(history)?.workspaces);
 		self.write_index(&index)
 	}
 
-	fn update(&self, workspace: &str, update: AcpHistoryUpdate) -> std::io::Result<()> {
+	fn forget(&self, workspace: &str) -> std::io::Result<()> {
+		let Some(mut index) = self.index()? else {
+			return Ok(());
+		};
+		index.workspaces.remove(workspace);
+		self.write_index(&index)?;
+		// Only if empty: a chat set aside stays.
+		let _ = fs::remove_dir(self.dir.join(workspace));
+		Ok(())
+	}
+
+	fn update(&self, workspace: &str, update: &AcpHistoryUpdate) -> std::io::Result<()> {
 		let mut index = match self.index()? {
 			Some(index) => index,
 			None => match fs::read_to_string(&self.single_file) {
@@ -727,12 +781,12 @@ impl ChatStore {
 			},
 		};
 		let chats = index.workspaces.entry(workspace.to_string()).or_default();
-		if let Some((sessions, active_id)) = update.sessions {
-			chats.sessions = self.write_all(workspace, &sessions)?;
-			chats.active_id = active_id;
+		if let Some((sessions, active_id)) = &update.sessions {
+			chats.sessions = self.write_all(workspace, sessions)?;
+			chats.active_id = *active_id;
 		}
-		if let Some(closed) = update.closed {
-			chats.closed = self.write_all(workspace, &closed)?;
+		if let Some(closed) = &update.closed {
+			chats.closed = self.write_all(workspace, closed)?;
 		}
 		self.write_index(&index)
 	}
@@ -779,7 +833,8 @@ impl ChatStore {
 fn write_changed(path: &Path, content: &str) -> std::io::Result<bool> {
 	let mark = content_mark(content);
 	let written = |of: &Path| CHAT_FILES_WRITTEN.lock().unwrap().as_ref()?.get(of).copied();
-	if written(path) == Some(mark) {
+	// Another instance on this profile may have deleted it.
+	if written(path) == Some(mark) && path.exists() {
 		return Ok(false);
 	}
 	if let Some(parent) = path.parent() {
@@ -811,7 +866,10 @@ fn parse_acp_history(raw: &str) -> Option<AcpHistory> {
 					closed: Vec::new(),
 				},
 			);
-			AcpHistory { workspaces }
+			AcpHistory {
+				workspaces,
+				incomplete: false,
+			}
 		}
 	};
 	for workspace in history.workspaces.values_mut() {
@@ -875,6 +933,9 @@ pub fn read_chat_image(name: &str) -> Option<(Vec<u8>, &'static str)> {
 /// off the history cap, or their chat fell off the closed stack. Run before
 /// the event loop starts, while no prompt can be storing a new image.
 pub fn remove_unused_chat_images(history: &AcpHistory) {
+	if history.incomplete {
+		return;
+	}
 	let used: std::collections::HashSet<&str> = history
 		.workspaces
 		.values()
@@ -1615,16 +1676,16 @@ mod tests {
 		let (profile, store) = chat_store("update");
 		assert!(store.load().is_none(), "a new profile");
 		// A closed stack saved before any chat.
-		store.update("a", closed(vec![chat(9, "old")])).unwrap();
+		store.update("a", &closed(vec![chat(9, "old")])).unwrap();
 		store
-			.update("a", open(vec![chat(1, "one"), chat(2, "two")], 2))
+			.update("a", &open(vec![chat(1, "one"), chat(2, "two")], 2))
 			.unwrap();
-		store.update("b", open(vec![chat(3, "three")], 3)).unwrap();
+		store.update("b", &open(vec![chat(3, "three")], 3)).unwrap();
 		let modified = |id| fs::metadata(store.chat_path("a", id)).unwrap().modified().unwrap();
 		let untouched = modified(2);
 		std::thread::sleep(std::time::Duration::from_millis(20));
 		store
-			.update("a", open(vec![chat(2, "two"), chat(1, "renamed")], 1))
+			.update("a", &open(vec![chat(2, "two"), chat(1, "renamed")], 1))
 			.unwrap();
 		assert_eq!(modified(2), untouched, "only the chat that changed is written");
 		let history = store.load().unwrap();
@@ -1635,17 +1696,24 @@ mod tests {
 		assert_eq!(b.sessions[0].messages[0].text, "hello from three");
 
 		// Closing a chat moves it, and one dropped from both lists is deleted.
-		store.update("a", open(vec![chat(1, "renamed")], 1)).unwrap();
-		store.update("a", closed(vec![chat(2, "two")])).unwrap();
+		store.update("a", &open(vec![chat(1, "renamed")], 1)).unwrap();
+		store.update("a", &closed(vec![chat(2, "two")])).unwrap();
 		let history = store.load().unwrap();
 		assert_eq!(titles(&history.workspaces["a"].closed), ["two"]);
 		assert!(!store.chat_path("a", 9).exists());
 
-		// Quitting saves everything; a workspace that is gone takes its chats.
+		// Quitting without a workspace keeps its chats, deleting it does not.
 		let mut all = history;
 		all.workspaces.remove("b");
 		store.save(&all).unwrap();
-		assert!(!store.chat_path("b", 3).exists() && store.chat_path("a", 2).exists());
+		assert_eq!(titles(&store.load().unwrap().workspaces["b"].sessions), ["three"]);
+		store.forget("b").unwrap();
+		assert!(!store.dir.join("b").exists() && store.chat_path("a", 2).exists());
+
+		// A file that went missing is written again though nothing changed.
+		fs::remove_file(store.chat_path("a", 2)).unwrap();
+		store.save(&all).unwrap();
+		assert!(store.chat_path("a", 2).exists());
 		fs::remove_dir_all(&profile).unwrap();
 	}
 
@@ -1667,7 +1735,7 @@ mod tests {
 			assert_eq!(a.closed[0].messages[0].text, "hello from twin");
 			assert!(history.workspaces["b"].sessions.is_empty());
 		}
-		store.update("a", open(vec![chat(1, "later")], 1)).unwrap();
+		store.update("a", &open(vec![chat(1, "later")], 1)).unwrap();
 		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["later"]);
 		assert_eq!(fs::read_to_string(&store.single_file).unwrap(), old, "never written");
 		fs::remove_dir_all(&profile).unwrap();
@@ -1677,7 +1745,7 @@ mod tests {
 		let (profile, store) = chat_store("legacy");
 		let legacy = serde_json::json!({ "sessions": [chat(4, "legacy")], "active_id": 4 });
 		fs::write(&store.single_file, legacy.to_string()).unwrap();
-		store.update("b", open(vec![], 0)).unwrap();
+		store.update("b", &open(vec![], 0)).unwrap();
 		assert_eq!(
 			titles(&store.load().unwrap().workspaces["default"].sessions),
 			["legacy"]
@@ -1693,19 +1761,24 @@ mod tests {
 		// Something in the way of the folder.
 		fs::write(&store.dir, "").unwrap();
 		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["one"]);
-		assert!(store.update("a", open(vec![], 0)).is_err());
+		assert!(store.update("a", &open(vec![], 0)).is_err());
 		fs::remove_file(&store.dir).unwrap();
 		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["one"]);
 		assert!(store.index_path().exists());
 
 		// Without a readable index the files say what there is.
-		let mut old_chat = chat(7, "closed");
-		old_chat.closed_at = 5;
-		store.update("a", closed(vec![old_chat])).unwrap();
+		let closed_at = |id, title, at| AcpSessionSnapshot {
+			closed_at: at,
+			..chat(id, title)
+		};
+		store
+			.update("a", &closed(vec![closed_at(7, "earlier", 5), closed_at(3, "later", 6)]))
+			.unwrap();
 		fs::write(store.index_path(), "").unwrap();
 		let history = store.load().unwrap();
 		assert_eq!(titles(&history.workspaces["a"].sessions), ["one"]);
-		assert_eq!(titles(&history.workspaces["a"].closed), ["closed"]);
+		assert_eq!(titles(&history.workspaces["a"].closed), ["earlier", "later"]);
+		assert!(!history.incomplete);
 
 		// A damaged chat is kept aside, and the others load.
 		fs::write(store.chat_path("a", 7), "{").unwrap();
@@ -1713,6 +1786,16 @@ mod tests {
 		assert_eq!(titles(&history.workspaces["a"].sessions), ["one"]);
 		store.save(&history).unwrap();
 		assert_eq!(fs::read_to_string(profile.join("chats/a/7.json.invalid")).unwrap(), "{");
+		assert!(store.load().unwrap().incomplete, "its images are kept, too");
+		fs::remove_dir_all(&profile).unwrap();
+
+		// So is a damaged single file, and new chats are saved.
+		let (profile, store) = chat_store("damaged-single");
+		fs::write(&store.single_file, "{\"workspaces\": {").unwrap();
+		assert!(store.load().is_none());
+		store.update("a", &open(vec![chat(1, "new")], 1)).unwrap();
+		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["new"]);
+		assert!(store.load().unwrap().incomplete);
 		fs::remove_dir_all(&profile).unwrap();
 	}
 

@@ -9288,6 +9288,11 @@ fn main() {
                 if workspace_manager.list().len() <= 1 {
                     return; // refuse to remove the last workspace
                 }
+                {
+                    let _guard = ACP_HISTORY_WRITE_LOCK.lock().unwrap();
+                    ACP_HISTORY_PENDING.lock().unwrap().retain(|(ws, _)| *ws != id);
+                    config::forget_acp_workspace(&id);
+                }
                 if let Some(i) = workspace_manager.index_of(&id) {
                     for s in &workspace_manager.at(i).acp_sessions {
                         loaded_drafts.remove(&s.id);
@@ -11132,6 +11137,9 @@ fn main() {
                             "window.__setUsage && window.__setUsage({sid},`{escaped}`)"
                         ));
                     }
+                    // Open first: written in two parts, the chat is in both
+                    // lists for a moment and never in neither.
+                    persist_acp_history(&workspace_manager.active().id, &workspace_manager.active().acp_sessions, workspace_manager.active().acp_active_session_id, cfg.max_acp_session_messages);
                     persist_acp_closed(&workspace_manager.active().id, &workspace_manager.active().closed_acp_sessions);
                     let _ = sidebar_wv.evaluate_script(&closed_sessions_script(&workspace_manager.active().closed_acp_sessions));
                     // Connects it the way any persisted chat connects, brings it
@@ -15491,9 +15499,29 @@ fn queue_acp_history(workspace_id: &str, update: config::AcpHistoryUpdate) {
 		// Empty when an earlier thread already took this change along.
 		let pending = std::mem::take(&mut *ACP_HISTORY_PENDING.lock().unwrap());
 		for (workspace_id, update) in pending {
-			config::update_acp_history(&workspace_id, update);
+			if let Err(e) = config::update_acp_history(&workspace_id, &update) {
+				tracing::warn!(error = %e, "Failed to update ACP history");
+				put_back_acp_history(&mut ACP_HISTORY_PENDING.lock().unwrap(), workspace_id, update);
+			}
 		}
 	});
+}
+
+/// Keep an update that could not be written, for the next write to take along.
+/// What was queued since is newer. Dropped, a chat just closed would be in
+/// neither list, and the next write would delete its file.
+fn put_back_acp_history(
+	pending: &mut Vec<(String, config::AcpHistoryUpdate)>,
+	workspace_id: String,
+	update: config::AcpHistoryUpdate,
+) {
+	match pending.iter_mut().find(|(id, _)| *id == workspace_id) {
+		Some((_, newer)) => {
+			newer.sessions = newer.sessions.take().or(update.sessions);
+			newer.closed = newer.closed.take().or(update.closed);
+		}
+		None => pending.push((workspace_id, update)),
+	}
 }
 
 fn merge_acp_history_update(
@@ -15571,6 +15599,7 @@ fn save_and_exit(
 		ACP_HISTORY_PENDING.lock().unwrap().clear();
 		config::save_acp_history(&config::AcpHistory {
 			workspaces: acp_workspaces,
+			incomplete: false,
 		});
 	}
 	// Stop the octomind server before exiting. ControlFlow::Exit ends the
@@ -16537,6 +16566,18 @@ mod persistence_and_paging_tests {
 		let a = &pending[0].1;
 		assert_eq!(a.sessions.as_ref().map(|s| s.1), Some(2), "the latest wins");
 		assert!(a.closed.is_some(), "and the other part is kept");
+
+		// A write failed while another change came in.
+		let mut pending = vec![("a".to_string(), sessions(3))];
+		let failed = config::AcpHistoryUpdate {
+			closed: Some(Vec::new()),
+			..sessions(2)
+		};
+		put_back_acp_history(&mut pending, "a".into(), failed);
+		put_back_acp_history(&mut pending, "b".into(), sessions(7));
+		assert_eq!(pending[0].1.sessions.as_ref().map(|s| s.1), Some(3), "the newer stays");
+		assert!(pending[0].1.closed.is_some(), "the closed chat is not lost");
+		assert_eq!(pending[1].1.sessions.as_ref().map(|s| s.1), Some(7));
 	}
 
 	#[test]
