@@ -1367,10 +1367,7 @@ fn counts(shared: &Shared) {
 	let counts = accounts
 		.iter()
 		.map(|a| {
-			(
-				a.key.clone(),
-				store.inbox(std::slice::from_ref(a), now).unread_important,
-			)
+			(a.key.clone(), store.unread_important(a, now))
 		})
 		.collect();
 	drop(store);

@@ -957,15 +957,32 @@ impl Store {
 
 	/// The inbox of `accounts` at `now` (spec INB, GK).
 	pub fn inbox(&self, accounts: &[AccountRef], now: i64) -> InboxView {
+		self.inbox_of(
+			accounts,
+			now,
+			"SELECT thread FROM messages WHERE account = ?1 AND folder = 'inbox'
+             UNION SELECT thread FROM threads WHERE account = ?1 AND returned = 'reminder'",
+		)
+	}
+
+	/// How many Important conversations of `account` have unread mail. Counted
+	/// on every change, so it reads only the conversations that have any.
+	pub fn unread_important(&self, account: &AccountRef, now: i64) -> usize {
+		self.inbox_of(
+			std::slice::from_ref(account),
+			now,
+			"SELECT DISTINCT thread FROM messages WHERE account = ?1 AND folder = 'inbox' AND seen = 0",
+		)
+		.unread_important
+	}
+
+	fn inbox_of(&self, accounts: &[AccountRef], now: i64, threads: &str) -> InboxView {
 		let mut view = InboxView::default();
 		let mut other: HashMap<String, SenderGroup> = HashMap::new();
 		for account in accounts {
 			let mut stmt = self
 				.conn
-				.prepare_cached(
-					"SELECT thread FROM messages WHERE account = ?1 AND folder = 'inbox'
-                     UNION SELECT thread FROM threads WHERE account = ?1 AND returned = 'reminder'",
-				)
+				.prepare_cached(threads)
 				.expect("inbox threads");
 			let threads: Vec<String> = stmt
 				.query_map(params![account.key], |r| r.get(0))
@@ -2249,6 +2266,7 @@ mod tests {
 		assert_eq!(v.other[0].addr, "news@shop");
 		assert_eq!(v.next_snooze, Some(1000));
 		assert_eq!(v.unread_important, 1);
+		assert_eq!(s.unread_important(&acct(false), 100), 1);
 
 		s.set_sender_class("a", "news@shop", Some("important"));
 		assert!(s.inbox(&[acct(false)], 100).other.is_empty(), "INB-4 moves the sender");
