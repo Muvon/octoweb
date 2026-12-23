@@ -3708,9 +3708,15 @@ fn main() {
 					None => pass,
 				};
 			}
-			// ⌘G and ⇧⌘G walk the matches while the find bar is open.
+			// ⌘G walks the matches while the find bar is open. ⇧⌘G, a shortcut of
+			// its own elsewhere, goes back through them while typing in the bar.
 			let finding = find_bar_state.load(Ordering::Relaxed) && !overlay_state.load(Ordering::Relaxed);
-			if finding && key == G_KEYCODE && cmd && !ctrl && !opt {
+			let steps = if shift {
+				key_focus_in(find_view)
+			} else {
+				action.is_none()
+			};
+			if finding && key == G_KEYCODE && cmd && !ctrl && !opt && steps {
 				let _ = p.send_event(if shift { AppEvent::FindPrev } else { AppEvent::FindNext });
 				return consume;
 			}
@@ -5767,6 +5773,34 @@ fn main() {
 		}};
 	}
 	sync_later_ui!();
+
+	// Save everything and leave, whichever way the app is quit. Once: leaving
+	// brings one more event.
+	let mut saved_for_quit = false;
+	macro_rules! save_and_quit {
+		($trigger:expr, $control_flow:expr) => {
+			if !std::mem::replace(&mut saved_for_quit, true) {
+				crash_report::log_exit_trigger($trigger);
+				tunnels.stop_all();
+				config::save_terminals(&terminal_snapshot!());
+				if let Some(saver) = page_index_saver.take() {
+					let _ = saver.join();
+				}
+				if page_index_save_at.take().is_some() {
+					page_index.save();
+				}
+				save_and_exit(
+					&workspace_manager,
+					&favicon_cache,
+					&prompt_history,
+					&ai_prompt_history,
+					cfg.max_acp_session_messages,
+					cfg.max_history,
+					$control_flow,
+				);
+			}
+		};
+	}
 
 	// ── Event loop ────────────────────────────────────────────────────────
 	// The loop sleeps until something happens: other threads wake it with an
@@ -9529,8 +9563,8 @@ fn main() {
                         if let Ok(n) = val.parse::<u32>() {
                             cfg.window_width = n;
                             if keeps_window_frame {
-                                // SAFETY: the event loop runs on the main thread.
-                                macos::forget_window_frame(unsafe { objc2::MainThreadMarker::new_unchecked() });
+                                // SAFETY: the window lives as long as the app.
+                                macos::forget_window_frame(unsafe { &*browser_win.ns_window().cast() });
                             }
                         }
                     }
@@ -9538,8 +9572,8 @@ fn main() {
                         if let Ok(n) = val.parse::<u32>() {
                             cfg.window_height = n;
                             if keeps_window_frame {
-                                // SAFETY: the event loop runs on the main thread.
-                                macos::forget_window_frame(unsafe { objc2::MainThreadMarker::new_unchecked() });
+                                // SAFETY: the window lives as long as the app.
+                                macos::forget_window_frame(unsafe { &*browser_win.ns_window().cast() });
                             }
                         }
                     }
@@ -9775,10 +9809,12 @@ fn main() {
                 sync_keybindings!(None::<String>);
             }
             Event::UserEvent(AppEvent::KeyboardLayoutChanged) => {
-                if let Ok(mut k) = keymap.write() {
-                    k.set_layout(macos::typed_with_command);
+                // Between layouts that agree with ⌘ held, as US and Russian do,
+                // there is nothing to tell the pages.
+                let changed = keymap.write().is_ok_and(|mut k| k.set_layout(macos::typed_with_command));
+                if changed {
+                    sync_keybindings!(None::<String>);
                 }
-                sync_keybindings!(None::<String>);
             }
             Event::UserEvent(AppEvent::KeybindCapture(on)) => {
                 keybind_capturing.store(on, Ordering::Relaxed);
@@ -11901,7 +11937,11 @@ fn main() {
                 }
                 terminal::Request::Input { id, data } => terminals.write(id, data.0.into_bytes()),
                 terminal::Request::Resize { id, cols, rows } => terminals.resize(id, cols, rows),
-                terminal::Request::Clear { id } => terminals.clear(id),
+                terminal::Request::Clear { id } => {
+                    terminals.clear(id);
+                    // The saved copy has what was cleared: replace it now.
+                    terminal_save_at = Some(std::time::Instant::now());
+                }
                 terminal::Request::Close { id } => terminals.close(id),
                 terminal::Request::CopySelection { text } => {
                     if cfg.terminal_copy_on_selection && !text.0.is_empty() {
@@ -13384,25 +13424,12 @@ fn main() {
 
             // ── Quit ──────────────────────────────────────────────────────
             Event::UserEvent(AppEvent::Quit) => {
-                crash_report::log_exit_trigger("Quit");
-                tunnels.stop_all();
-                config::save_terminals(&terminal_snapshot!());
-                if let Some(saver) = page_index_saver.take() {
-                    let _ = saver.join();
-                }
-                if page_index_save_at.take().is_some() {
-                    page_index.save();
-                }
-                save_and_exit(
-                    &workspace_manager,
-                    &favicon_cache,
-                    &prompt_history,
-                    &ai_prompt_history,
-                    cfg.max_acp_session_messages,
-                    cfg.max_history,
-                    control_flow,
-                );
+                save_and_quit!("Quit", control_flow);
             }
+
+            // Dock → Quit, logout and shutdown end the app without asking for
+            // either of the above. After those, this is their last event.
+            Event::LoopDestroyed => save_and_quit!("LoopDestroyed", control_flow),
 
             // ── Title update ──────────────────────────────────────────────
             Event::UserEvent(AppEvent::TitleChanged(tab_id, title)) => {
@@ -14286,24 +14313,7 @@ fn main() {
             } => match win_event {
                 WindowEvent::CloseRequested => {
                     if window_id == browser_win_id {
-                        crash_report::log_exit_trigger("CloseRequested");
-                        tunnels.stop_all();
-                        config::save_terminals(&terminal_snapshot!());
-                        if let Some(saver) = page_index_saver.take() {
-                            let _ = saver.join();
-                        }
-                        if page_index_save_at.take().is_some() {
-                            page_index.save();
-                        }
-                        save_and_exit(
-                            &workspace_manager,
-                            &favicon_cache,
-                            &prompt_history,
-                            &ai_prompt_history,
-                            cfg.max_acp_session_messages,
-                            cfg.max_history,
-                            control_flow,
-                        );
+                        save_and_quit!("CloseRequested", control_flow);
                     } else if window_id == chrome_win_id {
                         // Chrome window should not be closed independently — ignore.
                     } else {

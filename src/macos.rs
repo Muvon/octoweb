@@ -776,9 +776,12 @@ pub fn restore_window_frame(window: &objc2_app_kit::NSWindow) {
 	window.setFrameAutosaveName(&objc2_foundation::NSString::from_str(WINDOW_FRAME));
 }
 
-/// The next launch opens at the default size, which was just changed.
-pub fn forget_window_frame(mtm: objc2::MainThreadMarker) {
-	objc2_app_kit::NSWindow::removeFrameUsingName(&objc2_foundation::NSString::from_str(WINDOW_FRAME), mtm);
+/// The next launch opens at the default size, which was just changed: moving
+/// the window until then must not bring the old size back.
+pub fn forget_window_frame(window: &objc2_app_kit::NSWindow) {
+	use objc2::MainThreadOnly;
+	window.setFrameAutosaveName(&objc2_foundation::NSString::new());
+	objc2_app_kit::NSWindow::removeFrameUsingName(&objc2_foundation::NSString::from_str(WINDOW_FRAME), window.mtm());
 }
 
 /// Forward system wake and network availability changes for the lifetime of the app.

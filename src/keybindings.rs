@@ -463,7 +463,9 @@ fn token_of(keycode: u16) -> Option<&'static str> {
 /// Where the keys that type a character are, against the US layout. The digit
 /// row stays by position: a French one types its digits with ⇧ only. So does a
 /// key whose character has no shortcut name (é, ü), unless the US key there is
-/// elsewhere on this layout: ⌘W must not also sit on another key.
+/// elsewhere on this layout: ⌘W must not also sit on another key. Such a spare
+/// key takes over a US key that cannot be typed any more, as / on a German
+/// keyboard, which needs ⇧.
 fn layout_moves(typed: impl Fn(u16) -> Option<String>) -> HashMap<u16, u16> {
 	let character_keys = || {
 		TOKEN_KEYCODES
@@ -480,10 +482,14 @@ fn layout_moves(typed: impl Fn(u16) -> Option<String>) -> HashMap<u16, u16> {
 			Some((from, *to))
 		})
 		.collect();
+	let typeable = |key: u16| types.values().any(|&to| to == key);
+	let mut lost = character_keys()
+		.map(|&(_, key)| key)
+		.filter(|key| types.contains_key(key) && !typeable(*key));
 	character_keys()
 		.filter_map(|&(_, from)| match types.get(&from) {
 			Some(&to) => (to != from).then_some((from, to)),
-			None => types.values().any(|&to| to == from).then_some((from, NO_KEY)),
+			None => typeable(from).then(|| (from, lost.next().unwrap_or(NO_KEY))),
 		})
 		.collect()
 }
@@ -696,9 +702,12 @@ impl Keymap {
 	}
 
 	/// Follow the keyboard layout in use. `typed` is what the key at a keycode
-	/// types with ⌘ held.
-	pub fn set_layout(&mut self, typed: impl Fn(u16) -> Option<String>) {
-		self.layout = layout_moves(typed);
+	/// types with ⌘ held. Returns whether any key moved.
+	pub fn set_layout(&mut self, typed: impl Fn(u16) -> Option<String>) -> bool {
+		let layout = layout_moves(typed);
+		let changed = layout != self.layout;
+		self.layout = layout;
+		changed
 	}
 
 	fn bound(&self, mods: u8, keycode: u16) -> Option<Action> {
@@ -914,12 +923,69 @@ mod tests {
 	}
 
 	#[test]
+	fn a_layout_change_is_reported_once() {
+		let mut km = on_keyboard(&[]);
+		let us = |keycode| Some(key_symbol(token_of(keycode)?).to_lowercase());
+		assert!(!km.set_layout(us), "US to US, or to Russian with ⌘ held");
+		let swapped = |keycode| match token_of(keycode)? {
+			"y" => Some("z".to_string()),
+			"z" => Some("y".to_string()),
+			_ => us(keycode),
+		};
+		assert!(km.set_layout(swapped));
+		assert!(!km.set_layout(swapped));
+		assert!(km.set_layout(us));
+	}
+
+	#[test]
+	fn every_shortcut_has_a_key_on_every_layout() {
+		// ⌘/ is the default that / needing ⇧ would leave without a key.
+		let german = on_keyboard(&[
+			("y", "z"),
+			("z", "y"),
+			("equal", "´"),
+			("minus", "ß"),
+			("bracketright", "+"),
+			("bracketleft", "ü"),
+			("quote", "ä"),
+			("semicolon", "ö"),
+			("backslash", "#"),
+			("slash", "-"),
+			("backquote", "<"),
+		]);
+		let french = on_keyboard(&[
+			("a", "q"),
+			("q", "a"),
+			("z", "w"),
+			("w", "z"),
+			("m", ","),
+			("semicolon", "m"),
+			("comma", ";"),
+			("period", ":"),
+			("slash", "="),
+			("equal", "-"),
+			("minus", ")"),
+			("bracketright", "$"),
+			("bracketleft", "^"),
+			("quote", "ù"),
+			("backslash", "`"),
+			("backquote", "<"),
+		]);
+		for (name, km) in [("US", on_keyboard(&[])), ("German", german), ("French", french)] {
+			for (mods, key) in km.lookup.keys() {
+				let reachable = TOKEN_KEYCODES.iter().any(|&(_, at)| km.on_layout(at) == *key);
+				assert!(reachable, "{name}: no key for {mods} {:?}", token_of(*key));
+			}
+		}
+	}
+
+	#[test]
 	fn recording_pages_get_the_layout() {
 		assert_eq!(on_keyboard(&[]).ui_json()["layout"], serde_json::json!({}));
 		let german = on_keyboard(&[("y", "z"), ("z", "y"), ("minus", "ß"), ("slash", "-")]);
 		assert_eq!(
 			german.ui_json()["layout"],
-			serde_json::json!({ "y": "z", "z": "y", "slash": "minus", "minus": null })
+			serde_json::json!({ "y": "z", "z": "y", "slash": "minus", "minus": "slash" })
 		);
 	}
 
