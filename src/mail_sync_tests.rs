@@ -35,6 +35,7 @@ fn state(account: &Account) -> (Shared, Arc<Mutex<Vec<Event>>>) {
 		folders: Mutex::new(HashMap::new()),
 		wake: Mutex::new(HashMap::new()),
 		clock: Notify::new(),
+		sending: Mutex::new(None),
 		sink: Box::new(move |event| sink.lock().unwrap().push(event)),
 	};
 	(shared, events)

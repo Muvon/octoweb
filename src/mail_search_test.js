@@ -805,6 +805,12 @@ function checkSearch(html) {
   assert.match(paneOf(fifth), /value="Reminded"/);
   assert.doesNotMatch(paneOf(fifth), /Remind: /);
   assert.equal(fifth.messages.filter(m => m.type === 'save_draft').pop().draft.remind_after, null);
+  // Cancelled while a newer reply holds the conversation's draft: it comes back
+  // beside it, not over it.
+  fifth.nodes.get('c-send').fire('click');
+  fifth.mail.queued({ id: 8, at: 0, key: 'new:rem', later: false });
+  fifth.mail.cancelled({ id: 8, ok: true, draft: { key: 'new:beside', account: 'acc', subject: 'Reminded' } });
+  assert.equal(fifth.messages.filter(m => m.type === 'save_draft').pop().draft.key, 'new:beside');
   // A scheduled message cancelled by a page that no longer holds its draft
   // (a restart since): Rust hands the draft back, and it opens whole.
   const sixth = boot(html);

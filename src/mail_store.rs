@@ -735,13 +735,15 @@ impl Store {
 			.optional()
 			.expect("lookup message");
 		if let Some((id, thread)) = existing {
+			// Mail to yourself is in both folders: it stays in the Inbox, unread
+			// there until read, until the Inbox says it left.
 			self.conn
 				.execute(
 					"UPDATE messages SET folder = ?2,
                         uid = CASE WHEN folder = ?2 THEN COALESCE(?3, uid) ELSE ?3 END, seen = ?4,
                         stale_uid = CASE WHEN folder = ?2 AND ?3 IS NULL THEN stale_uid ELSE 0 END,
                         brand = COALESCE(brand, ?5)
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND NOT (folder = 'inbox' AND ?2 = 'sent')",
 					params![id, folder, uid, seen, p.brand],
 				)
 				.expect("update message");
@@ -1605,6 +1607,14 @@ impl Store {
 			> 0
 	}
 
+	pub fn is_queued(&self, id: i64) -> bool {
+		self.conn
+			.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id = ?1)", params![id], |r| {
+				r.get(0)
+			})
+			.expect("look up queued send")
+	}
+
 	/// The draft a queued message was built from: what it comes back as when
 	/// it is taken back. None for one queued before drafts were kept.
 	pub fn send_draft(&self, id: i64) -> Option<String> {
@@ -2064,6 +2074,37 @@ mod tests {
 		assert_eq!(store.message_uid("a", SENT, &cached.message_id), None);
 		assert_eq!(store.stale_message_ids("a", SENT), [cached.message_id]);
 		assert_eq!(store.sync_checkpoint("a", SENT, "Sent", 7), (None, false));
+	}
+
+	#[test]
+	fn mail_to_yourself_stays_in_the_inbox() {
+		let s = Store::in_memory();
+		let p = msg("self", &[], "me@x.org", "Note", 1, false);
+		let folder = |s: &Store| {
+			s.conn
+				.query_row(
+					"SELECT folder, uid, seen FROM messages WHERE message_id = 'self'",
+					[],
+					|r| {
+						Ok((
+							r.get::<_, String>(0)?,
+							r.get::<_, Option<u32>>(1)?,
+							r.get::<_, bool>(2)?,
+						))
+					},
+				)
+				.unwrap()
+		};
+		// Sent from here, it is in Sent first, then arrives, then the Sent copy syncs.
+		s.insert("a", SENT, None, true, true, &p);
+		assert_eq!(folder(&s), (SENT.into(), None, true));
+		s.insert("a", INBOX, Some(7), false, true, &p);
+		assert_eq!(folder(&s), (INBOX.into(), Some(7), false));
+		s.insert("a", SENT, Some(40), true, true, &p);
+		assert_eq!(folder(&s), (INBOX.into(), Some(7), false));
+		// Any other folder still moves it.
+		s.insert("a", "archive", Some(3), true, true, &p);
+		assert_eq!(folder(&s), ("archive".into(), Some(3), true));
 	}
 
 	fn msg(id: &str, parents: &[&str], from: &str, subject: &str, date: i64, bulk: bool) -> Parsed {

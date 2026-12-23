@@ -3055,6 +3055,8 @@ pub fn html(keybindings_json: &str) -> String {
       // back in the store. A page that no longer holds the copy it sent (a
       // restart since) opens that one.
       const d = S.sending.get('id:' + data.id) || (data.draft ? Object.assign({}, data.draft) : null);
+      // Under another key when a newer reply took its place in the conversation.
+      if (d && data.draft) d.key = data.draft.key;
       S.sending.delete('id:' + data.id);
       if (!data.ok) { showUndo('Already sent', null, 2500); return; }
       if (d) { ipc(saveRequest(d)); openComposer(d); keepThreadDraft(d); }

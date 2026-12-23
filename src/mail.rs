@@ -1088,6 +1088,8 @@ struct Shared {
 	folders: Mutex<HashMap<String, Folders>>,
 	wake: Mutex<HashMap<String, Arc<Notify>>>,
 	clock: Notify,
+	/// The queued message being handed to the mail server: too late to cancel.
+	sending: Mutex<Option<i64>>,
 	sink: Box<dyn Fn(Event) + Send + Sync>,
 }
 
@@ -1152,6 +1154,7 @@ impl Mail {
 			folders: Mutex::new(HashMap::new()),
 			wake: Mutex::new(HashMap::new()),
 			clock: Notify::new(),
+			sending: Mutex::new(None),
 			sink: Box::new(sink),
 		});
 		std::thread::Builder::new()
@@ -2156,7 +2159,9 @@ async fn reconcile_flags(
 		}
 		let pending = store.pending_ids(key);
 		let mut refreshes = Vec::new();
-		let known = store.sync_uids(key, folder, 1, u32::MAX, Some(now() - SYNC_DAYS * 86_400));
+		// What is in the Inbox can still be archived or read elsewhere at any age.
+		let since = (folder != INBOX).then(|| now() - SYNC_DAYS * 86_400);
+		let known = store.sync_uids(key, folder, 1, u32::MAX, since);
 		if folder == INBOX {
 			for action in store.actions(key).into_iter().filter(|a| a.kind == "refresh_flags") {
 				let uids = action
@@ -2504,6 +2509,7 @@ async fn account_task(shared: Arc<Shared>, account: Account, wake: Arc<Notify>, 
 /// the Inbox worker into backoff or hold it out of IDLE.
 async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify, retry: &mut DeliveryRetry) {
 	connected.notified().await;
+	let mut backoff = MIN_BACKOFF;
 	loop {
 		let result = async {
 			let mut session = connect(account).await?;
@@ -2546,6 +2552,12 @@ async fn maintain_sent(shared: &Shared, account: &Account, connected: &Notify, r
 		.await;
 		if let Err(error) = result {
 			tracing::warn!(account = %account.key, %error, "IMAP Sent maintenance failed");
+			// Until the folders are known, no archive, read mark or attachment works.
+			if !shared.folders.lock().unwrap().contains_key(&account.key) {
+				tokio::time::sleep(jitter(backoff, MIN_BACKOFF, MAX_BACKOFF)).await;
+				backoff = next_delay(backoff, MAX_BACKOFF);
+				continue;
+			}
 		}
 		tokio::time::sleep(MAINTENANCE_INTERVAL).await;
 	}
@@ -3508,14 +3520,9 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 		PageRequest::CancelSend { id } => {
 			let store = shared.store();
 			let draft = store.send_draft(id);
-			let ok = store.cancel_send(id);
-			// Taken back, it is a draft again, as it was sent. A page that no
-			// longer holds the copy it sent (a restart since) gets this one.
-			let draft = draft.filter(|_| ok).and_then(|json| {
-				let draft = stored_draft(&json)?;
-				store.save_draft(&draft.key, &json, now());
-				Some(draft)
-			});
+			let ok = *shared.sending.lock().unwrap() != Some(id) && store.cancel_send(id);
+			// Taken back, it is a draft again, as it was sent.
+			let draft = draft.filter(|_| ok).and_then(|json| draft_again(&store, &json));
 			drop(store);
 			to_page(script(
 				"cancelled",
@@ -3988,10 +3995,7 @@ async fn queue_send(
 				message_id: m.message_id.clone(),
 			};
 			let raw = fetch_raw(shared, &account, &r).await?;
-			(0..m.attachments.len())
-				.filter_map(|i| mail_parse::attachment_bytes(&raw, i))
-				.map(|(name, bytes)| (name, String::new(), bytes))
-				.collect()
+			mail_parse::attachments(&raw)
 		}
 		_ => Vec::new(),
 	};
@@ -4484,20 +4488,25 @@ fn refused(e: &lettre::transport::smtp::Error) -> bool {
 			.is_none_or(|code| !SMTP_LOGIN_CODES.contains(&code.to_string().as_str()))
 }
 
-/// Take a refused message out of the outbox and make it a draft again. False
-/// for one queued before drafts were kept, which has nothing to come back as.
-fn return_refused(shared: &Shared, id: i64, error: String) -> bool {
-	let store = shared.store();
-	let Some(mut draft) = store.send_draft(id).and_then(|json| stored_draft(&json)) else {
-		return false;
-	};
+/// Store the draft a queued message was built from again.
+fn draft_again(store: &Store, json: &str) -> Option<Draft> {
+	let mut draft = stored_draft(json)?;
 	// A conversation keeps one reply draft: one begun since this was queued stays.
 	if store.draft(&draft.key).is_some() {
 		draft.key = format!("new:{}", random_hex());
 	}
+	store.save_draft(&draft.key, &serde_json::to_string(&draft).expect("draft"), now());
+	Some(draft)
+}
+
+/// Take a refused message out of the outbox and make it a draft again. False
+/// for one queued before drafts were kept, which has nothing to come back as.
+fn return_refused(shared: &Shared, id: i64, error: String) -> bool {
+	let store = shared.store();
+	let Some(draft) = store.send_draft(id).and_then(|json| draft_again(&store, &json)) else {
+		return false;
+	};
 	store.cancel_send(id);
-	let json = serde_json::to_string(&draft).expect("draft");
-	store.save_draft(&draft.key, &json, now());
 	drop(store);
 	shared.emit(Event::SendRefused { id, draft, error });
 	true
@@ -4510,6 +4519,15 @@ async fn send_due(shared: &Shared) {
 		let Some(account) = shared.account(&out.account) else {
 			continue;
 		};
+		{
+			// Cancel looks at both under the same lock: it either took the
+			// message back before this, or is told it is too late.
+			let store = shared.store();
+			if !store.is_queued(out.id) {
+				continue;
+			}
+			*shared.sending.lock().unwrap() = Some(out.id);
+		}
 		let late = now() - out.send_at > LATE_SEND_SECS;
 		// The message's own From, an alias included, so SPF is checked against
 		// its domain; its mailbox receives the bounces.
@@ -4538,6 +4556,7 @@ async fn send_due(shared: &Shared) {
 		match result {
 			Ok(()) => {
 				publish_sent(shared, account, out);
+				*shared.sending.lock().unwrap() = None;
 				if late {
 					shared.emit(Event::Toast {
 						title: "Sent late".into(),
@@ -4546,6 +4565,7 @@ async fn send_due(shared: &Shared) {
 				}
 			}
 			Err(e) => {
+				*shared.sending.lock().unwrap() = None;
 				tracing::warn!(account = %account.key, error = %e, "send failed");
 				if turned_down && return_refused(shared, out.id, e.clone()) {
 					continue;
@@ -5802,6 +5822,54 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn cancel_is_refused_mid_send_and_never_replaces_a_newer_reply() {
+		let mut state = shared(Store::in_memory());
+		let (tx, rx) = std::sync::mpsc::channel();
+		state.sink = Box::new(move |event| tx.send(event).unwrap());
+		let state = Arc::new(state);
+		let reply = |subject: &str| {
+			let draft = Draft {
+				key: "reply:a:t1".into(),
+				account: "a".into(),
+				mode: "reply".into(),
+				subject: subject.into(),
+				..Default::default()
+			};
+			serde_json::to_string(&draft).unwrap()
+		};
+		let queue = || {
+			let queued = reply("Queued");
+			state
+				.store()
+				.queue_send("a", b"raw", now(), None, None, "mid", &[], Some(&queued))
+		};
+		let answer = || {
+			let Event::ToPage { script, .. } = rx.try_recv().unwrap() else {
+				panic!("expected the page's answer")
+			};
+			script
+		};
+		let cancel = |id| page(&state, "work".into(), vec!["a".into()], PageRequest::CancelSend { id });
+		let (id, other) = (queue(), queue());
+		*state.sending.lock().unwrap() = Some(id);
+		cancel(id).await;
+		assert!(answer().contains(r#""ok":false"#));
+		assert!(state.store().is_queued(id), "the send goes on");
+		assert!(state.store().drafts().is_empty());
+		// The next one in line has not left yet.
+		state.store().save_draft("reply:a:t1", &reply("Newer"), now());
+		cancel(other).await;
+		assert!(answer().contains(r#""ok":true"#));
+		assert!(!state.store().is_queued(other));
+		let newer = stored_draft(&state.store().draft("reply:a:t1").unwrap()).unwrap();
+		assert_eq!(newer.subject, "Newer");
+		assert_eq!(state.store().drafts().len(), 2);
+		// One that is gone cannot be taken back.
+		cancel(other).await;
+		assert!(answer().contains(r#""ok":false"#));
+	}
+
+	#[tokio::test]
 	async fn a_message_taken_back_is_a_draft_again() {
 		let mut state = shared(Store::in_memory());
 		let (tx, rx) = std::sync::mpsc::channel();
@@ -6710,6 +6778,7 @@ mod tests {
 			folders: Mutex::new(HashMap::new()),
 			wake: Mutex::new(HashMap::new()),
 			clock: Notify::new(),
+			sending: Mutex::new(None),
 			sink: Box::new(|_| {}),
 		}
 	}
