@@ -932,7 +932,9 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
         function finish(ok) {
           try { if (mo) mo.disconnect(); } catch (e) {}
           armVerify();
-          if (!ok) { armKeys(); return __resolve('keys'); }
+          // Typed key by key, a line break is Enter, which sends a message half
+          // written: text of several lines is reported as not landed instead.
+          if (!ok && !/[\n\t]/.test(TXT.replace(/\r/g, '\n'))) { armKeys(); return __resolve('keys'); }
           return __done('true');
         }
         var paras = TXT.replace(/\r\n?/g, '\n').split('\n');

@@ -387,6 +387,20 @@ fn wants_browser_context(text: &str) -> bool {
 	!text.trim_start().starts_with('/')
 }
 
+/// Keep the address of tab `id` for ⌘⇧T as it closes. A blank page is nothing to
+/// come back to, and a private tab leaves no trace.
+fn remember_closed_tab(ws: &mut workspace::Workspace, id: usize) {
+	let url = {
+		let tabs = ws.tabs.lock().unwrap();
+		let tab = tabs.tabs().iter().find(|t| t.id == id && !t.incognito);
+		tab.map(|t| t.url.clone())
+			.filter(|url| !url.is_empty() && url != "about:blank")
+	};
+	if let Some(url) = url {
+		push_closed(&mut ws.closed_tabs, url, CLOSED_TAB_HISTORY);
+	}
+}
+
 /// Remember something closed for ⌘⇧T: newest last, oldest evicted at `cap`.
 fn push_closed<T>(stack: &mut Vec<T>, item: T, cap: usize) {
 	stack.push(item);
@@ -1833,6 +1847,11 @@ fn main() {
 	// Consecutive WebContent crashes per tab, cleared once a load completes.
 	// Bounds the reload-on-crash loop; see AppEvent::WebContentTerminated.
 	let mut webcontent_crashes: HashMap<usize, (u8, std::time::Instant)> = HashMap::new();
+	// Commands for a tab that had to be loaded first, with when it began: run on
+	// the blank or frozen page it starts as, they would read or click nothing.
+	let mut mcp_held: HashMap<usize, (std::time::Instant, Vec<(Option<String>, mcp::McpCommand)>)> = HashMap::new();
+	// Held commands whose tab is ready, or gone, or took too long.
+	let mut mcp_ready: std::collections::VecDeque<(Option<String>, mcp::McpCommand)> = std::collections::VecDeque::new();
 	// MCP navigate: tab_id → (inserted_at, pending oneshot response).
 	// Stored when browser_navigate is called; resolved when PageLoadFinished fires
 	// and the DOM stabilises (SPA hydration complete).
@@ -4164,7 +4183,12 @@ fn main() {
 					}
 					if tab_nav::get(tab_wd) != gen_wd {
 						if let Some(tx) = guard.take() {
-							let _ = tx.send(on_nav(tab_url(&tabs_wd, tab_wd)));
+							let open = tabs_wd.lock().unwrap().tabs().iter().any(|t| t.id == tab_wd);
+							let _ = tx.send(if open {
+								on_nav(tab_url(&tabs_wd, tab_wd))
+							} else {
+								Err("Tab closed before this finished".to_string())
+							});
 						}
 						return;
 					}
@@ -4933,6 +4957,7 @@ fn main() {
 			error_page_tabs.remove(&id);
 			webcontent_crashes.remove(&id);
 			sticky_hint_tabs.remove(&id);
+			mcp_ready.extend(mcp_held.remove(&id).into_iter().flat_map(|(_, held)| held));
 			if let Some((_, response)) = mcp_nav_pending.remove(&id) {
 				let _ = response.send(Err($why.into()));
 			}
@@ -5836,6 +5861,8 @@ fn main() {
 	// `AppEvent` (assistants, MCP commands, downloads…). Timers that only need to
 	// be about right are checked on this heartbeat; the exact ones shorten it.
 	const LOOP_HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(1);
+	// Well within the 30 s a tool call has.
+	const MCP_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 	// Each save writes the whole index, megabytes of it. Quitting saves it too,
 	// so only a crash loses the pages read since the last one.
 	const PAGE_INDEX_SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -7279,8 +7306,16 @@ fn main() {
         }
 
         // Drain MCP commands and execute on main thread (WebView is not thread-safe).
+        let overdue: Vec<usize> = mcp_held.iter().filter(|(_, (since, _))| since.elapsed() >= MCP_LOAD_WAIT).map(|(&id, _)| id).collect();
+        for id in overdue {
+            mcp_ready.extend(mcp_held.remove(&id).into_iter().flat_map(|(_, held)| held));
+            // Its frozen picture never finished loading: go to the page itself.
+            if let (Some(url), Some(wv)) = (deferred_nav.remove(&id), workspace_manager.webview_of_tab(id)) {
+                let _ = wv.load_url(&url);
+            }
+        }
         if let Some(ref mut handle) = mcp_handle {
-            while let Some((mcp_ws_id, cmd)) = handle.poll() {
+            while let Some((mcp_ws_id, cmd)) = mcp_ready.pop_front().or_else(|| handle.poll()) {
                 tracing::info!(tool = cmd.name(), workspace = ?mcp_ws_id, "MCP call");
 
                 // Commands act on the workspace whose token they carried, never
@@ -7362,6 +7397,16 @@ fn main() {
                     );
                     continue;
                 }
+                // A sleeping tab is loaded first. browser_navigate loads its own page.
+                let mut hold = None;
+                if let Some(id) = page_tab.filter(|_| !matches!(cmd, McpCommand::Navigate { .. })) {
+                    let has_page = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == id && t.url != "about:blank");
+                    let asleep = !workspace_manager.at(ws_idx).webviews.contains_key(&id);
+                    if has_page && (asleep || deferred_nav.contains_key(&id) || mcp_held.contains_key(&id)) {
+                        let _ = mcp_ensure_tab!(ws_idx, id);
+                        hold = Some(id);
+                    }
+                }
                 // Touch the target tab so hibernation knows it's in use.
                 // Prevents background tabs used by AI from being offloaded.
                 if let Some(id) = page_tab.or(Some(mcp_default_tab)) {
@@ -7380,6 +7425,12 @@ fn main() {
                             park_tab!(wv);
                         }
                     }
+                }
+
+                if let Some(id) = hold {
+                    let held = mcp_held.entry(id).or_insert_with(|| (std::time::Instant::now(), Vec::new()));
+                    held.1.push((mcp_ws_id, cmd));
+                    continue;
                 }
 
                 match cmd {
@@ -7445,6 +7496,9 @@ fn main() {
                             Some(target_id) => {
                                 // Auto-restore if the tab was hibernated.
                                 let _ = mcp_ensure_tab!(ws_idx, target_id);
+                                // The page it slept on is not to follow this one.
+                                deferred_nav.remove(&target_id);
+                                restoring_tabs.remove(&target_id);
                                 if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
                                     let _ = wv.load_url(&resolved);
                                     if workspace_manager.at(ws_idx).tabs.lock().unwrap().update_url(target_id, resolved) {
@@ -7552,6 +7606,8 @@ fn main() {
                             // Closing the last tab quits the browser: the user's call.
                             Err(format!("Tab {tab_id} is the workspace's last tab and stays open. Navigate it elsewhere instead."))
                         } else {
+                            // Now: the event below no longer finds it in the list.
+                            remember_closed_tab(workspace_manager.at_mut(ws_idx), tab_id);
                             if ws_idx == workspace_manager.active_index() {
                                 // Out of the list at once, so browser_get_tabs no
                                 // longer shows it; the event does the rest.
@@ -8973,6 +9029,8 @@ fn main() {
                                 continue;
                             };
                             ensure_webview_at!(ws_idx, tab_id);
+                            deferred_nav.remove(&tab_id);
+                            restoring_tabs.remove(&tab_id);
                             if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&tab_id) {
                                 let _ = wv.load_url(&url);
                             }
@@ -10272,17 +10330,7 @@ fn main() {
                     // reopening one restores nothing the user lost. Private tabs
                     // are skipped too — reopening would put the URL in a
                     // persistent tab and in history.
-                    let closed_url = {
-                        let tm = workspace_manager.active().tabs.lock().unwrap();
-                        tm.tabs()
-                            .iter()
-                            .find(|t| t.id == id && !t.incognito)
-                            .map(|t| t.url.clone())
-                            .filter(|u| !u.is_empty() && u != "about:blank")
-                    };
-                    if let Some(url) = closed_url {
-                        push_closed(&mut workspace_manager.active_mut().closed_tabs, url, CLOSED_TAB_HISTORY);
-                    }
+                    remember_closed_tab(workspace_manager.active_mut(), id);
                     drop_tab!(workspace_manager.active_index(), id, "Tab closed");
                     // Render a successor when closing either the visible tab or
                     // the selected loading tab. Closing an unrelated background
@@ -13668,6 +13716,7 @@ fn main() {
                     // Don't hide progress bar yet — the real page load will fire its own events.
                     return;
                 }
+                mcp_ready.extend(mcp_held.remove(&tab_id).into_iter().flat_map(|(_, held)| held));
                 if !error_page_tabs.contains(&tab_id)
                     && workspace_manager.index_of_tab(tab_id).is_some_and(|i| {
                         workspace_manager.at(i).tabs.lock().unwrap().finish_terminal_link(tab_id, &url)
@@ -16041,6 +16090,14 @@ fn type_paced<T: objc2::Message + 'static>(t: std::rc::Rc<PacedTyping<T>>, at: u
 	// The watchdog answered already: the caller believes typing is over.
 	if t.ctx.response.lock().unwrap().is_none() {
 		return;
+	}
+	if mcp::AGENTS_PAUSED.load(Ordering::Relaxed) {
+		let verb = format!(
+			"Typed {at} of {} characters into {}, then stopped: the user paused agents",
+			t.keys.len(),
+			t.target
+		);
+		return finish_native_action(t.wk.clone(), &t.ctx, verb, t.expect.clone(), |_| {});
 	}
 	let Some(&due) = t.due.get(at) else {
 		let verb = format!("Typed into {}", t.target);

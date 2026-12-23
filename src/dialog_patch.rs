@@ -57,10 +57,12 @@ struct DialogPolicy {
 	remaining: u32,
 }
 
-static POLICY: Mutex<Option<DialogPolicy>> = Mutex::new(None);
-static UPLOAD: Mutex<Option<Vec<String>>> = Mutex::new(None);
+static POLICY: Mutex<Option<(DialogPolicy, Instant)>> = Mutex::new(None);
+static UPLOAD: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
 
-/// How long after an agent's last command a tab's dialogs count as the agent's.
+/// How long after an agent's last command a tab's dialogs count as the agent's,
+/// and how long an answer waits for its dialog: one that never came must not
+/// say yes to the next, asked by another page about something else.
 const ARMED_FOR: Duration = Duration::from_secs(60);
 
 /// Tabs agents acted on lately, with when.
@@ -100,11 +102,12 @@ type OpenPanelImp =
 
 /// Arm auto-answering for the next `count` JS dialogs.
 pub fn arm_dialogs(accept: bool, prompt_text: Option<String>, count: u32) {
-	*POLICY.lock().unwrap() = Some(DialogPolicy {
+	let policy = DialogPolicy {
 		accept,
 		prompt_text,
 		remaining: count.max(1),
-	});
+	};
+	*POLICY.lock().unwrap() = Some((policy, Instant::now()));
 }
 
 /// Consume one armed dialog answer, if there is one for this page.
@@ -113,7 +116,11 @@ fn take_policy(webview: usize) -> Option<DialogPolicy> {
 		return None;
 	}
 	let mut guard = POLICY.lock().unwrap();
-	let policy = guard.as_mut()?;
+	let (policy, armed_at) = guard.as_mut()?;
+	if armed_at.elapsed() >= ARMED_FOR {
+		*guard = None;
+		return None;
+	}
 	let out = policy.clone();
 	policy.remaining -= 1;
 	if policy.remaining == 0 {
@@ -124,14 +131,15 @@ fn take_policy(webview: usize) -> Option<DialogPolicy> {
 
 /// Arm the next file chooser with these paths (one-shot).
 pub fn arm_upload(paths: Vec<String>) {
-	*UPLOAD.lock().unwrap() = Some(paths);
+	*UPLOAD.lock().unwrap() = Some((paths, Instant::now()));
 }
 
 fn take_upload(webview: usize) -> Option<Vec<String>> {
 	if !is_agents_page(webview) {
 		return None;
 	}
-	UPLOAD.lock().unwrap().take()
+	let (paths, armed_at) = UPLOAD.lock().unwrap().take()?;
+	(armed_at.elapsed() < ARMED_FOR).then_some(paths)
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, (usize, DialogCallback)>> {
@@ -496,6 +504,15 @@ mod tests {
 		assert!(
 			take_upload(agent_page).is_none() && take_policy(agent_page).is_none(),
 			"used once"
+		);
+		let long_ago = Instant::now().checked_sub(ARMED_FOR).unwrap();
+		arm_upload(vec!["/tmp/old.pdf".into()]);
+		arm_dialogs(true, None, 2);
+		UPLOAD.lock().unwrap().as_mut().unwrap().1 = long_ago;
+		POLICY.lock().unwrap().as_mut().unwrap().1 = long_ago;
+		assert!(
+			take_upload(agent_page).is_none() && take_policy(agent_page).is_none(),
+			"its dialog never came"
 		);
 		let popup = 0xA3;
 		register(popup, 9_000_003, |_| {});

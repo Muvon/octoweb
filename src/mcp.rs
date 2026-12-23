@@ -1387,6 +1387,10 @@ impl McpServer {
 		timeout: std::time::Duration,
 		build: impl FnOnce(oneshot::Sender<Result<T, String>>) -> McpCommand,
 	) -> Result<Result<T, String>, McpError> {
+		// A tool of several steps stops at the step it is on when agents are paused.
+		if AGENTS_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
+			return Ok(Err(PAUSED_MESSAGE.to_string()));
+		}
 		let (tx, rx) = oneshot::channel();
 		self.state
 			.command_tx
