@@ -1,7 +1,6 @@
 //! Smart tab hibernation driven by macOS memory pressure.
 //!
-//! Monitors real system memory via `host_statistics64` and scores background
-//! tabs for hibernation. When memory is tight, the highest-scoring tabs have
+//! Follows the kernel's own memory pressure level and scores background tabs for hibernation. When memory is tight, the highest-scoring tabs have
 //! their WebViews destroyed (freeing the XPC WebContent process) while tab
 //! metadata (URL, title, favicon) is preserved. The tab is restored on demand
 //! via the existing `pending_tabs` lazy-load mechanism.
@@ -14,104 +13,54 @@ use std::time::Instant;
 use wry::{WebView, WebViewExtMacOS};
 
 use crate::browser::Tab;
-use crate::tab_stats;
+use crate::workspace::Workspace;
+use crate::{dialog_patch, nav_error_patch, site_permissions, site_proxy, tab_stats};
 
-// ── Memory pressure detection (macOS host_statistics64) ──────────────────────
+// ── Memory pressure detection ────────────────────────────────────────────────
 
-/// System memory pressure level.
+/// System memory pressure level, as macOS itself sees it (Activity Monitor's
+/// green, yellow and red).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryPressure {
-	/// Available memory > 20% of total — no action needed.
+	/// No action needed.
 	Normal,
-	/// Available memory 10–20% — gently hibernate idle tabs.
+	/// The system is compressing memory — gently hibernate idle tabs.
 	Warning,
-	/// Available memory < 10% — aggressively hibernate.
+	/// The system is about to kill processes — aggressively hibernate.
 	Critical,
 }
 
-// Mach VM statistics (vm_statistics64_data_t) — only the fields we need.
-// Layout must match <mach/vm_statistics.h>.
-#[repr(C)]
-#[allow(non_camel_case_types)]
-struct vm_statistics64 {
-	free_count: u32,
-	active_count: u32,
-	inactive_count: u32,
-	wire_count: u32,
-	zero_fill_count: u64,
-	reactivations: u64,
-	pageins: u64,
-	pageouts: u64,
-	faults: u64,
-	cow_faults: u64,
-	lookups: u64,
-	hits: u64,
-	purges: u64,
-	purgeable_count: u32,
-	speculative_count: u32,
-	decompressions: u64,
-	compressions: u64,
-	swapins: u64,
-	swapouts: u64,
-	compressor_page_count: u32,
-	throttled_count: u32,
-	external_page_count: u32,
-	internal_page_count: u32,
-	total_uncompressed_pages_in_compressor: u64,
+impl MemoryPressure {
+	/// From `kern.memorystatus_vm_pressure_level`: the `DISPATCH_MEMORYPRESSURE_*`
+	/// values 1, 2 and 4.
+	fn from_level(level: i32) -> Self {
+		match level {
+			4 => Self::Critical,
+			2 => Self::Warning,
+			_ => Self::Normal,
+		}
+	}
 }
 
-extern "C" {
-	fn mach_host_self() -> u32;
-	fn host_statistics64(host: u32, flavor: i32, info: *mut vm_statistics64, count: *mut u32) -> i32;
-	fn host_page_size(host: u32, page_size: *mut u32) -> i32;
-}
-
-const HOST_VM_INFO64: i32 = 4;
-
-/// Query macOS for current memory pressure.
+/// Query macOS for the current memory pressure; `Normal` when it won't say.
+/// The share of free pages is no substitute: macOS keeps memory full of caches,
+/// so a healthy Mac shows little of it free.
 pub fn system_memory_pressure() -> MemoryPressure {
-	let host = unsafe { mach_host_self() };
-
-	let mut page_size: u32 = 0;
-	let kr = unsafe { host_page_size(host, &mut page_size) };
-	if kr != 0 || page_size == 0 {
-		return MemoryPressure::Normal; // can't read → assume fine
-	}
-
-	let mut info = std::mem::MaybeUninit::<vm_statistics64>::uninit();
-	let mut count = (std::mem::size_of::<vm_statistics64>() / std::mem::size_of::<u32>()) as u32;
-	let kr = unsafe { host_statistics64(host, HOST_VM_INFO64, info.as_mut_ptr(), &mut count) };
-	if kr != 0 {
+	let mut level: i32 = 0;
+	let mut len = std::mem::size_of::<i32>();
+	let ret = unsafe {
+		libc::sysctlbyname(
+			c"kern.memorystatus_vm_pressure_level".as_ptr(),
+			&mut level as *mut _ as _,
+			&mut len,
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if ret != 0 {
 		return MemoryPressure::Normal;
 	}
-	let info = unsafe { info.assume_init() };
-
-	let page = page_size as u64;
-	let free = info.free_count as u64 * page;
-	let inactive = info.inactive_count as u64 * page;
-	let purgeable = info.purgeable_count as u64 * page;
-	let available = free + inactive + purgeable;
-
-	let total = (info.free_count as u64
-		+ info.active_count as u64
-		+ info.inactive_count as u64
-		+ info.wire_count as u64
-		+ info.compressor_page_count as u64
-		+ info.speculative_count as u64)
-		* page;
-
-	if total == 0 {
-		return MemoryPressure::Normal;
-	}
-
-	let ratio = available as f64 / total as f64;
-	if ratio < 0.10 {
-		MemoryPressure::Critical
-	} else if ratio < 0.20 {
-		MemoryPressure::Warning
-	} else {
-		MemoryPressure::Normal
-	}
+	MemoryPressure::from_level(level)
 }
 
 // ── Hibernation scoring ──────────────────────────────────────────────────────
@@ -378,6 +327,9 @@ pub fn pick_proactive_victims(
 
 	tabs.iter()
 		.filter(|t| tab_webviews.contains_key(&t.id) && !pending_tabs.contains_key(&t.id))
+		// A private tab's cookies live only as long as its WebView: hibernating
+		// one would sign the user out.
+		.filter(|t| !t.incognito)
 		.filter(|t| swap_old != Some(t.id) && swap_new != Some(t.id))
 		.filter(|t| {
 			if t.id == active_id {
@@ -490,6 +442,7 @@ pub fn pick_victims(
 			swap_old != Some(t.id) && swap_new != Some(t.id)
 		})
 		.filter(|t| !agent_driven.contains(&t.id))
+		.filter(|t| !t.incognito) // see pick_proactive_victims
 		.filter_map(|t| {
 			let mru_pos = mru.iter().position(|&id| id == t.id).unwrap_or(mru_len);
 			let rss = sample_tab_rss(t.id, tab_webviews);
@@ -502,4 +455,50 @@ pub fn pick_victims(
 	scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 	scored.truncate(max_victims);
 	scored.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Destroy the WebViews of `victims`, which frees their WebContent processes,
+/// and leave each tab's URL in `pending_tabs` for when it is next shown.
+pub fn hibernate(
+	ws: &mut Workspace,
+	victims: Vec<usize>,
+	pending_tabs: &mut HashMap<usize, String>,
+	media_playing: &mut HashSet<usize>,
+) {
+	for id in victims {
+		let Some(wv) = ws.webviews.get(&id) else {
+			continue;
+		};
+		let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
+		// A tab with the camera or microphone on is in a call.
+		if site_permissions::is_capturing(wv_ptr) {
+			continue;
+		}
+		let url = ws.tabs.lock().unwrap().tabs().iter().find(|t| t.id == id).map(|t| t.url.clone());
+		let Some(url) = url.filter(|u| !u.is_empty()) else {
+			continue;
+		};
+		// Before the WebView goes: these hold callbacks keyed by its pointer.
+		nav_error_patch::unregister(wv_ptr);
+		site_proxy::unregister(wv_ptr);
+		site_permissions::forget(wv_ptr);
+		dialog_patch::unregister(wv_ptr);
+		ws.webviews.remove(&id);
+		media_playing.remove(&id);
+		tracing::debug!(tab_id = id, workspace = %ws.id, url = %url, "hibernated tab");
+		pending_tabs.insert(id, url);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn pressure_levels_are_the_kernels() {
+		assert_eq!(MemoryPressure::from_level(0), MemoryPressure::Normal);
+		assert_eq!(MemoryPressure::from_level(1), MemoryPressure::Normal);
+		assert_eq!(MemoryPressure::from_level(2), MemoryPressure::Warning);
+		assert_eq!(MemoryPressure::from_level(4), MemoryPressure::Critical);
+	}
 }

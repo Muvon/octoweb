@@ -2809,9 +2809,7 @@ fn main() {
 	// Sampled every 2 s from the active tab's WebContent XPC process.
 	let mut sys_stats_last: Option<tab_stats::TabStatsSample> = None;
 	let mut sys_stats_next_at = std::time::Instant::now();
-	// System memory-pressure poll cadence. `host_statistics64` is a Mach
-	// syscall — sampling it on every event-loop tick (~60Hz) is wasteful.
-	// 2s is plenty for hibernation decisions.
+	// Next memory-pressure check; every 2 s is plenty for hibernation decisions.
 	let mut mem_pressure_next_at = std::time::Instant::now();
 	let mut cached_pressure = hibernation::MemoryPressure::Normal;
 	// Tabs with active media playback — used to throttle sys_stats polling
@@ -5910,63 +5908,27 @@ fn main() {
         }
 
         // ── Tab hibernation: offload idle tabs under memory pressure ─────
-        // Re-samples system memory pressure on a 2s timer (the Mach
-        // `host_statistics64` syscall is too expensive to call every tick).
-        {
-            if now >= mem_pressure_next_at {
-                mem_pressure_next_at = now + std::time::Duration::from_secs(2);
-                cached_pressure = hibernation::system_memory_pressure();
-            }
-            let pressure = cached_pressure;
-            if pressure != hibernation::MemoryPressure::Normal {
-                let victims = {
-                    let tm = workspace_manager.active().tabs.lock().unwrap();
-                    hibernation::pick_victims(
-                        tm.tabs(),
-                        &workspace_manager.active().webviews,
+        // Every 2 s, so macOS has time to take the memory back before the next
+        // tabs go. Every workspace is swept: the tabs of one the user left hold
+        // just as much memory.
+        if now >= mem_pressure_next_at {
+            mem_pressure_next_at = now + std::time::Duration::from_secs(2);
+            cached_pressure = hibernation::system_memory_pressure();
+            if cached_pressure != hibernation::MemoryPressure::Normal {
+                let driven = driven_tabs.protected(now);
+                for ws in workspace_manager.list_mut() {
+                    let victims = hibernation::pick_victims(
+                        ws.tabs.lock().unwrap().tabs(),
+                        &ws.webviews,
                         &pending_tabs,
                         pending_swap,
-                        &workspace_manager.active().mru,
+                        &ws.mru,
                         active_wv_id,
                         &media_playing_tabs,
-                        &driven_tabs.protected(now),
-                        pressure,
-                    )
-                };
-                for victim_id in victims {
-                    // A tab with the camera or microphone on is in a call.
-                    if workspace_manager.active().webviews.get(&victim_id).is_some_and(|wv| {
-                        site_permissions::is_capturing(objc2::rc::Retained::as_ptr(&wv.webview()) as usize)
-                    }) {
-                        continue;
-                    }
-                    // Save URL so switch_visible_tab! can restore later
-                    let url = workspace_manager.active().tabs.lock().unwrap()
-                        .tabs()
-                        .iter()
-                        .find(|t| t.id == victim_id)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    if url.is_empty() {
-                        continue;
-                    }
-                    // Unregister nav error callbacks before destroying WebView
-                    if let Some(wv) = workspace_manager.active().webviews.get(&victim_id) {
-                        let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
-                        nav_error_patch::unregister(wv_ptr);
-                        site_proxy::unregister(wv_ptr);
-                        site_permissions::forget(wv_ptr);
-                        dialog_patch::unregister(wv_ptr);
-                    }
-                    workspace_manager.active_mut().webviews.remove(&victim_id); // WebView dropped → XPC process freed
-                    media_playing_tabs.remove(&victim_id);  // Clean up stale media state
-                    pending_tabs.insert(victim_id, url.clone());
-                    tracing::debug!(
-                        tab_id = victim_id,
-                        url = %url,
-                        pressure = ?pressure,
-                        "hibernated tab under memory pressure",
+                        &driven,
+                        cached_pressure,
                     );
+                    hibernation::hibernate(ws, victims, &mut pending_tabs, &mut media_playing_tabs);
                 }
             }
         }
@@ -5993,45 +5955,26 @@ fn main() {
         // has to ask us to. Same victim-destruction logic as the reactive path.
         if now >= proactive_hiber_next_at {
             proactive_hiber_next_at = now + std::time::Duration::from_secs(60);
-            let victims = {
-                let tm = workspace_manager.active().tabs.lock().unwrap();
-                hibernation::pick_proactive_victims(
-                    tm.tabs(),
-                    &workspace_manager.active().webviews,
-                    &pending_tabs,
-                    pending_swap,
-                    active_wv_id,
-                    &media_playing_tabs,
-                    &driven_tabs.protected(now),
-                    &proactive_config,
-                )
-            };
-            for victim_id in victims {
-                if workspace_manager.active().webviews.get(&victim_id).is_some_and(|wv| {
-                    site_permissions::is_capturing(objc2::rc::Retained::as_ptr(&wv.webview()) as usize)
-                }) {
-                    continue;
-                }
-                let url = workspace_manager.active().tabs.lock().unwrap()
-                    .tabs()
-                    .iter()
-                    .find(|t| t.id == victim_id)
-                    .map(|t| t.url.clone())
-                    .unwrap_or_default();
-                if url.is_empty() {
-                    continue;
-                }
-                if let Some(wv) = workspace_manager.active().webviews.get(&victim_id) {
-                    let wv_ptr = objc2::rc::Retained::as_ptr(&wv.webview()) as usize;
-                    nav_error_patch::unregister(wv_ptr);
-                    site_proxy::unregister(wv_ptr);
-                    site_permissions::forget(wv_ptr);
-                    dialog_patch::unregister(wv_ptr);
-                }
-                workspace_manager.active_mut().webviews.remove(&victim_id);
-                media_playing_tabs.remove(&victim_id);
-                pending_tabs.insert(victim_id, url.clone());
-                tracing::debug!(tab_id = victim_id, url = %url, "proactively hibernated idle tab");
+            let driven = driven_tabs.protected(now);
+            let active_ws = workspace_manager.active_index();
+            for (i, ws) in workspace_manager.list_mut().iter_mut().enumerate() {
+                let victims = {
+                    let tm = ws.tabs.lock().unwrap();
+                    // The tab each workspace opens on stays loaded, so switching
+                    // back shows it at once.
+                    let kept = if i == active_ws { active_wv_id } else { tm.active_id().unwrap_or(active_wv_id) };
+                    hibernation::pick_proactive_victims(
+                        tm.tabs(),
+                        &ws.webviews,
+                        &pending_tabs,
+                        pending_swap,
+                        kept,
+                        &media_playing_tabs,
+                        &driven,
+                        &proactive_config,
+                    )
+                };
+                hibernation::hibernate(ws, victims, &mut pending_tabs, &mut media_playing_tabs);
             }
 
             // ── Tab cap: auto-close least-recently-used tabs above cfg.max_tabs ──
