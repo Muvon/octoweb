@@ -289,6 +289,8 @@ fn start() -> anyhow::Result<Running> {
 	let root = crate::agent_workspace::prepare(crate::workspace::DEFAULT_WORKSPACE_ID, SERVER_ROLE)?;
 	scrub_runtime_env(&root.join(".env"));
 	let media = media_dir();
+	// Images of turns the previous server never finished: nothing reads them now.
+	let _ = std::fs::remove_dir_all(&media);
 	std::fs::create_dir_all(&media)?;
 	// `OCTOWEB_OCTOMIND_TOKEN` pins the secret, so whoever launched octoweb can
 	// attach a debug client (websocat, a script) to the app's own server.

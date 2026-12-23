@@ -164,12 +164,15 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     return (text || '').trim().replace(/\s+/g, ' ').substring(0, 80);
   }
 
-  var SENSITIVE_NAMES = /password|passwd|pwd|secret|token|csrf|xsrf|api_key|apikey|auth_token|access_token|refresh_token|session|nonce|ssn|credit.?card|cc.?number|card.?number|card.?no|card.?#|cc.?num|acct.?num|cvv|cvc|csc|cvn|security.?code|verification|card.?identification|pin|otp|expir|exp.?date|exp.?month|exp.?year|ccmonth|cardmonth|card.?holder|name.?on.?card|cc.?name|cc.?full.?name/i;
+  var SENSITIVE_NAMES = /password|passwd|pwd|secret|token|csrf|xsrf|api_key|apikey|auth_token|access_token|refresh_token|session|nonce|ssn|credit.?card|cc.?number|card.?number|card.?no|card.?#|cc.?num|acct.?num|cvv|cvc|csc|cvn|security.?code|verification|card.?identification|otp|expir|exp.?date|exp.?month|exp.?year|ccmonth|cardmonth|card.?holder|name.?on.?card|cc.?name|cc.?full.?name/i;
+  // Apart from the list above: "pin" is also inside shipping, typing and opinion.
+  var PIN_NAME = /(?:^|[^a-zA-Z])pin(?:$|[^a-z]|code|number)|[a-z]Pin(?:$|[^a-z])|(?:^|[^A-Z])PIN(?:$|[^A-Z])|pin$/;
+  function isSensitiveName(name) { return SENSITIVE_NAMES.test(name) || PIN_NAME.test(name); }
   var SENSITIVE_AC = /^(cc-|new-password|current-password)/;
   function isSensitiveInput(el) {
     if (el.type === 'password' || el.type === 'hidden') return true;
-    if (SENSITIVE_NAMES.test(el.name || '')) return true;
-    if (SENSITIVE_NAMES.test(el.id || '')) return true;
+    if (isSensitiveName(el.name || '')) return true;
+    if (isSensitiveName(el.id || '')) return true;
     var ac = el.getAttribute('autocomplete') || '';
     if (SENSITIVE_AC.test(ac)) return true;
     return false;

@@ -40,6 +40,9 @@ impl Store {
 			.mode(0o600)
 			.open(path)?;
 		let db = Connection::open(path)?;
+		// Saved on every keystroke, on the main thread: a write-ahead log needs
+		// no wait for the disk per save, and still survives a crash of the app.
+		db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
 		db.execute_batch("CREATE TABLE IF NOT EXISTS drafts(ws TEXT, sid INTEGER, part TEXT, value TEXT NOT NULL, PRIMARY KEY(ws,sid,part)) WITHOUT ROWID;")?;
 		Ok(Self(db))
 	}

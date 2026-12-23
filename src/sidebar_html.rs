@@ -4645,11 +4645,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   // ── Messages ────────────────────────────────────────────────────────────
   function fmtTime(d) {
-    const h = d.getHours();
-    const m = d.getMinutes();
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    const h12 = h % 12 || 12;
-    return h12 + ':' + String(m).padStart(2, '0') + ' ' + ampm;
+    return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
   // Render the Reply composer's explicit quote lines, not Markdown in the
@@ -6384,7 +6380,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   }
 
   // ⌃D / ⌃U / ⌃T / ⌃B from the native shell while the assistant has key.
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   window.__scrollMessages = function(where) {
+    const behavior = reducedMotion.matches ? 'instant' : 'smooth';
     // Ctrl+D / Ctrl+U are the user scrolling by hand, so they deliberately skip
     // beginProgrammaticMessagesScroll(): the scroll listener below must see
     // them and update atBottom / back-fill history exactly as a wheel would.
@@ -6396,12 +6394,12 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       noteUserMessagesScroll();
       if (where === 'up' && active) active.atBottom = false;
       const delta = (where === 'down' ? 1 : -1) * messagesHost.clientHeight;
-      messagesHost.scrollBy({ top: delta, behavior: 'smooth' });
+      messagesHost.scrollBy({ top: delta, behavior });
       return;
     }
     const top = where === 'top';
     beginProgrammaticMessagesScroll();
-    messagesHost.scrollTo({ top: top ? 0 : messagesHost.scrollHeight, behavior: 'smooth' });
+    messagesHost.scrollTo({ top: top ? 0 : messagesHost.scrollHeight, behavior });
     if (active) active.atBottom = !top;
   };
 
@@ -6953,14 +6951,20 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const buf = await file.arrayBuffer();
     const name = file.name.toLowerCase();
     if (name.endsWith('.pdf')) {
-      const pdf = await window.pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
-      let text = '';
-      for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        const content = await page.getTextContent();
-        text += content.items.map(item => item.str).join(' ') + '\n';
+      const task = window.pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+      try {
+        const pdf = await task.promise;
+        let text = '';
+        for (let i = 1; i <= pdf.numPages; i++) {
+          const page = await pdf.getPage(i);
+          const content = await page.getTextContent();
+          text += content.items.map(item => item.str).join(' ') + '\n';
+        }
+        return text.trim();
+      } finally {
+        // Ends the worker, which otherwise keeps the whole document in memory.
+        task.destroy();
       }
-      return text.trim();
     } else {
       const result = await mammoth.extractRawText({ arrayBuffer: buf });
       return result.value.trim();
@@ -7092,8 +7096,12 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     input.focus();
     return true;
   }
+  // A key an input method is using to pick or drop its candidate. Safari ends the
+  // composition before the Enter that confirmed it, which then only has code 229.
+  function isImeKey(e) { return e.isComposing || e.keyCode === 229; }
   document.addEventListener('keydown', e => {
     if (e.key !== 'Tab' && e.key !== 'Escape') return;
+    if (isImeKey(e)) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
     if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
     // Esc stops a turn in flight. Every nested Esc handler (slash-command
@@ -7124,7 +7132,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // running turn stops, and the queue goes out as one message. With no turn
   // running it sends like Enter. On the document: a full queue disables the input.
   document.addEventListener('keydown', async e => {
-    if (e.key !== 'Enter' || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return;
+    if (e.key !== 'Enter' || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isImeKey(e)) return;
     if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
     e.preventDefault();
     const s = active;
@@ -7133,7 +7141,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (active === s && s.busy && s.msgQueue.length) stop();
   });
   input.addEventListener('keydown', e => {
-    if (_ph.isInSearchMode()) return;
+    if (_ph.isInSearchMode() || isImeKey(e)) return;
     // Ctrl+J → insert newline at caret. execCommand('insertText') is the same
     // path WKWebView uses for Shift+Enter — preserves focus, caret, undo,
     // scroll, and fires the 'input' event for auto-resize.
@@ -8097,12 +8105,15 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
 
   // Focus survival across a full surface rebuild. Anchors on the owning
   // component's id rather than the element itself, which is gone by then.
+  const A2UI_CONTROLS = 'input, textarea, select, button';
   function captureA2uiFocus(body) {
     const act = document.activeElement;
     if (!act || !body.contains(act)) return null;
     const holder = act.closest('[data-a2ui-id]');
     if (!holder) return null;
-    const out = { id: holder.dataset.a2uiId, scroll: act.scrollTop || 0, start: null, end: null };
+    // A component can hold several controls (tabs, choices): remember which.
+    const nth = Array.from(holder.querySelectorAll(A2UI_CONTROLS)).indexOf(act);
+    const out = { id: holder.dataset.a2uiId, nth, scroll: act.scrollTop || 0, start: null, end: null };
     // selectionStart throws on input types that don't support selection
     // (number, email, …), so it's guarded rather than feature-detected.
     try { out.start = act.selectionStart; out.end = act.selectionEnd; } catch (e) {}
@@ -8113,8 +8124,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (!restore) return;
     const holder = Array.from(body.querySelectorAll('[data-a2ui-id]'))
       .find(el => el.dataset.a2uiId === String(restore.id));
-    const selector = 'input, textarea, select, button';
-    const el = holder && (holder.matches(selector) ? holder : holder.querySelector(selector));
+    const el = holder && (holder.matches(A2UI_CONTROLS) ? holder
+      : holder.querySelectorAll(A2UI_CONTROLS)[Math.max(restore.nth, 0)] || holder.querySelector(A2UI_CONTROLS));
     if (!el) return;
     // preventScroll: refocusing must not yank the chat viewport around while
     // the user is mid-sentence.
