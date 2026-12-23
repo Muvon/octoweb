@@ -26,8 +26,8 @@ const PROC_PIDTASKINFO: libc::c_int = 4;
 struct ProcTaskInfo {
 	pti_virtual_size: u64,  // virtual memory size (bytes)
 	pti_resident_size: u64, // resident memory size (bytes)
-	pti_total_user: u64,    // total user-mode CPU time (nanoseconds)
-	pti_total_system: u64,  // total system-mode CPU time (nanoseconds)
+	pti_total_user: u64,    // total user-mode CPU time (Mach time units)
+	pti_total_system: u64,  // total system-mode CPU time (Mach time units)
 	pti_threads_user: u64,  // existing threads' user time
 	pti_threads_system: u64,
 	pti_policy: i32,
@@ -52,6 +52,29 @@ extern "C" {
 		buffer: *mut libc::c_void,
 		buffersize: libc::c_int,
 	) -> libc::c_int;
+	fn mach_timebase_info(info: *mut MachTimebase) -> libc::c_int;
+}
+
+#[repr(C)]
+struct MachTimebase {
+	numer: u32,
+	denom: u32,
+}
+
+/// Mach time units to nanoseconds. One unit is 1 ns on Intel but about 42 ns
+/// on Apple silicon.
+fn mach_to_ns(units: u64) -> u64 {
+	static TIMEBASE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+	let (numer, denom) = *TIMEBASE.get_or_init(|| {
+		let mut info = MachTimebase { numer: 0, denom: 0 };
+		let failed = unsafe { mach_timebase_info(&mut info) } != 0 || info.denom == 0;
+		if failed {
+			(1, 1)
+		} else {
+			(u64::from(info.numer), u64::from(info.denom))
+		}
+	});
+	(u128::from(units) * u128::from(numer) / u128::from(denom)) as u64
 }
 
 // ── Public types ──────────────────────────────────────────────────────────────
@@ -107,7 +130,7 @@ pub fn sample_pid(pid: libc::pid_t) -> Option<(u64, u64)> {
 	}
 	let info = unsafe { info.assume_init() };
 	let rss = info.pti_resident_size;
-	let cpu_ns = info.pti_total_user.saturating_add(info.pti_total_system);
+	let cpu_ns = mach_to_ns(info.pti_total_user.saturating_add(info.pti_total_system));
 	Some((rss, cpu_ns))
 }
 
@@ -122,4 +145,23 @@ pub fn compute_cpu_pct(prev: &TabStatsSample, curr_cpu_ns: u64, elapsed: Duratio
 	let delta_cpu = curr_cpu_ns.saturating_sub(prev.cpu_ns);
 	let pct = (delta_cpu as f64 / elapsed_ns as f64 * 100.0) as f32;
 	pct.clamp(0.0, 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cpu_time_is_in_nanoseconds() {
+		let pid = std::process::id() as libc::pid_t;
+		let (_, before) = sample_pid(pid).unwrap();
+		let started = Instant::now();
+		while started.elapsed() < Duration::from_millis(200) {
+			std::hint::spin_loop();
+		}
+		let (_, after) = sample_pid(pid).unwrap();
+		// This thread spun for 200 ms; read as raw units that would be about 5 ms
+		// on Apple silicon. Other tests may add to it, a busy machine may take away.
+		assert!(after - before > 50_000_000, "only {} ns", after - before);
+	}
 }
