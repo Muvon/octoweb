@@ -488,6 +488,32 @@ fn key_symbol(token: &str) -> String {
 	}
 }
 
+/// The character AppKit draws a menu item's key from. Letters are lowercase, as
+/// an uppercase one would add ⇧; arrows and the like are its function-key codes.
+fn menu_key_text(token: &str) -> String {
+	const NS_F1: u32 = 0xF704;
+	match token {
+		"return" => "\r".into(),
+		"tab" => "\t".into(),
+		"space" => " ".into(),
+		"escape" => "\u{1b}".into(),
+		"delete" => "\u{8}".into(),
+		"forwarddelete" => "\u{F728}".into(),
+		"up" => "\u{F700}".into(),
+		"down" => "\u{F701}".into(),
+		"left" => "\u{F702}".into(),
+		"right" => "\u{F703}".into(),
+		"home" => "\u{F729}".into(),
+		"end" => "\u{F72B}".into(),
+		"pageup" => "\u{F72C}".into(),
+		"pagedown" => "\u{F72D}".into(),
+		_ => match token.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
+			Some(n) => char::from_u32(NS_F1 + n - 1).map(String::from).unwrap_or_default(),
+			None => key_symbol(token).to_lowercase(),
+		},
+	}
+}
+
 // ── Chord ───────────────────────────────────────────────────────────────────
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chord {
@@ -582,6 +608,12 @@ impl Keymap {
 			.get(action.id())
 			.cloned()
 			.unwrap_or_else(|| action.default_chord().to_string())
+	}
+
+	/// The key and modifiers a menu item shows for `action`.
+	pub fn menu_key(&self, action: Action) -> Option<(String, u8)> {
+		let chord = self.effective_chord(action)?;
+		Some((menu_key_text(&chord.token), chord.mods))
 	}
 
 	fn effective_chord(&self, action: Action) -> Option<Chord> {
@@ -730,6 +762,19 @@ mod tests {
 		assert_eq!(Chord::parse("cmd+f5").unwrap().symbols(), ["⌘", "F5"]);
 		assert_eq!(Chord::parse("ctrl+pagedown").unwrap().symbols(), ["⌃", "⇟"]);
 		assert_eq!(Chord::parse("cmd+p").unwrap().symbols(), ["⌘", "P"]);
+	}
+
+	#[test]
+	fn every_key_has_a_menu_character() {
+		for (token, _) in TOKEN_KEYCODES {
+			let text = menu_key_text(token);
+			assert_eq!(text.chars().count(), 1, "{token} shows as {text:?}");
+			assert_eq!(text, text.to_lowercase(), "{token} would add a shift");
+		}
+		assert_eq!(menu_key_text("f"), "f");
+		assert_eq!(menu_key_text("f1"), "\u{F704}");
+		assert_eq!(menu_key_text("f12"), "\u{F70F}");
+		assert_eq!(menu_key_text("backquote"), "`");
 	}
 
 	#[test]

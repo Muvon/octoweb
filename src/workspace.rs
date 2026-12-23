@@ -343,12 +343,16 @@ mod tests {
 	#[test]
 	fn a_new_workspace_starts_with_the_shared_history() {
 		let mut wm = WorkspaceManager::new_default(10, "https://home.example".into());
-		wm.active().tabs.lock().unwrap().seed_history(vec![crate::browser::HistoryEntry {
-			title: "Docs".into(),
-			url: "https://docs.example".into(),
-			visited_at: 1,
-			visit_count: 1,
-		}]);
+		wm.active()
+			.tabs
+			.lock()
+			.unwrap()
+			.seed_history(vec![crate::browser::HistoryEntry {
+				title: "Docs".into(),
+				url: "https://docs.example".into(),
+				visited_at: 1,
+				visit_count: 1,
+			}]);
 		let ws = wm.create("Second".into(), "#fff".into());
 		assert!(ws.tabs.lock().unwrap().has_visited_host("docs.example"));
 	}

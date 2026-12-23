@@ -244,7 +244,10 @@ mod tests {
 	#[test]
 	fn a_removed_page_is_not_found() {
 		let mut i = idx();
-		assert!(i.remove("https://a.example/pricing/"), "the trailing slash does not matter");
+		assert!(
+			i.remove("https://a.example/pricing/"),
+			"the trailing slash does not matter"
+		);
 		assert!(!i.remove("https://a.example/pricing"));
 		assert!(i.search("dollar", 10).is_empty());
 		assert_eq!(i.search("borrow", 10).len(), 1);

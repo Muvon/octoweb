@@ -73,12 +73,22 @@ pub fn agent_acted(tab_id: usize) {
 	tabs.push((tab_id, Instant::now()));
 }
 
-fn is_agents_page(webview: usize) -> bool {
-	let Some(tab_id) = registry().lock().unwrap().get(&webview).map(|(id, _)| *id) else {
-		return false;
-	};
+/// A tab that an agent's page opened is the agent's too: what it armed may be
+/// for a dialog of the new page.
+pub fn opened_from(tab_id: usize, source: Option<usize>) {
+	if source.is_some_and(is_agents_tab) {
+		agent_acted(tab_id);
+	}
+}
+
+fn is_agents_tab(tab_id: usize) -> bool {
 	let tabs = AGENT_TABS.lock().unwrap();
 	tabs.iter().any(|(id, at)| *id == tab_id && at.elapsed() < ARMED_FOR)
+}
+
+fn is_agents_page(webview: usize) -> bool {
+	let tab_id = registry().lock().unwrap().get(&webview).map(|(id, _)| *id);
+	tab_id.is_some_and(is_agents_tab)
 }
 
 /// Original wry IMP for runOpenPanelWithParameters:, called when no upload
@@ -483,7 +493,19 @@ mod tests {
 		assert!(take_upload(user_page).is_none() && take_policy(user_page).is_none());
 		assert_eq!(take_upload(agent_page).unwrap(), ["/tmp/report.pdf"]);
 		assert!(take_policy(agent_page).unwrap().accept);
-		assert!(take_upload(agent_page).is_none() && take_policy(agent_page).is_none(), "used once");
+		assert!(
+			take_upload(agent_page).is_none() && take_policy(agent_page).is_none(),
+			"used once"
+		);
+		let popup = 0xA3;
+		register(popup, 9_000_003, |_| {});
+		arm_dialogs(true, None, 1);
+		opened_from(9_000_003, None);
+		opened_from(9_000_003, Some(9_000_001));
+		assert!(take_policy(popup).is_none(), "the user's page opened it");
+		opened_from(9_000_003, Some(9_000_002));
+		assert!(take_policy(popup).is_some(), "the agent's page opened it");
+		unregister(popup);
 		unregister(user_page);
 		unregister(agent_page);
 	}

@@ -26,7 +26,8 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    │
    ├── url.rs                ← URL resolution (user input → navigable URL)
    ├── webview_utils.rs      ← Injected JS scripts, favicon cache lookup, overlay data
-   ├── macos.rs              ← macOS-specific: dock icon, app/Edit menu, MRU list, external URLs
+   ├── macos.rs              ← macOS-specific: dock icon, MRU list, external URLs
+   ├── menu_bar.rs           ← Menu bar: the keymap's actions under menu titles, plus the Edit, Hide and Window commands
    ├── updates.rs            ← Sparkle auto-updates: framework loaded at runtime, delegate, settings (docs/auto-updates.md)
    ├── nav_error_patch.rs    ← WKWebView navigation error callbacks (ObjC runtime patch)
    ├── site_permissions.rs   ← Camera/mic/location: per-origin decisions, held prompts, live capture pause/stop
@@ -193,7 +194,7 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 | Injected JS scripts | `webview_utils.rs` → `FAVICON_FETCH_SCRIPT`, `MEDIA_TRACK_SCRIPT` |
 | Overlay data builder | `webview_utils.rs` → `build_items_json()` |
 | macOS dock icon | `macos.rs` → `set_app_icon()` |
-| macOS menu bar (app + Edit) | `macos.rs` → `setup_edit_menu()` |
+| macOS menu bar | `menu_bar.rs` → `MENUS`; a picked item runs through `KeyboardFocus::menu_event()` in `main.rs` |
 | Auto-updates (Sparkle) | `updates.rs` → `start()`, `menu_item()`, `settings_script()`; release: `release.sh`, `docs/auto-updates.md` |
 | MRU tab ordering | `macos.rs` → `mru_push()` |
 | Nav error handling | `nav_error_patch.rs` → `register()`, `inject_from_webview()` |
@@ -274,7 +275,7 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 **Where to put new code:**
 - URL/input parsing → `url.rs`
 - Injected JS scripts or favicon/overlay helpers → `webview_utils.rs`
-- macOS-specific (menus, dock, system APIs) → `macos.rs`
+- macOS-specific (dock, system APIs) → `macos.rs`; a browser command also gets a line in `menu_bar.rs` (a test checks)
 - MCP tool for AI control → `mcp.rs` (add `McpCommand` + `#[tool]` method)
 - New HTML component → new `*_html.rs` file (pattern: `pub fn html() -> &'static str` or `-> String`)
 - Shared JS between HTML modules → `prompt_history_js.rs` pattern (const fn returning `&'static str`)
@@ -363,7 +364,8 @@ Run with `RUST_LOG=debug cargo run` to see all debug-level tracing output.
 |--------|------|-------------|
 | `url.rs` | URL parsing, scheme detection, search URL | Navigation logic |
 | `webview_utils.rs` | Injected JS, favicon lookup, overlay data | WebView creation |
-| `macos.rs` | Dock icon, menu bar, MRU list | Window management |
+| `macos.rs` | Dock icon, MRU list | Window management |
+| `menu_bar.rs` | Menu titles and order, shown shortcuts | What an action does (in main.rs) |
 | `updates.rs` | Sparkle loading, updater delegate, update settings | Release publishing (`release.sh`) |
 | `config.rs` | Disk persistence (config, session, favicons, prompt history) | In-memory caches |
 | `browser.rs` | Tab state, history, visit counts | WebView instances |

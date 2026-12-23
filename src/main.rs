@@ -47,6 +47,7 @@ mod mail_patch;
 mod mail_store;
 mod markdown_js;
 mod mcp;
+mod menu_bar;
 mod native_input;
 mod nav_error_patch;
 mod newtab_html;
@@ -555,6 +556,64 @@ fn pane_keybind_to_event(action: keybindings::Action, tab: PaneTab) -> Option<Ap
 		A::ToggleWorkspaces => AppEvent::ToggleWorkspaces,
 		_ => return None,
 	})
+}
+
+/// What has the keyboard, which decides what a shortcut or a menu command does.
+#[derive(Clone)]
+struct KeyboardFocus {
+	overlay: Arc<AtomicBool>,
+	find: Arc<AtomicBool>,
+	inline_edit: Arc<AtomicBool>,
+	sidebar: Arc<AtomicBool>,
+	address_edit: Arc<AtomicBool>,
+	workspaces: Arc<AtomicBool>,
+	terminal_view: usize,
+	notes_view: usize,
+	mail_view: usize,
+	calendar_view: usize,
+}
+
+impl KeyboardFocus {
+	fn in_terminal(&self) -> bool {
+		key_focus_in(self.terminal_view)
+	}
+
+	fn pane(&self) -> Option<PaneTab> {
+		[
+			(self.notes_view, PaneTab::Notes),
+			(self.mail_view, PaneTab::Mail),
+			(self.calendar_view, PaneTab::Calendar),
+		]
+		.into_iter()
+		.find(|(view, _)| key_focus_in_shown(*view))
+		.map(|(_, tab)| tab)
+	}
+
+	/// For anywhere but the terminal and the pane.
+	fn browser_event(&self, action: keybindings::Action) -> Option<AppEvent> {
+		keybind_to_event(
+			action,
+			self.overlay.load(Ordering::Relaxed),
+			self.find.load(Ordering::Relaxed),
+			self.inline_edit.load(Ordering::Relaxed),
+			self.sidebar.load(Ordering::Relaxed),
+			self.address_edit.load(Ordering::Relaxed),
+			self.workspaces.load(Ordering::Relaxed),
+		)
+	}
+
+	/// A menu command follows the keyboard as its shortcut does. One that means
+	/// nothing where the keyboard is acts on the page: it was asked for by name.
+	fn menu_event(&self, action: keybindings::Action) -> Option<AppEvent> {
+		let here = if self.in_terminal() {
+			terminal_keybind_to_event(action)
+		} else if let Some(tab) = self.pane() {
+			pane_keybind_to_event(action, tab)
+		} else {
+			self.browser_event(action)
+		};
+		here.or_else(|| keybind_to_event(action, false, false, false, false, false, false))
+	}
 }
 
 /// Meeting `key`, its notes section in workspace `ws`'s notes and that
@@ -1709,6 +1768,9 @@ fn main() {
 	// Full-text memory of visited pages (palette `/query`, MCP search tool).
 	let mut page_index = page_index::PageIndex::load();
 	let mut page_index_save_at: Option<std::time::Instant> = None;
+	// The last save, which quitting waits for: cut short it is lost, and one
+	// that ends after the final save would bring an older index back.
+	let mut page_index_saver: Option<std::thread::JoinHandle<()>> = None;
 	// Consecutive WebContent crashes per tab, cleared once a load completes.
 	// Bounds the reload-on-crash loop; see AppEvent::WebContentTerminated.
 	let mut webcontent_crashes: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
@@ -3438,6 +3500,19 @@ fn main() {
 	let mut chrome_title_panel: Option<&'static str> = None;
 	let mut chrome_panel_title = String::new();
 
+	let keyboard_focus = KeyboardFocus {
+		overlay: Arc::clone(&overlay_hotkey_visible),
+		find: Arc::clone(&find_bar_hotkey_visible),
+		inline_edit: Arc::clone(&inline_edit_hotkey_visible),
+		sidebar: Arc::clone(&sidebar_hotkey_visible),
+		address_edit: Arc::clone(&address_edit_hotkey_visible),
+		workspaces: Arc::clone(&workspace_switcher_visible),
+		terminal_view,
+		notes_view,
+		mail_view,
+		calendar_view,
+	};
+
 	let _key_monitor: *mut objc2::runtime::AnyObject = {
 		use block2::RcBlock;
 		use objc2::runtime::AnyObject;
@@ -3464,11 +3539,9 @@ fn main() {
 		let capturing = Arc::clone(&keybind_capturing);
 		let overlay_state = Arc::clone(&overlay_hotkey_visible);
 		let find_bar_state = Arc::clone(&find_bar_hotkey_visible);
-		let address_edit_state = Arc::clone(&address_edit_hotkey_visible);
-		let inline_edit_state = Arc::clone(&inline_edit_hotkey_visible);
-		let sidebar_state = Arc::clone(&sidebar_hotkey_visible);
 		let workspaces_state = Arc::clone(&workspace_switcher_visible);
 		let joinable = Arc::clone(&meeting_joinable);
+		let focus = keyboard_focus.clone();
 
 		let handler = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
 			if event.is_null() {
@@ -3514,7 +3587,7 @@ fn main() {
 			// ⌘J joins only while there is a meeting to join; otherwise it is
 			// the page's key, as it was.
 			let action = action.filter(|a| *a != keybindings::Action::JoinMeeting || joinable.load(Ordering::Relaxed));
-			if key_focus_in(terminal_view) {
+			if focus.in_terminal() {
 				return match action.and_then(terminal_keybind_to_event) {
 					Some(ev) => {
 						let _ = p.send_event(ev);
@@ -3523,16 +3596,7 @@ fn main() {
 					None => pass,
 				};
 			}
-			let pane_tab = if key_focus_in_shown(notes_view) {
-				Some(PaneTab::Notes)
-			} else if key_focus_in_shown(mail_view) {
-				Some(PaneTab::Mail)
-			} else if key_focus_in_shown(calendar_view) {
-				Some(PaneTab::Calendar)
-			} else {
-				None
-			};
-			if let Some(tab) = pane_tab {
+			if let Some(tab) = focus.pane() {
 				return match action.and_then(|a| pane_keybind_to_event(a, tab)) {
 					Some(ev) => {
 						let _ = p.send_event(ev);
@@ -3570,19 +3634,9 @@ fn main() {
 					None => pass,
 				};
 			}
-			if let Some(action) = action {
-				if let Some(ev) = keybind_to_event(
-					action,
-					overlay_state.load(Ordering::Relaxed),
-					find_bar_state.load(Ordering::Relaxed),
-					inline_edit_state.load(Ordering::Relaxed),
-					sidebar_state.load(Ordering::Relaxed),
-					address_edit_state.load(Ordering::Relaxed),
-					workspaces_state.load(Ordering::Relaxed),
-				) {
-					let _ = p.send_event(ev);
-					return consume;
-				}
+			if let Some(ev) = action.and_then(|a| focus.browser_event(a)) {
+				let _ = p.send_event(ev);
+				return consume;
 			}
 
 			// Fixed fallback: ⌘ + digit opens a quickslot, ⌘⇧ + digit saves one.
@@ -3798,6 +3852,7 @@ fn main() {
 	macro_rules! sync_keybindings {
 		($err:expr) => {{
 			if let Ok(k) = keymap.read() {
+				menu_bar::show_shortcuts(&k);
 				let mut v = k.ui_json();
 				if let Some(msg) = $err {
 					v["error"] = serde_json::Value::String(msg);
@@ -5866,7 +5921,7 @@ fn main() {
             if now >= save_at {
                 page_index_save_at = None;
                 let snapshot = page_index.clone();
-                std::thread::spawn(move || snapshot.save());
+                page_index_saver = Some(std::thread::spawn(move || snapshot.save()));
             }
         }
 
@@ -6065,7 +6120,12 @@ fn main() {
             macos::set_app_icon();
             // Before the menu, which gets "Check for Updates…" once it runs.
             updates::start();
-            macos::setup_edit_menu();
+            let (p, focus) = (proxy.clone(), keyboard_focus.clone());
+            menu_bar::install(&keymap.read().unwrap(), browser_win.ns_window(), move |action| {
+                if let Some(event) = focus.menu_event(action) {
+                    let _ = p.send_event(event);
+                }
+            });
             macos::disable_automatic_termination();
             icon_set = true;
         }
@@ -9881,6 +9941,7 @@ fn main() {
                 } else {
                     active_wv_id
                 };
+                dialog_patch::opened_from(tab_id, source);
                 spawn_tab_webview!(tab_id, &url);
                 active_wv_id = tab_id;
                 pending_swap = Some((visible_id, tab_id));
@@ -9908,6 +9969,7 @@ fn main() {
                     let quiet = source.is_some_and(|id| tabs.blocks_autoplay(id) || driven_tabs.is_awake(id, std::time::Instant::now()));
                     tabs.open_background(url.clone(), isolated, quiet)
                 };
+                dialog_patch::opened_from(new_id, source);
                 spawn_tab_webview_at!(ws_idx, new_id, &url);
                 tracing::debug!(new_id, ?source, "opened tab in background");
             }
@@ -13124,6 +13186,9 @@ fn main() {
                 crash_report::log_exit_trigger("Quit");
                 tunnels.stop_all();
                 config::save_terminals(&terminal_snapshot!());
+                if let Some(saver) = page_index_saver.take() {
+                    let _ = saver.join();
+                }
                 if page_index_save_at.take().is_some() {
                     page_index.save();
                 }
@@ -14023,6 +14088,9 @@ fn main() {
                         crash_report::log_exit_trigger("CloseRequested");
                         tunnels.stop_all();
                         config::save_terminals(&terminal_snapshot!());
+                        if let Some(saver) = page_index_saver.take() {
+                            let _ = saver.join();
+                        }
                         if page_index_save_at.take().is_some() {
                             page_index.save();
                         }
@@ -16828,7 +16896,8 @@ mod chrome_js_syntax_tests {
 	#[ignore]
 	fn write_chrome_surfaces() {
 		let dir = std::path::PathBuf::from(std::env::var("SURFACE_DIR").expect("SURFACE_DIR names the directory"));
-		let ipc = "<script>window.__sent=[];window.ipc={postMessage:function(m){window.__sent.push(m);}};</script><script>";
+		let ipc =
+			"<script>window.__sent=[];window.ipc={postMessage:function(m){window.__sent.push(m);}};</script><script>";
 		for (name, html) in chrome_surfaces() {
 			std::fs::write(dir.join(format!("{name}.html")), html.replacen("<script>", ipc, 1)).unwrap();
 		}

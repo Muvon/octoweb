@@ -273,7 +273,7 @@ unsafe fn key_event(ty: usize, key: &KeyInfo, flags: usize, win: isize) -> *mut 
 	]
 }
 
-/// The Edit-menu action (`macos::setup_edit_menu`) a Cmd shortcut stands for.
+/// The Edit-menu action (`menu_bar::MENUS`) a Cmd shortcut stands for.
 /// AppKit runs these as menu key equivalents dispatched to the key window's
 /// first responder; a `keyDown:` sent straight to the view never becomes
 /// `paste:` (no paste event, nothing inserted), and the menu route would hit

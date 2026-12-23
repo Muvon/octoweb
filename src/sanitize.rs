@@ -291,7 +291,12 @@ mod tests {
 			sanitize_url("https://a.com/?code=1#/route?token=abc&tab=2"),
 			"https://a.com/?code=[REDACTED]#/route?token=[REDACTED]&tab=2"
 		);
-		for untouched in ["https://a.com/#", "https://a.com/?#top", "https://a.com/#a=b", "https://a.com/?"] {
+		for untouched in [
+			"https://a.com/#",
+			"https://a.com/?#top",
+			"https://a.com/#a=b",
+			"https://a.com/?",
+		] {
 			assert_eq!(sanitize_url(untouched), untouched);
 		}
 	}

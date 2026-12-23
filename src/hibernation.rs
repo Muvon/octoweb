@@ -475,7 +475,14 @@ pub fn hibernate(
 		if site_permissions::is_capturing(wv_ptr) {
 			continue;
 		}
-		let url = ws.tabs.lock().unwrap().tabs().iter().find(|t| t.id == id).map(|t| t.url.clone());
+		let url = ws
+			.tabs
+			.lock()
+			.unwrap()
+			.tabs()
+			.iter()
+			.find(|t| t.id == id)
+			.map(|t| t.url.clone());
 		let Some(url) = url.filter(|u| !u.is_empty()) else {
 			continue;
 		};

@@ -1,4 +1,4 @@
-//! macOS-specific setup: environment init, dock icon, Edit menu, MRU list,
+//! macOS-specific setup: environment init, dock icon, MRU list,
 //! automatic termination disable.
 
 /// Files the user picks in an open panel, for mail attachments. Empty when
@@ -901,80 +901,6 @@ pub fn mru_step(mru: &[usize], current: usize, older: bool) -> Option<usize> {
 	}
 	let pos = mru.iter().position(|&id| id == current).unwrap_or(0);
 	Some(mru[if older { (pos + 1) % len } else { (pos + len - 1) % len }])
-}
-
-/// Install a minimal macOS menu bar so that standard Edit shortcuts
-/// (Cmd+A, Cmd+C, Cmd+V, Cmd+X, Cmd+Z, Cmd+Shift+Z) are routed through
-/// the NSResponder chain to WKWebView.
-///
-/// Without a menu bar, macOS has no `selectAll:` / `copy:` / `paste:` /
-/// `cut:` / `undo:` / `redo:` actions registered, so those key equivalents
-/// are silently swallowed and never reach the web view's text inputs.
-///
-/// When the updater runs (`updates::start`, called first), an app menu with
-/// "Check for Updates…" comes before Edit. macOS shows the first menu under
-/// the app's name, so without it the Edit items sit there.
-pub fn setup_edit_menu() {
-	use objc2::sel;
-	use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
-	use objc2_foundation::{MainThreadMarker, NSString};
-
-	// SAFETY: called on the main thread from the tao event loop.
-	let mtm = unsafe { MainThreadMarker::new_unchecked() };
-
-	unsafe {
-		let app = NSApplication::sharedApplication(mtm);
-
-		// Top-level menu bar.
-		let menubar = NSMenu::new(mtm);
-
-		if let Some(update_item) = crate::updates::menu_item(mtm) {
-			let app_menu = NSMenu::new(mtm);
-			app_menu.addItem(&update_item);
-			let app_item = NSMenuItem::new(mtm);
-			app_item.setSubmenu(Some(&app_menu));
-			menubar.addItem(&app_item);
-		}
-
-		// ── Edit menu ────────────────────────────────────────────────────
-		let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("Edit"));
-
-		// Helper: add an item with title, action selector, and key equivalent.
-		macro_rules! add_item {
-			($menu:expr, $title:expr, $sel:expr, $key:expr) => {{
-				let item = NSMenuItem::initWithTitle_action_keyEquivalent(
-					mtm.alloc(),
-					&NSString::from_str($title),
-					Some($sel),
-					&NSString::from_str($key),
-				);
-				$menu.addItem(&item);
-			}};
-		}
-
-		add_item!(edit_menu, "Select All", sel!(selectAll:), "a");
-		edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-		add_item!(edit_menu, "Cut", sel!(cut:), "x");
-		add_item!(edit_menu, "Copy", sel!(copy:), "c");
-		add_item!(edit_menu, "Paste", sel!(paste:), "v");
-		edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-		add_item!(edit_menu, "Undo", sel!(undo:), "z");
-		// Redo: Cmd+Shift+Z — set modifier mask after creation.
-		let redo = NSMenuItem::initWithTitle_action_keyEquivalent(
-			mtm.alloc(),
-			&NSString::from_str("Redo"),
-			Some(sel!(redo:)),
-			&NSString::from_str("Z"), // uppercase = Shift in key equivalent
-		);
-		edit_menu.addItem(&redo);
-
-		// Wrap the Edit menu in a top-level container item.
-		let edit_item = NSMenuItem::new(mtm);
-		edit_item.setSubmenu(Some(&edit_menu));
-		menubar.addItem(&edit_item);
-
-		app.setMainMenu(Some(&menubar));
-	}
 }
 
 /// Path to the bundled octomind tap.
