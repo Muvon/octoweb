@@ -546,11 +546,9 @@ fn save(store: &Store) {
 	if let Some(parent) = path.parent() {
 		let _ = fs::create_dir_all(parent);
 	}
-	let tmp = path.with_extension("json.tmp");
 	let result = serde_json::to_string_pretty(store)
 		.map_err(std::io::Error::other)
-		.and_then(|s| fs::write(&tmp, s))
-		.and_then(|()| fs::rename(&tmp, &path));
+		.and_then(|s| crate::config::write_atomic(&path, s));
 	if let Err(e) = result {
 		tracing::warn!(error = %e, "failed to save site permissions");
 	}

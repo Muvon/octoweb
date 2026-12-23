@@ -96,9 +96,7 @@ pub fn load(ws_id: &str) -> io::Result<String> {
 pub fn save(ws_id: &str, text: &str) -> io::Result<()> {
 	let path = path(ws_id);
 	fs::create_dir_all(path.parent().expect("notes path has a parent"))?;
-	let tmp = path.with_extension("md.tmp");
-	fs::write(&tmp, text)?;
-	fs::rename(&tmp, &path)
+	crate::config::write_atomic(&path, text)
 }
 
 /// What the capture chord adds for a page: the selection quoted over a link

@@ -50,7 +50,11 @@ struct LegacySessionData {
 /// Atomic rename: a crash or kill mid-save leaves either the old file or the new one,
 /// never a partial one.
 /// Not durable across power loss: the data is not fsynced before the rename.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+/// A symlink is written through: a rename onto it would replace the link and
+/// leave the file it points to (a dotfiles repo, a notes vault) behind.
+pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+	let target = fs::canonicalize(path);
+	let path = target.as_deref().unwrap_or(path);
 	static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 	let pid = std::process::id();
 	let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -201,16 +205,10 @@ pub fn save_history(entries: &[crate::browser::HistoryEntry]) {
 	if let Some(parent) = path.parent() {
 		let _ = fs::create_dir_all(parent);
 	}
-	let tmp = path.with_extension("json.tmp");
 	match serde_json::to_string(entries) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&tmp, &s) {
-				tracing::warn!(error = %e, "Failed to write history tmp");
-				return;
-			}
-			// Atomic rename — APFS guarantees this won't corrupt history.json on crash
-			if let Err(e) = fs::rename(&tmp, &path) {
-				tracing::warn!(error = %e, "Failed to rename history tmp");
+			if let Err(e) = write_atomic(&path, &s) {
+				tracing::warn!(error = %e, "Failed to write history");
 			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize history"),
@@ -237,15 +235,10 @@ pub fn save_prompt_history(entries: &[String]) {
 	if let Some(parent) = path.parent() {
 		let _ = fs::create_dir_all(parent);
 	}
-	let tmp = path.with_extension("json.tmp");
 	match serde_json::to_string(entries) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&tmp, &s) {
-				tracing::warn!(error = %e, "Failed to write prompt history tmp");
-				return;
-			}
-			if let Err(e) = fs::rename(&tmp, &path) {
-				tracing::warn!(error = %e, "Failed to rename prompt history tmp");
+			if let Err(e) = write_atomic(&path, &s) {
+				tracing::warn!(error = %e, "Failed to write prompt history");
 			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize prompt history"),
@@ -275,15 +268,10 @@ pub fn save_ai_prompt_history(entries: &[String]) {
 	if let Some(parent) = path.parent() {
 		let _ = fs::create_dir_all(parent);
 	}
-	let tmp = path.with_extension("json.tmp");
 	match serde_json::to_string(entries) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&tmp, &s) {
-				tracing::warn!(error = %e, "Failed to write AI prompt history tmp");
-				return;
-			}
-			if let Err(e) = fs::rename(&tmp, &path) {
-				tracing::warn!(error = %e, "Failed to rename AI prompt history tmp");
+			if let Err(e) = write_atomic(&path, &s) {
+				tracing::warn!(error = %e, "Failed to write AI prompt history");
 			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize AI prompt history"),
@@ -723,15 +711,10 @@ fn write_terminals(dir: &std::path::Path, saved: &SavedTerminals) {
 			.collect(),
 	};
 	let path = dir.join("state.json");
-	let tmp = path.with_extension("json.tmp");
 	match serde_json::to_string(&state) {
 		Ok(s) => {
-			if let Err(e) = fs::write(&tmp, &s) {
-				tracing::warn!(error = %e, "Failed to write terminal state tmp");
-				return;
-			}
-			if let Err(e) = fs::rename(&tmp, &path) {
-				tracing::warn!(error = %e, "Failed to rename terminal state tmp");
+			if let Err(e) = write_atomic(&path, &s) {
+				tracing::warn!(error = %e, "Failed to write terminal state");
 			}
 		}
 		Err(e) => tracing::warn!(error = %e, "Failed to serialize terminal state"),
@@ -1488,6 +1471,12 @@ mod tests {
 		write_atomic(&path, second).unwrap();
 		assert_eq!(fs::read_to_string(&path).unwrap(), second);
 		assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+		// Through a link: the link stays, what it points to changes.
+		let link = dir.join("link.json");
+		std::os::unix::fs::symlink(&path, &link).unwrap();
+		write_atomic(&link, "3").unwrap();
+		assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+		assert_eq!(fs::read_to_string(&path).unwrap(), "3");
 		fs::remove_dir_all(&dir).unwrap();
 	}
 

@@ -697,9 +697,8 @@ impl Keymap {
 		}
 		match serde_json::to_string_pretty(&self.overrides) {
 			Ok(s) => {
-				let tmp = p.with_extension("json.tmp");
-				if fs::write(&tmp, &s).is_ok() {
-					let _ = fs::rename(&tmp, &p);
+				if let Err(e) = crate::config::write_atomic(&p, &s) {
+					tracing::warn!(error = %e, "Failed to write keybindings");
 				}
 			}
 			Err(e) => tracing::warn!(error = %e, "Failed to serialize keybindings"),

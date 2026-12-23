@@ -757,11 +757,9 @@ impl Store {
 			calendars: self.calendars.clone(),
 			events: self.events.values().flatten().cloned().collect(),
 		};
-		let tmp = path.with_extension("json.tmp");
 		let written = serde_json::to_vec(&disk)
-			.map_err(|e| e.to_string())
-			.and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string()))
-			.and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
+			.map_err(std::io::Error::other)
+			.and_then(|b| crate::config::write_atomic(path, b));
 		if let Err(e) = written {
 			tracing::warn!(error = %e, "calendar cache not saved");
 		}
