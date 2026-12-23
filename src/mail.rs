@@ -671,6 +671,10 @@ pub enum PageRequest {
 		#[serde(default)]
 		keep_attachments: bool,
 	},
+	/// A listed draft whole, with its files, to open it.
+	Draft {
+		key: String,
+	},
 	DeleteDraft {
 		key: String,
 	},
@@ -3321,13 +3325,21 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 					|(id, account, at, thread)| serde_json::json!({"id": id, "account": account, "at": at, "thread": thread}),
 				)
 				.collect();
-			let drafts: Vec<Draft> = shared
+			let drafts: Vec<serde_json::Value> = shared
 				.store()
 				.drafts()
 				.into_iter()
 				.filter_map(|(_, json)| stored_draft(&json))
 				.filter(|d| {
 					accounts.contains(&d.account) && d.thread_account.as_ref().is_none_or(|a| accounts.contains(a))
+				})
+				.map(|mut d| {
+					// Megabytes, and the list only says who it is for: the page
+					// asks for the draft (`PageRequest::Draft`) to open it.
+					let files = !std::mem::take(&mut d.attachments).is_empty();
+					let mut listed = serde_json::json!(d);
+					listed["files"] = files.into();
+					listed
 				})
 				.collect();
 			to_page(script(
@@ -3462,6 +3474,12 @@ async fn page(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: Page
 				return;
 			}
 			store_draft(&shared.store(), &draft, keep_attachments);
+		}
+		PageRequest::Draft { key } => {
+			let draft = shared.store().draft(&key).and_then(|json| stored_draft(&json));
+			if let Some(draft) = draft.filter(|d| accounts.contains(&d.account)) {
+				to_page(script("draft", &serde_json::json!(draft)));
+			}
 		}
 		PageRequest::DeleteDraft { key } => shared.store().delete_draft(&key),
 		PageRequest::Send {
@@ -5605,7 +5623,9 @@ mod tests {
 		.await;
 		let reopened = payload("thread");
 		assert_eq!(reopened["messages"][0]["subject"], "Contract");
-		assert_eq!(reopened["draft"], inbox["drafts"][0]);
+		let mut listed = inbox["drafts"][0].clone();
+		assert_eq!(listed.as_object_mut().unwrap().remove("files"), Some(false.into()));
+		assert_eq!(reopened["draft"], listed);
 		state.store().insert("a", INBOX, Some(1), true, true, &parsed);
 		assert!(mcp(&state, "work".into(), ids.clone(), create("", "")).await.is_err());
 		mcp(&state, "work".into(), ids.clone(), create("b", "My subject"))
@@ -5740,6 +5760,20 @@ mod tests {
 		assert_eq!(kept.subject, "Latest");
 		assert_eq!(kept.attachments.len(), 1);
 		assert_eq!(kept.attachments[0].data, "QUJD");
+		// The list says it has files, and only opening the draft brings them.
+		while rx.try_recv().is_ok() {}
+		let sent = || match rx.try_recv() {
+			Ok(Event::ToPage { script, .. }) => Some(script),
+			_ => None,
+		};
+		page(&state, "work".into(), ids.clone(), PageRequest::Inbox).await;
+		let inbox = sent().unwrap();
+		assert!(inbox.contains(r#""files":true"#) && !inbox.contains("QUJD"));
+		let open = || PageRequest::Draft { key: "new:k".into() };
+		page(&state, "work".into(), ids.clone(), open()).await;
+		assert!(sent().unwrap().contains("QUJD"));
+		page(&state, "work".into(), vec!["b".into()], open()).await;
+		assert!(sent().is_none(), "another workspace's draft");
 		// Removing it is a save that carries the list.
 		page(&state, "work".into(), ids.clone(), save("new:k", "a", "Latest", vec![])).await;
 		assert!(stored_draft(&state.store().draft("new:k").unwrap())

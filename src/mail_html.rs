@@ -1000,7 +1000,7 @@ pub fn html(keybindings_json: &str) -> String {
       openThread(r.thread.account, r.thread.thread, false);
       detail.focus({ preventScroll: true });
     } else if (r.draft) {
-      openComposer(r.draft);
+      if (r.draft.files) ipc({ type: 'draft', key: r.draft.key }); else openComposer(r.draft);
     }
   }
   function backToInbox() {
@@ -3099,6 +3099,7 @@ pub fn html(keybindings_json: &str) -> String {
       }
       if (space === S) ipc({ type: 'inbox' });
     },
+    draft: function(draft) { openComposer(draft); },
     openDraft: function(draft) { draft.attachments = draft.attachments || []; openComposer(draft); keepThreadDraft(draft); showUndo('Draft ready — review and send', null, 4000); },
     // The writer's reply so far for the composer with draft key `key`.
     draftStream: function(data) {
