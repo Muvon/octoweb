@@ -1123,6 +1123,12 @@ pub fn html() -> String {
     return 0;
   }
 
+  // A site typed in full means its front page, not some page of it seen before.
+  function isWholeHost(typed, url) {
+    var bare = function(s) { return s.toLowerCase().replace(/^https?:[/][/]/, '').replace(/^www[.]/, ''); };
+    return bare(typed.trim()).replace(/[/]$/, '') === bare(url).split('/')[0];
+  }
+
   function filterSuggestions(q) {
     if (!suggestions.length) return [];
     var seen = Object.create(null);
@@ -1328,7 +1334,7 @@ pub fn html() -> String {
       if (filtered.length && activeIdx >= 0 && activeIdx < filtered.length
           && filtered[activeIdx].url
           && urlInput.value.trim() !== ''
-          && (explicitSelection || (edited && filtered[activeIdx].score >= 60))) {
+          && (explicitSelection || (edited && filtered[activeIdx].score >= 60 && !isWholeHost(urlInput.value, filtered[activeIdx].url)))) {
         submit(filtered[activeIdx].url);
       } else {
         submit();

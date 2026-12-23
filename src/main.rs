@@ -1333,6 +1333,9 @@ fn main() {
 		      block_autoplay: bool,
 		      proxy_rule: Option<config::ProxyRule>|
 		      -> WebView {
+			// The WebView, once it exists, for the handlers built before it.
+			let view = std::rc::Rc::new(std::cell::Cell::new(0usize));
+			let view_of_handler = std::rc::Rc::clone(&view);
 			let p1 = proxy.clone();
 			let p2 = proxy.clone();
 			let p3 = proxy.clone();
@@ -1585,6 +1588,8 @@ fn main() {
 					let url = url.to_string();
 					match event {
 						PageLoadEvent::Started => {
+							// Here and not in the event: by then the new page may ask too.
+							site_permissions::page_replaced(view_of_handler.get());
 							let _ = p1.send_event(AppEvent::BrowserUrlChanged(tab_id, url));
 							let _ = p1.send_event(AppEvent::PageLoadStarted(tab_id));
 						}
@@ -1678,6 +1683,7 @@ fn main() {
 			webview_utils::expose_window_frame(wv_ptr);
 			agent_tabs::attach_before_popups(wv_ptr);
 			site_permissions::install(wv_ptr);
+			view.set(wv_ptr);
 			geolocation::install(wv_ptr);
 			site_proxy::inject_from_webview(wv_ptr);
 			extensions::hook_context_menu(wv_ptr);

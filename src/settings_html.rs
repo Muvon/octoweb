@@ -1629,6 +1629,7 @@ pub fn html() -> String {
     extActive = data.active;
     renderLinkRoutes();
     renderMail();
+    renderFeeds();
     extItems = {};
     data.items.forEach(function(x) { extItems[x.id] = x; });
     document.getElementById('ext-controls').style.display = data.supported ? '' : 'none';

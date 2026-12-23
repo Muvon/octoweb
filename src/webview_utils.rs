@@ -703,14 +703,17 @@ pub const COMBINED_SCRIPT: &str = r#"
       } else { _clearHL(_CUR); }
     }
 
+    // The one letter whose lower case is longer: it would shift every position after it.
+    function _lower(s) { return s.replace(/İ/g, 'i').toLowerCase(); }
+
     window.__findInPage = function (query) {
       _ranges = []; _idx = -1;
       if (!CSS.highlights) { _count(); return; }
       _clearHL(_HL); _clearHL(_CUR);
       if (!query) { _count(); return; }
-      var lower = query.toLowerCase(), qLen = query.length, nodes = _collectNodes();
+      var lower = _lower(query), qLen = query.length, nodes = _collectNodes();
       for (var ni = 0; ni < nodes.length && _ranges.length < _MAX_MATCHES; ni++) {
-        var text = nodes[ni].textContent.toLowerCase(), start = 0, pos;
+        var text = _lower(nodes[ni].textContent), start = 0, pos;
         while (_ranges.length < _MAX_MATCHES && (pos = text.indexOf(lower, start)) !== -1) {
           var r = new Range();
           r.setStart(nodes[ni], pos);
@@ -832,6 +835,10 @@ pub const COMBINED_SCRIPT: &str = r#"
     // Every network entry gets a monotonic `seq` (shared across both rings) so
     // the action effect probe can ask "what fired after my click?" even after
     // the ring has rotated.
+    // A substring keeps the whole string it was cut from in memory: 200 entries
+    // of a page that polls 1 MB held 200 MB. A round trip through JSON copies it.
+    var toJson = JSON.stringify, fromJson = JSON.parse;
+    function cut(s, max) { return s.length > max ? fromJson(toJson(s.substring(0, max))) : s; }
     var netSeq = 0;
     function ring(seq) {
       var b = [];
@@ -861,7 +868,7 @@ pub const COMBINED_SCRIPT: &str = r#"
             if (typeof a === 'string') { parts.push(a); }
             else { try { parts.push(JSON.stringify(a)); } catch (e) { parts.push(String(a)); } }
           }
-          con.push2({ level: level, text: parts.join(' ').substring(0, 500), ts: Date.now() });
+          con.push2({ level: level, text: cut(parts.join(' '), 500), ts: Date.now() });
         } catch (e) {}
         return orig.apply(console, arguments);
       }, orig);
@@ -874,20 +881,20 @@ pub const COMBINED_SCRIPT: &str = r#"
     window.addEventListener('error', function (e) {
       var t = e.target;
       if (!e.message && t && t !== window && (t.src || t.href)) {
-        con.push2({ level: 'error', text: ('Failed to load ' + (t.tagName || '?') + ' ' + (t.src || t.href)).substring(0, 500), ts: Date.now() });
+        con.push2({ level: 'error', text: cut('Failed to load ' + (t.tagName || '?') + ' ' + (t.src || t.href), 500), ts: Date.now() });
         return;
       }
-      con.push2({ level: 'error', text: ('Uncaught: ' + e.message + ' @' + (e.filename || '') + ':' + (e.lineno || 0)).substring(0, 500), ts: Date.now() });
+      con.push2({ level: 'error', text: cut('Uncaught: ' + e.message + ' @' + (e.filename || '') + ':' + (e.lineno || 0), 500), ts: Date.now() });
     }, true);
     // A blocked inline script (nonce mismatch, missing directive) reports only
     // to the engine's own console, which WKWebView exposes no delegate for —
     // this event is the only programmatic way to see it.
     document.addEventListener('securitypolicyviolation', function (e) {
-      con.push2({ level: 'error', text: ('CSP blocked ' + (e.effectiveDirective || e.violatedDirective || '?') + ': ' + (e.blockedURI || 'inline') + ' @' + (e.sourceFile || '') + ':' + (e.lineNumber || 0)).substring(0, 500), ts: Date.now() });
+      con.push2({ level: 'error', text: cut('CSP blocked ' + (e.effectiveDirective || e.violatedDirective || '?') + ': ' + (e.blockedURI || 'inline') + ' @' + (e.sourceFile || '') + ':' + (e.lineNumber || 0), 500), ts: Date.now() });
     }, true);
     window.addEventListener('unhandledrejection', function (e) {
       var r; try { r = String((e.reason && e.reason.message) || e.reason); } catch (err) { r = '?'; }
-      con.push2({ level: 'error', text: ('Unhandled rejection: ' + r).substring(0, 500), ts: Date.now() });
+      con.push2({ level: 'error', text: cut('Unhandled rejection: ' + r, 500), ts: Date.now() });
     });
 
     // Response bodies let the AI read the API behind a UI without scraping the
@@ -914,7 +921,7 @@ pub const COMBINED_SCRIPT: &str = r#"
       var t0 = performance.now();
       var entry = null;
       function rec(status, error) {
-        entry = { method: method, url: String(url).substring(0, 300), status: status, type: 'fetch',
+        entry = { method: method, url: cut(String(url), 300), status: status, type: 'fetch',
                   ms: Math.round(performance.now() - t0), ts: Date.now(), error: error };
         net.push2(entry);
       }
@@ -934,14 +941,14 @@ pub const COMBINED_SCRIPT: &str = r#"
               // Headers are not the data: the request stays in flight until
               // the body the page is about to render has arrived.
               bodyRead = true;
-              res.clone().text().then(function (t) { if (entry) entry.body = String(t).substring(0, BODY_CAP); })
+              res.clone().text().then(function (t) { if (entry) entry.body = cut(String(t), BODY_CAP); })
                 .catch(function () {}).then(function () { reqEnd(rid); });
             }
           } catch (e) {}
           if (!bodyRead) reqEnd(rid);
           return res;
         },
-        function (err) { reqEnd(rid); rec(0, String(err).substring(0, 200)); throw err; }
+        function (err) { reqEnd(rid); rec(0, cut(String(err), 200)); throw err; }
       );
     }, origFetch);
 
@@ -953,7 +960,7 @@ pub const COMBINED_SCRIPT: &str = r#"
         for (var i = 0; i < es.length; i++) {
           var e = es[i], it = e.initiatorType || 'other';
           if (it === 'fetch' || it === 'xmlhttprequest') continue;
-          res.push2({ method: it === 'beacon' ? 'POST' : 'GET', url: String(e.name).substring(0, 300),
+          res.push2({ method: it === 'beacon' ? 'POST' : 'GET', url: cut(String(e.name), 300),
                       status: e.responseStatus || 0, type: it, ms: Math.round(e.duration || 0), ts: Date.now() });
         }
       });
@@ -968,12 +975,12 @@ pub const COMBINED_SCRIPT: &str = r#"
       x.addEventListener('loadend', function () {
         reqEnd(rid);
         var i = x.__ow_req || ['?', '?'];
-        var entry = { method: i[0], url: i[1].substring(0, 300), status: x.status, type: 'xhr',
+        var entry = { method: i[0], url: cut(i[1], 300), status: x.status, type: 'xhr',
                       ms: Math.round(performance.now() - t0), ts: Date.now() };
         try {
           var ct = x.getResponseHeader && x.getResponseHeader('content-type');
           if (textyType(ct) && (x.responseType === '' || x.responseType === 'text')) {
-            entry.body = String(x.responseText || '').substring(0, BODY_CAP);
+            entry.body = cut(String(x.responseText || ''), BODY_CAP);
           }
         } catch (e) {}
         net.push2(entry);

@@ -174,6 +174,16 @@ pub fn forget(wv_ptr: usize) {
 	REFUSED.with_borrow_mut(|r| r.remove(&wv_ptr));
 }
 
+/// A new page took the place of the one in `wv_ptr`: what that one asked for is
+/// refused, so an answer never goes to a page that did not ask.
+pub fn page_replaced(wv_ptr: usize) {
+	let dropped = PENDING.with_borrow_mut(|p| p.remove(&wv_ptr));
+	if dropped.is_some() {
+		drop(dropped);
+		notify(wv_ptr);
+	}
+}
+
 /// The page in `wv_ptr` has the camera or microphone on (or paused).
 pub fn is_capturing(wv_ptr: usize) -> bool {
 	let wv = wv_ptr as *mut AnyObject;
@@ -355,6 +365,10 @@ fn request(webview: *mut AnyObject, kinds: Vec<Kind>, handler: *mut AnyObject) {
 			PENDING.with_borrow_mut(|p| p.entry(wv_ptr).or_default().push_back(req));
 		}
 	}
+	notify(wv_ptr);
+}
+
+fn notify(wv_ptr: usize) {
 	NOTIFY.with_borrow(|n| {
 		if let Some(notify) = n {
 			notify(wv_ptr);
