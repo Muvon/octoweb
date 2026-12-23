@@ -75,7 +75,7 @@ pub struct Workspace {
 	pub closed_tabs: Vec<String>,
 	/// Assistant chats closed in this workspace, most recent last, popped by
 	/// ⌘⇧T in the sidebar. Unlike `closed_tabs` these are persisted (in
-	/// `acp_history.json`): a closed chat's messages exist nowhere else.
+	/// `chats/`): a closed chat's messages exist nowhere else.
 	pub closed_acp_sessions: Vec<crate::config::AcpSessionSnapshot>,
 	/// This workspace's MCP token. Agents spawned here send it in
 	/// `mcp::WORKSPACE_HEADER`, so their tool calls act on this workspace's

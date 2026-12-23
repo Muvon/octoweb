@@ -469,41 +469,6 @@ struct LegacyAcpHistory {
 	active_id: u64,
 }
 
-pub fn save_acp_history(history: &AcpHistory) {
-	write_acp_history(&acp_history_path(), history);
-}
-
-fn write_acp_history(path: &Path, history: &impl Serialize) {
-	if let Some(parent) = path.parent() {
-		let _ = fs::create_dir_all(parent);
-	}
-	match serde_json::to_string(history) {
-		Ok(s) => {
-			if let Err(e) = write_atomic(path, &s) {
-				tracing::warn!(error = %e, "Failed to write ACP history");
-			}
-		}
-		Err(e) => tracing::warn!(error = %e, "Failed to serialize ACP history"),
-	}
-}
-
-/// `AcpHistory` with the chats left as the JSON they are. The file runs to tens
-/// of megabytes and a save changes one part of it, so the rest is copied over
-/// rather than parsed and written anew.
-#[derive(Serialize, Deserialize, Default)]
-struct RawAcpHistory {
-	workspaces: std::collections::HashMap<String, RawWorkspaceAcp>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RawWorkspaceAcp {
-	sessions: Box<serde_json::value::RawValue>,
-	#[serde(default)]
-	active_id: u64,
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	closed: Option<Box<serde_json::value::RawValue>>,
-}
-
 /// What to replace in one workspace's part of the history; `None` stays.
 #[derive(Default)]
 pub struct AcpHistoryUpdate {
@@ -512,44 +477,321 @@ pub struct AcpHistoryUpdate {
 	pub closed: Option<Vec<AcpSessionSnapshot>>,
 }
 
+pub fn save_acp_history(history: &AcpHistory) {
+	if let Err(e) = ChatStore::of_profile().save(history) {
+		tracing::warn!(error = %e, "Failed to write ACP history");
+	}
+}
+
 pub fn update_acp_history(workspace_id: &str, update: AcpHistoryUpdate) {
-	if let Err(e) = update_acp_history_at(&acp_history_path(), workspace_id, update) {
+	if let Err(e) = ChatStore::of_profile().update(workspace_id, update) {
 		tracing::warn!(error = %e, "Failed to update ACP history");
 	}
 }
 
-fn update_acp_history_at(path: &Path, workspace_id: &str, update: AcpHistoryUpdate) -> serde_json::Result<()> {
-	let raw = fs::read_to_string(path).unwrap_or_default();
-	let mut history: RawAcpHistory = match serde_json::from_str(&raw) {
-		Ok(history) => history,
-		// No file yet, or the shape from before workspaces.
-		Err(_) => serde_json::from_str(&serde_json::to_string(&parse_acp_history(&raw).unwrap_or_default())?)?,
-	};
-	let slot = match history.workspaces.entry(workspace_id.to_string()) {
-		std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-		std::collections::hash_map::Entry::Vacant(slot) => slot.insert(RawWorkspaceAcp {
-			sessions: serde_json::value::to_raw_value(&[(); 0])?,
-			active_id: 0,
-			closed: None,
-		}),
-	};
-	if let Some((sessions, active_id)) = update.sessions {
-		slot.sessions = serde_json::value::to_raw_value(&sessions)?;
-		slot.active_id = active_id;
-	}
-	if let Some(closed) = update.closed {
-		slot.closed = if closed.is_empty() {
-			None
-		} else {
-			Some(serde_json::value::to_raw_value(&closed)?)
-		};
-	}
-	write_acp_history(path, &history);
-	Ok(())
+pub fn load_acp_history() -> Option<AcpHistory> {
+	ChatStore::of_profile().load()
 }
 
-pub fn load_acp_history() -> Option<AcpHistory> {
-	parse_acp_history(&fs::read_to_string(acp_history_path()).ok()?)
+/// Which chats a workspace has, as ids of its chat files.
+#[derive(Serialize, Deserialize, Default)]
+struct WorkspaceChats {
+	sessions: Vec<u64>,
+	#[serde(default)]
+	active_id: u64,
+	#[serde(default)]
+	closed: Vec<u64>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct ChatIndex {
+	/// Keyed by `Workspace::id`. Sorted, so an unchanged index is not rewritten.
+	workspaces: std::collections::BTreeMap<String, WorkspaceChats>,
+}
+
+/// The assistant chats on disk: `chats/<workspace>/<id>.json` is one chat, and
+/// `chats/index.json` says which are open and closed, in order. A save writes the
+/// chats that changed, then the index, then deletes the files it no longer names:
+/// cut short anywhere, it leaves every chat in place.
+struct ChatStore {
+	dir: PathBuf,
+	/// Where all chats were one file. Read once to fill the store, never written:
+	/// it stays as a copy from that day.
+	single_file: PathBuf,
+}
+
+/// Length and hash of what each chat file holds, to leave unchanged ones alone.
+static CHAT_FILES_WRITTEN: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (usize, u64)>>> =
+	std::sync::Mutex::new(None);
+
+fn content_mark(content: &str) -> (usize, u64) {
+	use std::hash::{DefaultHasher, Hash, Hasher};
+	let mut hasher = DefaultHasher::new();
+	content.hash(&mut hasher);
+	(content.len(), hasher.finish())
+}
+
+impl ChatStore {
+	fn of_profile() -> Self {
+		Self::at(&base_dir().join("octoweb"))
+	}
+
+	fn at(profile: &Path) -> Self {
+		Self {
+			dir: profile.join("chats"),
+			single_file: profile.join("acp_history.json"),
+		}
+	}
+
+	fn index_path(&self) -> PathBuf {
+		self.dir.join("index.json")
+	}
+
+	fn chat_path(&self, workspace: &str, id: u64) -> PathBuf {
+		self.dir.join(workspace).join(format!("{id}.json"))
+	}
+
+	/// `None` when nothing was stored yet. An error is a store that is there and
+	/// cannot be read: nothing may be saved over it.
+	fn index(&self) -> std::io::Result<Option<ChatIndex>> {
+		let raw = match fs::read_to_string(self.index_path()) {
+			Ok(raw) => raw,
+			Err(e)
+				if matches!(
+					e.kind(),
+					std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+				) =>
+			{
+				return Ok(None)
+			}
+			Err(e) => return Err(e),
+		};
+		match serde_json::from_str(&raw) {
+			Ok(index) => Ok(Some(index)),
+			Err(e) => {
+				tracing::warn!(error = %e, "chat index is damaged, listing the chat files instead");
+				self.index_from_files().map(Some)
+			}
+		}
+	}
+
+	/// The index as the chat files tell it. The order of the open ones is lost.
+	fn index_from_files(&self) -> std::io::Result<ChatIndex> {
+		let mut index = ChatIndex::default();
+		for (workspace, id, _) in self.files()? {
+			let Some(chat) = self.read_chat(&workspace, id) else {
+				continue;
+			};
+			let chats = index.workspaces.entry(workspace).or_default();
+			if chat.closed_at == 0 {
+				chats.sessions.push(id);
+			} else {
+				chats.closed.push(id);
+			}
+		}
+		for chats in index.workspaces.values_mut() {
+			chats.sessions.sort_unstable();
+			chats.closed.sort_unstable();
+			chats.active_id = chats.sessions.last().copied().unwrap_or(0);
+		}
+		Ok(index)
+	}
+
+	/// Every chat file: its workspace, its id and where it is.
+	fn files(&self) -> std::io::Result<Vec<(String, u64, PathBuf)>> {
+		let mut found = Vec::new();
+		for workspace in fs::read_dir(&self.dir)? {
+			let workspace = workspace?;
+			if !workspace.file_type()?.is_dir() {
+				continue;
+			}
+			let Ok(name) = workspace.file_name().into_string() else {
+				continue;
+			};
+			for file in fs::read_dir(workspace.path())? {
+				let path = file?.path();
+				let id = path
+					.file_name()
+					.and_then(|n| n.to_str())
+					.and_then(|n| n.strip_suffix(".json"))
+					.and_then(|n| n.parse().ok());
+				if let Some(id) = id {
+					found.push((name.clone(), id, path));
+				}
+			}
+		}
+		Ok(found)
+	}
+
+	/// A chat that cannot be read is set aside: the next save would delete it.
+	fn read_chat(&self, workspace: &str, id: u64) -> Option<AcpSessionSnapshot> {
+		let path = self.chat_path(workspace, id);
+		let read = fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|raw| {
+			let chat = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+			Ok((raw, chat))
+		});
+		match read {
+			Ok((raw, chat)) => {
+				CHAT_FILES_WRITTEN
+					.lock()
+					.unwrap()
+					.get_or_insert_default()
+					.insert(path, content_mark(&raw));
+				Some(chat)
+			}
+			Err(e) => {
+				tracing::warn!(error = %e, path = %path.display(), "chat could not be read");
+				let _ = fs::rename(&path, path.with_extension("json.invalid"));
+				None
+			}
+		}
+	}
+
+	fn load(&self) -> Option<AcpHistory> {
+		let index = match self.index() {
+			Ok(Some(index)) => index,
+			Ok(None) => {
+				let raw = fs::read_to_string(&self.single_file).ok()?;
+				return match self.move_in(&raw) {
+					Ok((history, _)) => Some(history),
+					// Tried again at the next save; until then the file is there.
+					Err(e) => {
+						tracing::warn!(error = %e, "chats stay in one file");
+						parse_acp_history(&raw)
+					}
+				};
+			}
+			Err(e) => {
+				tracing::error!(error = %e, "chat index could not be read");
+				return None;
+			}
+		};
+		let read =
+			|workspace: &str, ids: Vec<u64>| ids.into_iter().filter_map(|id| self.read_chat(workspace, id)).collect();
+		let workspaces = index
+			.workspaces
+			.into_iter()
+			.map(|(id, chats)| {
+				let history = WorkspaceAcpHistory {
+					sessions: read(&id, chats.sessions),
+					active_id: chats.active_id,
+					closed: read(&id, chats.closed),
+				};
+				(id, history)
+			})
+			.collect();
+		Some(AcpHistory { workspaces })
+	}
+
+	/// Fill the store from the single file's content. The index comes last, once
+	/// every chat has been read back: until then the single file is what counts.
+	fn move_in(&self, raw: &str) -> std::io::Result<(AcpHistory, ChatIndex)> {
+		let mut history = parse_acp_history(raw).unwrap_or_default();
+		let chats = |h: &AcpHistory| -> Vec<u64> {
+			let all = h.workspaces.values().flat_map(|w| w.sessions.iter().chain(&w.closed));
+			all.map(|c| c.id).collect()
+		};
+		// Two chats with one id would share a file.
+		let mut last = chats(&history).into_iter().max().unwrap_or(0);
+		history.separate_closed_ids(|| {
+			last += 1;
+			last
+		});
+		let index = self.write_chats(&history)?;
+		for (workspace, stored) in &history.workspaces {
+			for chat in stored.sessions.iter().chain(&stored.closed) {
+				let on_disk = fs::read_to_string(self.chat_path(workspace, chat.id))?;
+				if on_disk != serde_json::to_string(chat)? {
+					return Err(std::io::Error::other(format!("chat {} reads back changed", chat.id)));
+				}
+			}
+		}
+		self.write_index(&index)?;
+		tracing::info!(chats = chats(&history).len(), "chats moved to a file each");
+		Ok((history, index))
+	}
+
+	fn save(&self, history: &AcpHistory) -> std::io::Result<()> {
+		self.index()?;
+		let index = self.write_chats(history)?;
+		self.write_index(&index)
+	}
+
+	fn update(&self, workspace: &str, update: AcpHistoryUpdate) -> std::io::Result<()> {
+		let mut index = match self.index()? {
+			Some(index) => index,
+			None => match fs::read_to_string(&self.single_file) {
+				Ok(raw) => self.move_in(&raw)?.1,
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => ChatIndex::default(),
+				Err(e) => return Err(e),
+			},
+		};
+		let chats = index.workspaces.entry(workspace.to_string()).or_default();
+		if let Some((sessions, active_id)) = update.sessions {
+			chats.sessions = self.write_all(workspace, &sessions)?;
+			chats.active_id = active_id;
+		}
+		if let Some(closed) = update.closed {
+			chats.closed = self.write_all(workspace, &closed)?;
+		}
+		self.write_index(&index)
+	}
+
+	fn write_chats(&self, history: &AcpHistory) -> std::io::Result<ChatIndex> {
+		let mut index = ChatIndex::default();
+		for (id, workspace) in &history.workspaces {
+			let chats = WorkspaceChats {
+				sessions: self.write_all(id, &workspace.sessions)?,
+				active_id: workspace.active_id,
+				closed: self.write_all(id, &workspace.closed)?,
+			};
+			index.workspaces.insert(id.clone(), chats);
+		}
+		Ok(index)
+	}
+
+	/// Store `chats` and return their ids.
+	fn write_all(&self, workspace: &str, chats: &[AcpSessionSnapshot]) -> std::io::Result<Vec<u64>> {
+		for chat in chats {
+			write_changed(&self.chat_path(workspace, chat.id), &serde_json::to_string(chat)?)?;
+		}
+		Ok(chats.iter().map(|c| c.id).collect())
+	}
+
+	fn write_index(&self, index: &ChatIndex) -> std::io::Result<()> {
+		if !write_changed(&self.index_path(), &serde_json::to_string(index)?)? {
+			return Ok(());
+		}
+		for (workspace, id, path) in self.files()? {
+			let named = |c: &WorkspaceChats| c.sessions.contains(&id) || c.closed.contains(&id);
+			if !index.workspaces.get(&workspace).is_some_and(named) {
+				fs::remove_file(&path)?;
+				if let Some(written) = CHAT_FILES_WRITTEN.lock().unwrap().as_mut() {
+					written.remove(&path);
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+/// Write a chat file unless it holds `content` already. Returns whether it did.
+fn write_changed(path: &Path, content: &str) -> std::io::Result<bool> {
+	let mark = content_mark(content);
+	let written = |of: &Path| CHAT_FILES_WRITTEN.lock().unwrap().as_ref()?.get(of).copied();
+	if written(path) == Some(mark) {
+		return Ok(false);
+	}
+	if let Some(parent) = path.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	write_atomic(path, content)?;
+	CHAT_FILES_WRITTEN
+		.lock()
+		.unwrap()
+		.get_or_insert_default()
+		.insert(path.to_path_buf(), mark);
+	Ok(true)
 }
 
 fn parse_acp_history(raw: &str) -> Option<AcpHistory> {
@@ -582,10 +824,6 @@ fn parse_acp_history(raw: &str) -> Option<AcpHistory> {
 		}
 	}
 	Some(history)
-}
-
-fn acp_history_path() -> PathBuf {
-	base_dir().join("octoweb").join("acp_history.json")
 }
 
 // ── Chat images ───────────────────────────────────────────────────────────────
@@ -1330,12 +1568,8 @@ mod tests {
 		assert_eq!(session(&[], "b").tab_to_show(), None, "the home page opens");
 	}
 
-	#[test]
-	fn a_history_update_touches_only_its_part() {
-		let dir = std::env::temp_dir().join(format!("octoweb-acp-update-{}", std::process::id()));
-		fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("acp_history.json");
-		let chat = |id: u64, title: &str| AcpSessionSnapshot {
+	fn chat(id: u64, title: &str) -> AcpSessionSnapshot {
+		AcpSessionSnapshot {
 			id,
 			title: title.into(),
 			tag: "octoweb".into(),
@@ -1347,38 +1581,155 @@ mod tests {
 			}],
 			usage: None,
 			closed_at: 0,
-		};
-		let load = || parse_acp_history(&fs::read_to_string(&path).unwrap()).unwrap();
-		let titles = |chats: &[AcpSessionSnapshot]| chats.iter().map(|c| c.title.clone()).collect::<Vec<_>>();
-		let sessions = |chats, active| AcpHistoryUpdate {
+		}
+	}
+
+	fn chat_store(name: &str) -> (PathBuf, ChatStore) {
+		let profile = std::env::temp_dir().join(format!("octoweb-chats-{name}-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&profile);
+		fs::create_dir_all(&profile).unwrap();
+		let store = ChatStore::at(&profile);
+		(profile, store)
+	}
+
+	fn titles(chats: &[AcpSessionSnapshot]) -> Vec<&str> {
+		chats.iter().map(|c| c.title.as_str()).collect()
+	}
+
+	fn open(chats: Vec<AcpSessionSnapshot>, active: u64) -> AcpHistoryUpdate {
+		AcpHistoryUpdate {
 			sessions: Some((chats, active)),
 			closed: None,
-		};
-		let closed = |chats| AcpHistoryUpdate {
+		}
+	}
+
+	fn closed(chats: Vec<AcpSessionSnapshot>) -> AcpHistoryUpdate {
+		AcpHistoryUpdate {
 			sessions: None,
 			closed: Some(chats),
-		};
+		}
+	}
 
-		// No file yet, and a closed stack saved before any chat.
-		update_acp_history_at(&path, "a", closed(vec![chat(9, "old")])).unwrap();
-		update_acp_history_at(&path, "a", sessions(vec![chat(1, "one"), chat(2, "two")], 2)).unwrap();
-		update_acp_history_at(&path, "b", sessions(vec![chat(3, "three")], 3)).unwrap();
-		update_acp_history_at(&path, "a", sessions(vec![chat(1, "renamed")], 1)).unwrap();
-		let history = load();
+	#[test]
+	fn a_history_update_touches_only_its_part() {
+		let (profile, store) = chat_store("update");
+		assert!(store.load().is_none(), "a new profile");
+		// A closed stack saved before any chat.
+		store.update("a", closed(vec![chat(9, "old")])).unwrap();
+		store
+			.update("a", open(vec![chat(1, "one"), chat(2, "two")], 2))
+			.unwrap();
+		store.update("b", open(vec![chat(3, "three")], 3)).unwrap();
+		let modified = |id| fs::metadata(store.chat_path("a", id)).unwrap().modified().unwrap();
+		let untouched = modified(2);
+		std::thread::sleep(std::time::Duration::from_millis(20));
+		store
+			.update("a", open(vec![chat(2, "two"), chat(1, "renamed")], 1))
+			.unwrap();
+		assert_eq!(modified(2), untouched, "only the chat that changed is written");
+		let history = store.load().unwrap();
 		let (a, b) = (&history.workspaces["a"], &history.workspaces["b"]);
-		assert_eq!((titles(&a.sessions), a.active_id), (vec!["renamed".to_string()], 1));
+		assert_eq!((titles(&a.sessions), a.active_id), (vec!["two", "renamed"], 1));
 		assert_eq!(titles(&a.closed), ["old"]);
 		assert_eq!(titles(&b.sessions), ["three"]);
 		assert_eq!(b.sessions[0].messages[0].text, "hello from three");
-		update_acp_history_at(&path, "a", closed(vec![])).unwrap();
-		assert!(load().workspaces["a"].closed.is_empty());
 
-		// The shape from before workspaces keeps its chats as the default one's.
+		// Closing a chat moves it, and one dropped from both lists is deleted.
+		store.update("a", open(vec![chat(1, "renamed")], 1)).unwrap();
+		store.update("a", closed(vec![chat(2, "two")])).unwrap();
+		let history = store.load().unwrap();
+		assert_eq!(titles(&history.workspaces["a"].closed), ["two"]);
+		assert!(!store.chat_path("a", 9).exists());
+
+		// Quitting saves everything; a workspace that is gone takes its chats.
+		let mut all = history;
+		all.workspaces.remove("b");
+		store.save(&all).unwrap();
+		assert!(!store.chat_path("b", 3).exists() && store.chat_path("a", 2).exists());
+		fs::remove_dir_all(&profile).unwrap();
+	}
+
+	#[test]
+	fn chats_from_the_single_file_all_move_and_it_stays() {
+		let (profile, store) = chat_store("move");
+		// Two chats once had the same id: both must survive in files by id.
+		let old = serde_json::json!({ "workspaces": {
+			"a": { "sessions": [chat(1, "one"), chat(2, "two")], "active_id": 2, "closed": [chat(2, "twin"), chat(5, "five")] },
+			"b": { "sessions": [], "active_id": 0 },
+		}})
+		.to_string();
+		fs::write(&store.single_file, &old).unwrap();
+		for run in ["moving", "from the store"] {
+			let history = store.load().unwrap();
+			let a = &history.workspaces["a"];
+			assert_eq!((titles(&a.sessions), a.active_id), (vec!["one", "two"], 2), "{run}");
+			assert_eq!(titles(&a.closed), ["twin", "five"], "{run}");
+			assert_eq!(a.closed[0].messages[0].text, "hello from twin");
+			assert!(history.workspaces["b"].sessions.is_empty());
+		}
+		store.update("a", open(vec![chat(1, "later")], 1)).unwrap();
+		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["later"]);
+		assert_eq!(fs::read_to_string(&store.single_file).unwrap(), old, "never written");
+		fs::remove_dir_all(&profile).unwrap();
+
+		// The shape from before workspaces keeps its chats as the default one's,
+		// also when the first thing to happen is a save.
+		let (profile, store) = chat_store("legacy");
 		let legacy = serde_json::json!({ "sessions": [chat(4, "legacy")], "active_id": 4 });
-		fs::write(&path, legacy.to_string()).unwrap();
-		update_acp_history_at(&path, "b", sessions(vec![], 0)).unwrap();
-		assert_eq!(titles(&load().workspaces["default"].sessions), ["legacy"]);
-		fs::remove_dir_all(&dir).unwrap();
+		fs::write(&store.single_file, legacy.to_string()).unwrap();
+		store.update("b", open(vec![], 0)).unwrap();
+		assert_eq!(
+			titles(&store.load().unwrap().workspaces["default"].sessions),
+			["legacy"]
+		);
+		fs::remove_dir_all(&profile).unwrap();
+	}
+
+	#[test]
+	fn chats_survive_a_failed_move_and_damaged_files() {
+		let (profile, store) = chat_store("damage");
+		let old = serde_json::json!({ "workspaces": { "a": { "sessions": [chat(1, "one")], "active_id": 1 } } });
+		fs::write(&store.single_file, old.to_string()).unwrap();
+		// Something in the way of the folder.
+		fs::write(&store.dir, "").unwrap();
+		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["one"]);
+		assert!(store.update("a", open(vec![], 0)).is_err());
+		fs::remove_file(&store.dir).unwrap();
+		assert_eq!(titles(&store.load().unwrap().workspaces["a"].sessions), ["one"]);
+		assert!(store.index_path().exists());
+
+		// Without a readable index the files say what there is.
+		let mut old_chat = chat(7, "closed");
+		old_chat.closed_at = 5;
+		store.update("a", closed(vec![old_chat])).unwrap();
+		fs::write(store.index_path(), "").unwrap();
+		let history = store.load().unwrap();
+		assert_eq!(titles(&history.workspaces["a"].sessions), ["one"]);
+		assert_eq!(titles(&history.workspaces["a"].closed), ["closed"]);
+
+		// A damaged chat is kept aside, and the others load.
+		fs::write(store.chat_path("a", 7), "{").unwrap();
+		let history = store.load().unwrap();
+		assert_eq!(titles(&history.workspaces["a"].sessions), ["one"]);
+		store.save(&history).unwrap();
+		assert_eq!(fs::read_to_string(profile.join("chats/a/7.json.invalid")).unwrap(), "{");
+		fs::remove_dir_all(&profile).unwrap();
+	}
+
+	/// Moves the `acp_history.json` in the profile folder named by
+	/// `OCTOWEB_CHATS_TEST` (a copy, never the live one), to compare from outside.
+	#[test]
+	#[ignore]
+	fn move_a_real_history() {
+		let profile = PathBuf::from(std::env::var("OCTOWEB_CHATS_TEST").unwrap());
+		let store = ChatStore::at(&profile);
+		let started = std::time::Instant::now();
+		let moved = store.load().unwrap();
+		let moving = started.elapsed();
+		let again = store.load().unwrap();
+		println!("moved in {moving:?}, loaded in {:?}", started.elapsed() - moving);
+		assert!(serde_json::to_value(&moved).unwrap() == serde_json::to_value(&again).unwrap());
+		store.save(&again).unwrap();
 	}
 
 	#[test]

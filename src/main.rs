@@ -749,7 +749,7 @@ pub(crate) struct AcpSession {
 	/// conversation context. Cleared on AcpSetAgent (which wants a fresh chat).
 	acp_session_id: Option<String>,
 	/// Persisted message log — user prompts, finalized agent responses with
-	/// their tool runs, errors. Survives app restarts via `acp_history.json`.
+	/// their tool runs, errors. Survives app restarts in its chat file.
 	/// Pasted images are kept as files (`config::save_chat_image`). Capped at
 	/// `max_acp_session_messages`.
 	messages: Vec<config::AcpMessage>,
@@ -925,7 +925,7 @@ impl AcpSession {
 		}
 	}
 
-	/// What `acp_history.json` keeps of this session.
+	/// What the chat file keeps of this session.
 	fn snapshot(&self, max_msgs: usize) -> config::AcpSessionSnapshot {
 		config::AcpSessionSnapshot {
 			id: self.id,
@@ -15056,7 +15056,7 @@ fn epoch_ms() -> u64 {
 }
 
 /// Longest reasoning text kept per agent message. It is display-only and can
-/// run to many KB per turn, which would bloat every acp_history.json save.
+/// run to many KB per turn, which would bloat every save of the chat.
 const ACP_THINKING_CAP: usize = 8 * 1024;
 
 fn capped_thinking(mut thinking: String) -> String {
@@ -15153,7 +15153,7 @@ fn acp_messages_snapshot(s: &AcpSession, max_msgs: usize) -> Vec<config::AcpMess
 }
 
 /// Cap a tool's raw input/output JSON for persistence — page dumps and MCP
-/// fetches can be megabytes and would bloat every acp_history.json save.
+/// fetches can be megabytes and would bloat every save of the chat.
 const ACP_TOOL_JSON_CAP: usize = 8 * 1024;
 
 /// The title a persisted tool record keeps after an update. A progress
@@ -15441,18 +15441,18 @@ fn upsert_a2ui_msg(s: &mut AcpSession, file_id: &str, body: serde_json::Value, m
 }
 
 /// Chat history changes waiting to be written, per workspace. A turn saves
-/// several times in a row and the file is large: changes that arrive while a
-/// write runs go out together in the next one.
+/// several times in a row and a long chat is megabytes: changes that arrive
+/// while a write runs go out together in the next one.
 static ACP_HISTORY_PENDING: Mutex<Vec<(String, config::AcpHistoryUpdate)>> = Mutex::new(Vec::new());
 
 /// How long a change waits for others to join its write. A crash loses this much.
 const ACP_HISTORY_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Held while `acp_history.json` is read and written back, so one workspace's
+/// Held while the chat index is read and written back, so one workspace's
 /// save cannot drop another's.
 static ACP_HISTORY_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Snapshot every ACP session into `AcpHistory` and dispatch the JSON write
+/// Snapshot every ACP session of a workspace and dispatch the write
 /// on a background thread. Mirrors `save_ai_prompt_history` — fire-and-forget,
 /// errors are logged but never block the event loop. Caps each session's
 /// message log at `max_msgs` (oldest dropped first).
