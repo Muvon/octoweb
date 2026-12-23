@@ -177,8 +177,7 @@ pub fn inject_from_webview(webview_ptr: usize) {
 		}
 
 		let delegate_class: *const AnyClass = msg_send![delegate, class];
-		let class_name: *const i8 = msg_send![delegate_class, className];
-		let name = CStr::from_ptr(class_name);
+		let name = (*delegate_class).name();
 		tracing::debug!(?name, "UI delegate class for dialog injection");
 
 		// Alert: webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:

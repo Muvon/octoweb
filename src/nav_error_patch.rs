@@ -62,8 +62,7 @@ pub fn inject_from_webview(webview_ptr: usize) {
 
 		// Get the class of the delegate
 		let delegate_class: *const AnyClass = msg_send![delegate, class];
-		let class_name: *const i8 = msg_send![delegate_class, className];
-		let name = std::ffi::CStr::from_ptr(class_name);
+		let name = (*delegate_class).name();
 		tracing::debug!(?name, "Nav-error delegate class");
 
 		// Inject methods
