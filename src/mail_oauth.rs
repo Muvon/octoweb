@@ -328,11 +328,11 @@ pub async fn access_token(client: &Client) -> Result<String, String> {
 		.clone()
 		.ok_or_else(|| format!("Sign in again: {}", token_error(&r)))?;
 	if let Some(next) = r.refresh_token.as_ref().filter(|next| **next != current) {
-		rotated()
-			.lock()
-			.unwrap()
-			.insert(client.refresh_token.clone(), next.clone());
-		crate::mail::replace_secret(&current, next);
+		// Two refreshes can run at once: the one that ends last replaces what the
+		// other stored, not the token both started from.
+		let mut rotated = rotated().lock().unwrap();
+		let stored = rotated.insert(client.refresh_token.clone(), next.clone());
+		crate::mail::replace_secret(stored.as_deref().unwrap_or(&current), next);
 	}
 	token_cache().lock().unwrap().insert(
 		client.refresh_token.clone(),
