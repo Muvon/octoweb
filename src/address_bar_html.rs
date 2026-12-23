@@ -1124,9 +1124,11 @@ pub fn html() -> String {
   }
 
   // A site typed in full means its front page, not some page of it seen before.
-  function isWholeHost(typed, url) {
+  // The page seen before still tells whether the site is http or https.
+  function frontPage(typed, url) {
     var bare = function(s) { return s.toLowerCase().replace(/^https?:[/][/]/, '').replace(/^www[.]/, ''); };
-    return bare(typed.trim()).replace(/[/]$/, '') === bare(url).split('/')[0];
+    if (bare(typed).replace(/[/]$/, '') !== bare(url).split('/')[0]) return url;
+    return /^https?:/i.test(typed) ? typed : url.slice(0, url.indexOf('//') + 2) + typed;
   }
 
   function filterSuggestions(q) {
@@ -1334,8 +1336,8 @@ pub fn html() -> String {
       if (filtered.length && activeIdx >= 0 && activeIdx < filtered.length
           && filtered[activeIdx].url
           && urlInput.value.trim() !== ''
-          && (explicitSelection || (edited && filtered[activeIdx].score >= 60 && !isWholeHost(urlInput.value, filtered[activeIdx].url)))) {
-        submit(filtered[activeIdx].url);
+          && (explicitSelection || (edited && filtered[activeIdx].score >= 60))) {
+        submit(explicitSelection ? filtered[activeIdx].url : frontPage(urlInput.value.trim(), filtered[activeIdx].url));
       } else {
         submit();
       }

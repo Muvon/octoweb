@@ -7037,6 +7037,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         }
       }
       if (sessions.get(s.sid) !== s) return;
+      // Taken out or reworded while a document was read: the draft stays, to be
+      // sent as it is now. Words added after it do not matter.
+      if (composing && (!d.text.startsWith(typed) || docs.some(f => !d.docs.includes(f)) || images.some(f => !d.images.includes(f)))) return;
       const fullText = docPrefix + text;
 
       // `s` is the session that owned the draft before any extraction await.
@@ -7056,7 +7059,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       }
       if (composing && revision !== d.revision) {
         // Typed on while a document was read: only what went out leaves the draft.
-        const rest = d.text.startsWith(typed) ? d.text.slice(typed.length).trimStart() : d.text;
+        const rest = d.text.slice(typed.length).trimStart();
         d.text = rest;
         d.images = d.images.filter(f => !images.includes(f));
         d.docs = d.docs.filter(f => !docs.includes(f));

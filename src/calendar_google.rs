@@ -157,7 +157,11 @@ pub fn occurrence(e: &Value, cal: &Calendar, address: &str) -> Option<CalEvent> 
 		.as_str()
 		.unwrap_or_default()
 		.to_ascii_lowercase();
-	let mine = (own && e["organizer"]["self"].as_bool() == Some(true)) || organizer.is_empty() || organizer == address;
+	// Events made on a calendar that is nobody's own have the calendar itself
+	// as organizer, and whoever may write there edits them.
+	let of_calendar = own || cal.id.ends_with("@group.calendar.google.com");
+	let mine =
+		(of_calendar && e["organizer"]["self"].as_bool() == Some(true)) || organizer.is_empty() || organizer == address;
 	let video: Vec<&str> = e["conferenceData"]["entryPoints"]
 		.as_array()
 		.into_iter()
@@ -507,6 +511,15 @@ mod tests {
 			who
 		};
 		assert_eq!(me(&shared), ["me@x.com"]);
+		assert!(!occurrence(&e, &shared, "me@x.com").unwrap().editable);
+		// A second calendar of the user's is the organizer of what is added to it.
+		let mut family = e.clone();
+		family["organizer"]["email"] = json!("f1@group.calendar.google.com");
+		let second = Calendar {
+			id: "f1@group.calendar.google.com".into(),
+			..shared.clone()
+		};
+		assert!(occurrence(&family, &second, "me@x.com").unwrap().editable);
 		// On the user's own calendar an alias they were invited under counts.
 		assert_eq!(me(&cal()), ["kim@x.com", "me@x.com"]);
 	}
