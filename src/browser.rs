@@ -75,21 +75,26 @@ impl TabManager {
 		}
 	}
 
-	/// Register a new tab with the given URL, returns its id.
-	pub fn open(&mut self, url: String) -> usize {
+	fn add(&mut self, url: String, title: String, incognito: bool, block_autoplay: bool) -> usize {
 		let id = next_tab_id();
 		self.tabs.push(Tab {
 			id,
-			title: String::new(),
+			title,
 			url,
 			is_playing_audio: false,
 			page_bytes: 0,
 			page_time_ms: 0,
-			incognito: false,
-			block_autoplay: false,
+			incognito,
+			block_autoplay,
 			last_active_at: Instant::now(),
 		});
-		self.active_id = Some(id);
+		id
+	}
+
+	/// Register a new tab with the given URL, returns its id.
+	pub fn open(&mut self, url: String) -> usize {
+		let id = self.add(url, String::new(), false, false);
+		self.switch(id);
 		id
 	}
 
@@ -107,37 +112,16 @@ impl TabManager {
 	/// Register a new isolated (incognito) tab — its WebView gets its own
 	/// non-persistent data store, and its navigations never touch history.
 	pub fn open_incognito(&mut self, url: String) -> usize {
-		let id = next_tab_id();
-		self.tabs.push(Tab {
-			id,
-			title: String::new(),
-			url,
-			is_playing_audio: false,
-			page_bytes: 0,
-			page_time_ms: 0,
-			incognito: true,
-			block_autoplay: false,
-			last_active_at: Instant::now(),
-		});
-		self.active_id = Some(id);
+		let id = self.add(url, String::new(), true, false);
+		self.switch(id);
 		id
 	}
+
 	/// Register a new tab WITHOUT making it active — MCP navigation must
 	/// never change which tab the user sees (is_active stays truthful for
 	/// browser_get_tabs / browser_get_current_tab and the sidebar highlight).
 	pub fn open_background(&mut self, url: String, incognito: bool, block_autoplay: bool) -> usize {
-		let id = next_tab_id();
-		self.tabs.push(Tab {
-			id,
-			title: String::new(),
-			url,
-			is_playing_audio: false,
-			page_bytes: 0,
-			page_time_ms: 0,
-			incognito,
-			block_autoplay,
-			last_active_at: Instant::now(),
-		});
+		let id = self.add(url, String::new(), incognito, block_autoplay);
 		// First tab ever: something must be active.
 		if self.active_id.is_none() {
 			self.active_id = Some(id);
@@ -147,19 +131,15 @@ impl TabManager {
 
 	/// Register a new tab with a pre-filled title (used for session restore).
 	pub fn open_with_title(&mut self, url: String, title: String, block_autoplay: bool) -> usize {
-		let id = next_tab_id();
-		self.tabs.push(Tab {
-			id,
-			title,
-			url,
-			is_playing_audio: false,
-			page_bytes: 0,
-			page_time_ms: 0,
-			incognito: false,
-			block_autoplay,
-			last_active_at: Instant::now(),
-		});
-		self.active_id = Some(id);
+		let id = self.add(url, title, false, block_autoplay);
+		self.switch(id);
+		id
+	}
+
+	/// Open a tab moved here from another workspace. A private one stays private.
+	pub fn adopt(&mut self, tab: &Tab) -> usize {
+		let id = self.add(tab.url.clone(), tab.title.clone(), tab.incognito, tab.block_autoplay);
+		self.switch(id);
 		id
 	}
 
@@ -444,6 +424,39 @@ fn unix_now() -> u64 {
 mod tests {
 	use super::*;
 
+	/// Hibernation and the tab limit take the tab left alone longest: the one
+	/// just left must not look idle since it was opened.
+	#[test]
+	fn leaving_a_tab_counts_as_viewing_it_until_then() {
+		type Leave = fn(&mut TabManager) -> usize;
+		let ways: [Leave; 4] = [
+			|tm| tm.open("https://new.example".into()),
+			|tm| tm.open_incognito("https://new.example".into()),
+			|tm| tm.open_with_title("https://new.example".into(), String::new(), false),
+			|tm| {
+				let id = tm.open_background("https://new.example".into(), false, false);
+				tm.switch(id);
+				id
+			},
+		];
+		for leave in ways {
+			let mut tm = TabManager::new(10);
+			let read = tm.open("https://long-read.example".into());
+			let opened = tm.tabs[0].last_active_at;
+			std::thread::sleep(std::time::Duration::from_millis(2));
+			let new = leave(&mut tm);
+			assert_eq!(tm.active_id(), Some(new));
+			assert_eq!(tm.tabs[0].id, read);
+			assert!(tm.tabs[0].last_active_at > opened);
+		}
+		// A tab opened behind the one being read leaves nothing.
+		let mut tm = TabManager::new(10);
+		tm.open("https://long-read.example".into());
+		let opened = tm.tabs[0].last_active_at;
+		tm.open_background("https://behind.example".into(), false, false);
+		assert_eq!(tm.tabs[0].last_active_at, opened);
+	}
+
 	#[test]
 	fn terminal_links_survive_a_superseding_foreground_open() {
 		let mut tm = TabManager::new(10);
@@ -584,6 +597,24 @@ mod tests {
 		);
 		assert!(!tm.update_title(id, "Secret Page".into()));
 		assert!(tm.history().is_empty());
+	}
+
+	#[test]
+	fn a_moved_tab_keeps_being_private_and_gesture_bound() {
+		let mut from = TabManager::new(10);
+		let mut to = TabManager::new(10);
+		for (incognito, block) in [(false, false), (false, true), (true, false), (true, true)] {
+			let id = from.open_background("https://moved.example".into(), incognito, block);
+			let tab = from.tabs().iter().find(|t| t.id == id).unwrap().clone();
+			let new = to.adopt(&tab);
+			let moved = to.active_tab().unwrap();
+			assert_eq!(
+				(moved.id, moved.incognito, moved.block_autoplay),
+				(new, incognito, block)
+			);
+			assert_ne!(new, id);
+			assert_eq!(to.update_url(new, "https://moved.example/next".into()), !incognito);
+		}
 	}
 
 	fn visited(url: &str, visited_at: u64) -> HistoryEntry {

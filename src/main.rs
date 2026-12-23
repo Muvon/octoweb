@@ -192,32 +192,41 @@ enum AppEvent {
 	// An MCP action navigated tab `.0`: answer `.1` once the destination has
 	// settled, as `<.2 verb> → page navigated to …`.
 	McpSettleNav(usize, McpReply, String),
-	Reload(bool),                                    // (hard) ⌘R / ⌘⇧R — hard skips the HTTP cache
-	Back,                                            // ⌘[ — history back in the focused tab
-	Forward,                                         // ⌘] — history forward in the focused tab
-	NewTab,                                          // ⌘N — open the home page in a new foreground tab
-	ReopenTab,                                       // ⌘⇧T — reopen the last tab closed in this workspace
-	FollowLink,                                      // ⌘⇧F — toggle the keyboard link-hint overlay
-	StopLoad,                                        // ⌘. — stop the current load
-	MediaPlaying(usize, String, bool),               // (tab_id, frame, is_playing) — one frame's audio/video state changed
-	MediaReset(usize),                               // (tab_id) — top document replaced, no frame plays
-	PageInfo(usize, u64, u64), // (tab_id, bytes, ms) — page load stats from PerformanceNavigationTiming
-	RemoveHistory(String),     // URL to remove from history
-	QuickSlotOpen(usize),      // ⌘1–⌘0 — open saved URL in slot 0–9
-	QuickSlotSave(usize),      // ⌘⇧1–⌘⇧0 — save current page to slot 0–9
-	QuickSlotSaveUrl(usize, usize, String), // origin tab, slot, raw URL from new-tab card
-	QuickSlotReorder(String, usize, usize), // workspace, source, destination
-	QuickSlotRemove(usize),    // remove slot (from footer bar ✕ or newtab page)
+	Reload(bool),                               // (hard) ⌘R / ⌘⇧R — hard skips the HTTP cache
+	Back,                                       // ⌘[ — history back in the focused tab
+	Forward,                                    // ⌘] — history forward in the focused tab
+	NewTab,                                     // ⌘N — open the home page in a new foreground tab
+	ReopenTab,                                  // ⌘⇧T — reopen the last tab closed in this workspace
+	FollowLink,                                 // ⌘⇧F — toggle the keyboard link-hint overlay
+	StopLoad,                                   // ⌘. — stop the current load
+	MediaPlaying(usize, String, bool),          // (tab_id, frame, is_playing) — one frame's audio/video state changed
+	MediaReset(usize),                          // (tab_id) — top document replaced, no frame plays
+	PageInfo(usize, u64, u64),                  // (tab_id, bytes, ms) — page load stats from PerformanceNavigationTiming
+	RemoveHistory(String),                      // URL to remove from history
+	QuickSlotOpen(usize),                       // ⌘1–⌘0 — open saved URL in slot 0–9
+	QuickSlotSave(usize),                       // ⌘⇧1–⌘⇧0 — save current page to slot 0–9
+	QuickSlotSaveUrl(usize, usize, String),     // origin tab, slot, raw URL from new-tab card
+	QuickSlotReorder(String, usize, usize),     // workspace, source, destination
+	QuickSlotRemove(usize),                     // remove slot (from footer bar ✕ or newtab page)
 	InternalPageIpc(usize, InternalPageAction), // restricted IPC from new-tab/error pages
-	TogglePin,                 // ⌘⇧N — pin/unpin current tab to quickslots
-	AcpWake,                   // lightweight wake — assistant and MCP threads poke the event loop
-	AcpReconnect(u64, u64),    // (session_id, gen) — scheduled reconnection attempt for given session
-	AcpSignIn(u64),            // sidebar "Sign in" button — start `/login` for the session
-	AcpRefreshAccount(u64),    // re-probe `/usage` (login poller tick, or manual refresh)
+	TogglePin,                                  // ⌘⇧N — pin/unpin current tab to quickslots
+	AcpWake,                                    // lightweight wake — assistant and MCP threads poke the event loop
+	AcpReconnect(u64, u64),                     // (session_id, gen) — scheduled reconnection attempt for given session
+	AcpSignIn(u64),                             // sidebar "Sign in" button — start `/login` for the session
+	AcpRefreshAccount(u64),                     // re-probe `/usage` (login poller tick, or manual refresh)
+	/// AI-4: put the tasks found in a meeting's notes under its heading.
+	AddMeetingTasks {
+		ws: String,
+		key: String,
+		start: usize,
+		heading: String,
+		day: String,
+		tasks: Vec<String>,
+	},
 	DownloadStarted(usize, String), // (tab_id, filename) — navigation became a download, close the tab
-	DownloadCompleted(String, Option<String>, bool), // (filename, saved path, success) — show notification toast
-	DismissNotification,       // user clicked X on notification toast
-	ToggleSettings,            // ⌘, — toggle settings modal
+	DownloadCompleted(usize, String, Option<String>, bool), // (filename, saved path, success) — show notification toast
+	DismissNotification,            // user clicked X on notification toast
+	ToggleSettings,                 // ⌘, — toggle settings modal
 	CopyMcpConfig {
 		workspace: String,
 		tunnel: bool,
@@ -1614,7 +1623,7 @@ fn main() {
 						),
 						None => (String::new(), None),
 					};
-					let _ = p6.send_event(AppEvent::DownloadCompleted(filename, saved_path, success));
+					let _ = p6.send_event(AppEvent::DownloadCompleted(tab_id, filename, saved_path, success));
 				});
 			// Per-workspace cookie/localStorage/cache isolation. `None` (the
 			// default workspace) omits the call entirely — WebKit falls back
@@ -1725,6 +1734,10 @@ fn main() {
 	// What is hidden, by tab id, overlay window and pane: taken out of its window
 	// after a while, as WebKit keeps the drawn page of a hidden view.
 	let mut hidden_tabs = agent_tabs::OutOfSight::default();
+	// Files still arriving, by the tab they came from, and the tabs that were
+	// opened for nothing but a file.
+	let mut downloads: HashMap<usize, usize> = HashMap::new();
+	let mut download_only_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
 	let mut closed_overlays = agent_tabs::OutOfSight::default();
 	let mut closed_panes = agent_tabs::OutOfSight::default();
 	let mut out_of_sight_next_at = std::time::Instant::now();
@@ -3489,6 +3502,15 @@ fn main() {
 	let mut meeting_alerted: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
 	// The meeting alert on screen: a click joins it, or opens it.
 	let mut meeting_toast: Option<calendar::CalEvent> = None;
+	/// The one toast is about to show something else: clicking it opens the chat
+	/// `$origin`, or nothing, and no longer what the last toast was about.
+	macro_rules! toast_opens {
+		($origin:expr) => {{
+			notif_origin = $origin;
+			mail_toast = None;
+			meeting_toast = None;
+		}};
+	}
 	// An `.ics` file read for import, waiting for the user to pick a calendar.
 	let mut calendar_import: Option<(String, String)> = None;
 	// Mail invitations shown in the mail page: message id → the `text/calendar`.
@@ -3999,6 +4021,9 @@ fn main() {
                         let _ = wv.load_html(&html);
                         deferred_nav.insert(target, url);
                         restoring_tabs.insert(target);
+                    }
+                    if zoom_level != 1.0 {
+                        let _ = wv.zoom(zoom_level);
                     }
                     TabPresentation::Hidden.apply(&wv);
                     workspace_manager.at_mut(ws_i).webviews.insert(target, wv);
@@ -5593,9 +5618,7 @@ fn main() {
 	macro_rules! toast {
 		($text:expr, $icon:expr, $title:expr) => {{
 			let escaped = webview_utils::escape_js_template(&$text);
-			notif_origin = None;
-			mail_toast = None;
-			meeting_toast = None;
+			toast_opens!(None);
 			if !notification_visible {
 				let _ = notification_wv.set_visible(true);
 				notification_visible = true;
@@ -5984,7 +6007,9 @@ fn main() {
             mem_pressure_next_at = now + std::time::Duration::from_secs(2);
             cached_pressure = hibernation::system_memory_pressure();
             if cached_pressure != hibernation::MemoryPressure::Normal {
-                let driven = driven_tabs.protected(now);
+                let mut driven = driven_tabs.protected(now);
+                // Only the tab's WebView hears that its download ended.
+                driven.extend(downloads.keys());
                 for ws in workspace_manager.list_mut() {
                     let victims = hibernation::pick_victims(
                         ws.tabs.lock().unwrap().tabs(),
@@ -6052,9 +6077,7 @@ fn main() {
         // them) and until the user is back in the app to read it.
         if notification_hint_due && !notification_visible && is_app_active() {
             notification_hint_due = false;
-            notif_origin = None;
-            mail_toast = None;
-            meeting_toast = None;
+            toast_opens!(None);
             let _ = notification_wv.set_visible(true);
             notification_visible = true;
             let _ = notification_wv.evaluate_script(&format!(
@@ -6069,7 +6092,9 @@ fn main() {
         // has to ask us to. Same victim-destruction logic as the reactive path.
         if now >= proactive_hiber_next_at {
             proactive_hiber_next_at = now + std::time::Duration::from_secs(60);
-            let driven = driven_tabs.protected(now);
+            let mut driven = driven_tabs.protected(now);
+                // Only the tab's WebView hears that its download ended.
+                driven.extend(downloads.keys());
             let active_ws = workspace_manager.active_index();
             for (i, ws) in workspace_manager.list_mut().iter_mut().enumerate() {
                 let victims = {
@@ -6110,6 +6135,7 @@ fn main() {
                                     && t.id != visible_tab_id(active_wv_id, pending_swap)
                                     && !t.is_playing_audio
                                     && !media_playing_tabs.contains(&t.id)
+                                    && !downloads.contains_key(&t.id)
                             })
                             .map(|t| (t.id, t.last_active_at))
                             .collect();
@@ -6230,7 +6256,7 @@ fn main() {
                         // The toast surfaces ANY session's chunk — only one toast
                         // visible at a time is fine (it auto-dismisses).
                         if !sidebar_visible || !on_screen {
-                            notif_origin = Some((workspace_manager.at(ws_idx).id.clone(), sid));
+                            toast_opens!(Some((workspace_manager.at(ws_idx).id.clone(), sid)));
                             let _ = address_bar_wv.evaluate_script(
                                 "window.__setBadge && window.__setBadge(true)"
                             );
@@ -6551,7 +6577,7 @@ fn main() {
                                         "window.__appendError && window.__appendError({sid},`{escaped}`)"
                                     ));
                                     if !sidebar_visible || !on_screen {
-                                        notif_origin = Some((workspace_manager.at(ws_idx).id.clone(), sid));
+                                        toast_opens!(Some((workspace_manager.at(ws_idx).id.clone(), sid)));
                                         let _ = address_bar_wv.evaluate_script(
                                             "window.__setBadge && window.__setBadge(true)"
                                         );
@@ -6666,7 +6692,7 @@ fn main() {
                             s.sync_oauth_cards(&sidebar_wv);
                         }
                         if is_new && (!sidebar_visible || !on_screen || ws.acp_active_session_id != sid) {
-                            notif_origin = Some((ws.id.clone(), sid));
+                            toast_opens!(Some((ws.id.clone(), sid)));
                             let _ = address_bar_wv.evaluate_script("window.__setBadge && window.__setBadge(true)");
                             if !notification_visible {
                                 let _ = notification_wv.set_visible(true);
@@ -6706,7 +6732,7 @@ fn main() {
                         // The tool call is blocked until a person answers; say so
                         // when the surface is out of sight.
                         if !sidebar_visible || !on_screen {
-                            notif_origin = Some((workspace_manager.at(ws_idx).id.clone(), sid));
+                            toast_opens!(Some((workspace_manager.at(ws_idx).id.clone(), sid)));
                             let _ = address_bar_wv.evaluate_script("window.__setBadge && window.__setBadge(true)");
                             if !notification_visible {
                                 let _ = notification_wv.set_visible(true);
@@ -6935,28 +6961,17 @@ fn main() {
                 }
                 // AI-4: the tasks go under the meeting's heading in the notes.
                 Some(mail_jobs::Action::MeetingTasks { ws, key, start, heading, day, tasks }) => {
-                    let today = calendar_time::local_date(calendar_time::now());
-                    let entries: Vec<String> = tasks.iter().map(|t| notes::answer_task(t, today)).collect();
-                    let message = if entries.is_empty() {
-                        "No tasks in these notes.".to_string()
-                    } else {
-                        let saved = notes::load(&ws).map_err(|e| e.to_string()).and_then(|text| {
-                            let next = notes::add_to_section(&text, start, &heading, &day, &entries)
-                                .ok_or_else(|| "the meeting's heading is gone".to_string())?;
-                            notes::save(&ws, &next).map_err(|e| e.to_string())
-                        });
-                        match saved {
-                            Ok(()) => {
-                                notes_written!(ws.as_str(), false);
-                                match entries.len() {
-                                    1 => "Added a task to the meeting's notes.".to_string(),
-                                    n => format!("Added {n} tasks to the meeting's notes."),
-                                }
-                            }
-                            Err(e) => format!("Could not update notes: {e}"),
-                        }
+                    let p = proxy.clone();
+                    let add = move || {
+                        let _ = p.send_event(AppEvent::AddMeetingTasks { ws: ws.clone(), key: key.clone(), start, heading: heading.clone(), day: day.clone(), tasks: tasks.clone() });
                     };
-                    let _ = calendar_wv.evaluate_script(&mail_jobs::ai_state(&key, "tasks", false, &message));
+                    // The notes page saves after a pause in typing: what it holds
+                    // goes to the file first, or loading the result would drop it.
+                    if notes_visible {
+                        let _ = notes_wv.evaluate_script_with_callback("window.__notesFlush()", move |_| add());
+                    } else {
+                        add();
+                    }
                 }
                 // AI-4: the follow-up is stored like an agent's draft (mail_create_draft):
                 // it opens here, or waits among another workspace's drafts.
@@ -8513,7 +8528,7 @@ fn main() {
                             // moment a run needs a person was the one moment it was
                             // silent. Same badge + toast the streaming path uses.
                             if !sidebar_visible || ws_idx != workspace_manager.active_index() {
-                                notif_origin = Some((ws_id.clone(), sid));
+                                toast_opens!(Some((ws_id.clone(), sid)));
                                 let _ = address_bar_wv
                                     .evaluate_script("window.__setBadge && window.__setBadge(true)");
                                 if !notification_visible {
@@ -9190,12 +9205,12 @@ fn main() {
                 }
                 let moved = {
                     let tm = workspace_manager.active().tabs.lock().unwrap();
-                    tm.active_tab()
-                        .map(|t| (t.id, t.url.clone(), t.title.clone(), t.block_autoplay))
+                    tm.active_tab().cloned()
                 };
-                let Some((tab_id, url, title, block_autoplay)) = moved else {
+                let Some(moved) = moved else {
                     return;
                 };
+                let tab_id = moved.id;
                 if progress_visible {
                     let _ = progress_wv.evaluate_script("window.__stop && window.__stop()");
                     let _ = progress_wv.set_visible(false);
@@ -9224,6 +9239,8 @@ fn main() {
                 }
                 workspace_manager.active_mut().webviews.remove(&tab_id);
                 media_playing_tabs.remove(&tab_id);
+                downloads.remove(&tab_id);
+                download_only_tabs.remove(&tab_id);
                 pending_tabs.remove(&tab_id);
                 tab_snapshots.remove(&tab_id);
                 deferred_nav.remove(&tab_id);
@@ -9244,8 +9261,8 @@ fn main() {
                     .tabs
                     .lock()
                     .unwrap()
-                    .open_with_title(url.clone(), title, block_autoplay);
-                pending_tabs.insert(new_tab_id, url);
+                    .adopt(&moved);
+                pending_tabs.insert(new_tab_id, moved.url);
                 macos::mru_push(&mut workspace_manager.at_mut(target_i).mru, new_tab_id);
 
                 // Show a successor here, or seed a fresh tab when that really
@@ -9288,7 +9305,7 @@ fn main() {
                 let msg = format!("Moved to {}", workspace_manager.at(target_i).name);
                 let escaped = webview_utils::escape_js_template(&msg);
                 let icon = "\u{1F4E6}";
-                notif_origin = None;
+                toast_opens!(None);
                 if !notification_visible {
                     let _ = notification_wv.set_visible(true);
                     notification_visible = true;
@@ -10113,6 +10130,8 @@ fn main() {
                     }
                     workspace_manager.active_mut().webviews.remove(&id);
                     media_playing_tabs.remove(&id);  // Clean up stale media state
+                    downloads.remove(&id);
+                    download_only_tabs.remove(&id);
                     pending_tabs.remove(&id);  // Also remove if it was pending lazy load
                     tab_snapshots.remove(&id);
                     deferred_nav.remove(&id);
@@ -10139,7 +10158,10 @@ fn main() {
                         let successor = if selected_survives {
                             Some(selected_id)
                         } else {
-                            workspace_manager.active().mru.first().copied()
+                            // Tabs opened in the background are not in the MRU list
+                            // until they are shown.
+                            let ws = workspace_manager.active();
+                            ws.mru.first().copied().or_else(|| ws.tabs.lock().unwrap().tabs().first().map(|t| t.id))
                         };
                         match successor {
                             Some(next) => {
@@ -10156,10 +10178,12 @@ fn main() {
                                     }
                                 }
                             }
-                            None => *control_flow = ControlFlow::Exit,
+                            None => {
+                                let _ = proxy.send_event(AppEvent::Quit);
+                            }
                         }
                     } else if workspace_manager.active().tabs.lock().unwrap().tabs().is_empty() {
-                        *control_flow = ControlFlow::Exit;
+                        let _ = proxy.send_event(AppEvent::Quit);
                     }
                     // Closing a tab changes no URL and no title, so nothing else
                     // schedules a flush — without this the tab comes back after a
@@ -13156,9 +13180,24 @@ fn main() {
                         ..Default::default()
                     }));
                 }
+                *downloads.entry(tab_id).or_insert(0) += 1;
+                // A link that opens a new tab and turns out to be a file has no
+                // page to show: stay on the page it was on. The tab goes once the
+                // file is saved, as its WebView is what hears about that.
+                if let Some((old, _)) = pending_swap.filter(|&(_, new)| new == tab_id) {
+                    download_only_tabs.insert(tab_id);
+                    let url = {
+                        let mut tm = workspace_manager.active().tabs.lock().unwrap();
+                        tm.switch(old);
+                        tm.active_tab().map(|t| t.url.clone()).unwrap_or_default()
+                    };
+                    workspace_manager.active_mut().mru.retain(|&id| id != tab_id);
+                    commit_tab_visibility!(old);
+                    update_address_bar_url!(url);
+                }
                 let msg = format!("Downloading: {filename}…");
                 let escaped = webview_utils::escape_js_template(&msg);
-                notif_origin = None;
+                toast_opens!(None);
                 if !notification_visible {
                     let _ = notification_wv.set_visible(true);
                     notification_visible = true;
@@ -13168,16 +13207,50 @@ fn main() {
                 ));
             }
 
+            Event::UserEvent(AppEvent::AddMeetingTasks { ws, key, start, heading, day, tasks }) => {
+                let today = calendar_time::local_date(calendar_time::now());
+                let entries: Vec<String> = tasks.iter().map(|t| notes::answer_task(t, today)).collect();
+                let message = if entries.is_empty() {
+                    "No tasks in these notes.".to_string()
+                } else {
+                    let saved = notes::load(&ws).map_err(|e| e.to_string()).and_then(|text| {
+                        let next = notes::add_to_section(&text, start, &heading, &day, &entries)
+                            .ok_or_else(|| "the meeting's heading is gone".to_string())?;
+                        notes::save(&ws, &next).map_err(|e| e.to_string())
+                    });
+                    match saved {
+                        Ok(()) => {
+                            notes_written!(ws.as_str(), false);
+                            match entries.len() {
+                                1 => "Added a task to the meeting's notes.".to_string(),
+                                n => format!("Added {n} tasks to the meeting's notes."),
+                            }
+                        }
+                        Err(e) => format!("Could not update notes: {e}"),
+                    }
+                };
+                let _ = calendar_wv.evaluate_script(&mail_jobs::ai_state(&key, "tasks", false, &message));
+            }
+
             // ── Download completed — show notification toast ─────────────────
-            Event::UserEvent(AppEvent::DownloadCompleted(filename, saved_path, success)) => {
+            Event::UserEvent(AppEvent::DownloadCompleted(tab_id, filename, saved_path, success)) => {
                 let (msg, icon) = if success {
                     (format!("Downloaded: {filename}"), "\u{2705}")
                 } else {
                     (format!("Download failed: {filename}"), "\u{274C}")
                 };
                 tracing::debug!(%msg, "Download completed");
+                if let Some(left) = downloads.get_mut(&tab_id) {
+                    *left -= 1;
+                    if *left == 0 {
+                        downloads.remove(&tab_id);
+                        if download_only_tabs.remove(&tab_id) && tab_id != active_wv_id {
+                            let _ = proxy.send_event(AppEvent::CloseTab(tab_id));
+                        }
+                    }
+                }
                 let escaped = webview_utils::escape_js_template(&msg);
-                notif_origin = None;
+                toast_opens!(None);
                 if !notification_visible {
                     let _ = notification_wv.set_visible(true);
                     notification_visible = true;
@@ -13706,19 +13779,19 @@ fn main() {
             // ── Zoom in / out (⌘= / ⌘-) ────────────────────────────────────
             Event::UserEvent(AppEvent::ZoomIn) => {
                 zoom_level = (zoom_level + 0.1).min(3.0);
-                for wv in workspace_manager.active().webviews.values() {
+                for wv in workspace_manager.list().iter().flat_map(|ws| ws.webviews.values()) {
                     let _ = wv.zoom(zoom_level);
                 }
             }
             Event::UserEvent(AppEvent::ZoomOut) => {
                 zoom_level = (zoom_level - 0.1).max(0.5);
-                for wv in workspace_manager.active().webviews.values() {
+                for wv in workspace_manager.list().iter().flat_map(|ws| ws.webviews.values()) {
                     let _ = wv.zoom(zoom_level);
                 }
             }
             Event::UserEvent(AppEvent::ZoomReset) => {
                 zoom_level = 1.0;
-                for wv in workspace_manager.active().webviews.values() {
+                for wv in workspace_manager.list().iter().flat_map(|ws| ws.webviews.values()) {
                     let _ = wv.zoom(zoom_level);
                 }
             }

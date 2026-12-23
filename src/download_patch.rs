@@ -47,7 +47,7 @@ pub fn install_menu_download(webview: usize, tab_id: usize, proxy: tao::event_lo
 			.map(|n| n.to_string_lossy().into_owned())
 			.unwrap_or_default();
 		let event = if finished.as_bool() {
-			crate::AppEvent::DownloadCompleted(name, path, success.as_bool())
+			crate::AppEvent::DownloadCompleted(tab_id, name, path, success.as_bool())
 		} else {
 			crate::tab_nav::note_download(tab_id, &name);
 			crate::AppEvent::DownloadStarted(tab_id, name)

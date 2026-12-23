@@ -223,14 +223,26 @@ impl WorkspaceManager {
 			tabs.open(self.home_page.clone());
 		}
 		self.workspaces.push(ws);
-		self.active_index = self.workspaces.len() - 1;
+		self.activate(self.workspaces.len() - 1);
 		self.active()
+	}
+
+	/// The tab on screen in the workspace being left was viewed until now, so
+	/// hibernation does not take it for one idle since it was opened.
+	fn activate(&mut self, index: usize) {
+		{
+			let mut tabs = self.active().tabs.lock().unwrap();
+			if let Some(id) = tabs.active_id() {
+				tabs.touch(id);
+			}
+		}
+		self.active_index = index;
 	}
 
 	pub fn switch(&mut self, id: &str) -> bool {
 		match self.workspaces.iter().position(|w| w.id == id) {
 			Some(idx) => {
-				self.active_index = idx;
+				self.activate(idx);
 				true
 			}
 			None => false,
@@ -371,6 +383,19 @@ mod tests {
 		manager.active_mut().pane = Some((PaneTab::Notes, false));
 		assert!(manager.switch("a"));
 		assert_eq!(manager.active().pane, None);
+	}
+
+	#[test]
+	fn leaving_a_workspace_counts_as_viewing_its_tab_until_then() {
+		let viewed = |ws: &Workspace| ws.tabs.lock().unwrap().active_tab().map(|t| t.last_active_at);
+		let mut manager = WorkspaceManager::new_default(10, "https://home.example".into());
+		// Nothing open yet: nothing to mark.
+		manager.create("Second".into(), "#fff".into());
+		assert_eq!(viewed(&manager.list()[0]), None);
+		let opened = viewed(manager.active());
+		std::thread::sleep(std::time::Duration::from_millis(2));
+		assert!(manager.switch(DEFAULT_WORKSPACE_ID));
+		assert!(viewed(&manager.list()[1]) > opened);
 	}
 
 	#[test]
