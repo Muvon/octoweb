@@ -2,7 +2,8 @@
 //!
 //! - Already has a scheme → pass through (an app scheme followed by spaces is a
 //!   search: `site:example.com rust` uses a search operator, it names no app)
-//! - Looks like localhost → prepend `http://` (local dev servers rarely speak TLS)
+//! - Looks like localhost or a local network IP → prepend `http://` (dev
+//!   servers and routers rarely speak TLS)
 //! - Looks like an IP / domain → prepend `https://`
 //! - Otherwise → search using the configured engine
 
@@ -23,7 +24,11 @@ pub fn resolve_url(input: &str, search_engine: &str) -> String {
 		if looks_like_localhost(s) {
 			return format!("http://{s}");
 		}
-		if looks_like_ipv4(s) || looks_like_domain(s) {
+		if let Some(ip) = ipv4_host(s) {
+			let local = ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified();
+			return format!("{}://{s}", if local { "http" } else { "https" });
+		}
+		if looks_like_domain(s) {
 			return format!("https://{s}");
 		}
 	}
@@ -92,14 +97,8 @@ fn looks_like_localhost(input: &str) -> bool {
 		.unwrap_or(false)
 }
 
-fn looks_like_ipv4(input: &str) -> bool {
-	let host = host_part(input);
-	let ip = host.split(':').next().unwrap_or(host);
-	let parts: Vec<&str> = ip.split('.').collect();
-	if parts.len() != 4 {
-		return false;
-	}
-	parts.iter().all(|p| p.parse::<u8>().is_ok())
+fn ipv4_host(input: &str) -> Option<std::net::Ipv4Addr> {
+	host_part(input).split(':').next()?.parse().ok()
 }
 
 fn looks_like_domain(input: &str) -> bool {
@@ -111,6 +110,13 @@ fn looks_like_domain(input: &str) -> bool {
 
 	let labels: Vec<&str> = domain.split('.').collect();
 	if labels.iter().any(|label| label.is_empty()) {
+		return false;
+	}
+	// No top-level domain is all digits: `3.14` and `2.0.1` are searches.
+	if labels
+		.last()
+		.is_some_and(|tld| tld.chars().all(|c| c.is_ascii_digit()))
+	{
 		return false;
 	}
 
@@ -215,7 +221,7 @@ mod tests {
 			resolve_url("example.com:8080/x?y#z", SEARCH),
 			"https://example.com:8080/x?y#z"
 		);
-		assert_eq!(resolve_url("192.168.1.1:8080", SEARCH), "https://192.168.1.1:8080");
+		assert_eq!(resolve_url("8.8.8.8:8080", SEARCH), "https://8.8.8.8:8080");
 	}
 
 	#[test]
@@ -223,6 +229,22 @@ mod tests {
 		assert_eq!(resolve_url("localhost", SEARCH), "http://localhost");
 		assert_eq!(resolve_url("localhost:3000", SEARCH), "http://localhost:3000");
 		assert_eq!(resolve_url("example.com", SEARCH), "https://example.com");
+	}
+
+	#[test]
+	fn local_network_addresses_get_plain_http() {
+		for host in ["127.0.0.1:3000", "192.168.1.1", "10.0.0.2/admin", "172.16.0.1", "0.0.0.0:8000"] {
+			assert_eq!(resolve_url(host, SEARCH), format!("http://{host}"));
+		}
+		assert_eq!(resolve_url("172.32.0.1", SEARCH), "https://172.32.0.1", "not a private range");
+	}
+
+	#[test]
+	fn numbers_with_dots_are_searches() {
+		for number in ["3.14", "2.0.1", "1.2.3.4.5", "192.168.1.256"] {
+			assert_eq!(resolve_url(number, SEARCH), format!("https://search.test/?q={number}"));
+		}
+		assert_eq!(resolve_url("163.com", SEARCH), "https://163.com");
 	}
 
 	#[test]
