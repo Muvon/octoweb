@@ -14,15 +14,18 @@
 //! `browser_handle_dialog` arms [`arm_dialogs`]: the next N dialogs are
 //! answered directly (no popup). `browser_upload_file` arms [`arm_upload`]:
 //! the next file chooser is answered with the given paths instead of showing
-//! an NSOpenPanel. Both are process-global one-shots, which is correct for
-//! the single-agent automation flow (arm → click → dialog fires).
+//! an NSOpenPanel. An armed answer is used once, and only by a page an agent
+//! acted on within the last [`ARMED_FOR`]: one left over from a click that
+//! opened nothing must not answer a dialog the user brings up later.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, sel};
+use objc2_foundation::NSString;
 
 /// Dialog type surfaced to the main event loop.
 #[derive(Debug, Clone)]
@@ -57,6 +60,27 @@ struct DialogPolicy {
 static POLICY: Mutex<Option<DialogPolicy>> = Mutex::new(None);
 static UPLOAD: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
+/// How long after an agent's last command a tab's dialogs count as the agent's.
+const ARMED_FOR: Duration = Duration::from_secs(60);
+
+/// Tabs agents acted on lately, with when.
+static AGENT_TABS: Mutex<Vec<(usize, Instant)>> = Mutex::new(Vec::new());
+
+/// Note that an agent just sent a command to this tab.
+pub fn agent_acted(tab_id: usize) {
+	let mut tabs = AGENT_TABS.lock().unwrap();
+	tabs.retain(|(id, at)| *id != tab_id && at.elapsed() < ARMED_FOR);
+	tabs.push((tab_id, Instant::now()));
+}
+
+fn is_agents_page(webview: usize) -> bool {
+	let Some(tab_id) = registry().lock().unwrap().get(&webview).map(|(id, _)| *id) else {
+		return false;
+	};
+	let tabs = AGENT_TABS.lock().unwrap();
+	tabs.iter().any(|(id, at)| *id == tab_id && at.elapsed() < ARMED_FOR)
+}
+
 /// Original wry IMP for runOpenPanelWithParameters:, called when no upload
 /// is armed (shows the real NSOpenPanel to the user).
 static ORIG_OPEN_PANEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -73,8 +97,11 @@ pub fn arm_dialogs(accept: bool, prompt_text: Option<String>, count: u32) {
 	});
 }
 
-/// Consume one armed dialog answer, if any.
-fn take_policy() -> Option<DialogPolicy> {
+/// Consume one armed dialog answer, if there is one for this page.
+fn take_policy(webview: usize) -> Option<DialogPolicy> {
+	if !is_agents_page(webview) {
+		return None;
+	}
 	let mut guard = POLICY.lock().unwrap();
 	let policy = guard.as_mut()?;
 	let out = policy.clone();
@@ -90,7 +117,10 @@ pub fn arm_upload(paths: Vec<String>) {
 	*UPLOAD.lock().unwrap() = Some(paths);
 }
 
-fn take_upload() -> Option<Vec<String>> {
+fn take_upload(webview: usize) -> Option<Vec<String>> {
+	if !is_agents_page(webview) {
+		return None;
+	}
 	UPLOAD.lock().unwrap().take()
 }
 
@@ -214,7 +244,7 @@ extern "C-unwind" fn handle_open_panel(
 	frame: *mut AnyObject,
 	completion_handler: *mut AnyObject,
 ) {
-	if let Some(paths) = take_upload() {
+	if let Some(paths) = take_upload(webview as usize) {
 		tracing::info!(count = paths.len(), "Answering file chooser with armed upload paths");
 		unsafe {
 			let arr: *mut AnyObject = msg_send![objc2::class!(NSMutableArray), array];
@@ -266,6 +296,33 @@ fn nsstring_to_string(ns: *mut AnyObject) -> String {
 	}
 }
 
+/// A native alert for a page's dialog. The site is the title and its text the
+/// message, so a page cannot pass its words off as the browser's.
+unsafe fn page_alert(
+	mtm: objc2::MainThreadMarker,
+	frame: *mut AnyObject,
+	message: *mut AnyObject,
+) -> objc2::rc::Retained<objc2_app_kit::NSAlert> {
+	let host = if frame.is_null() {
+		String::new()
+	} else {
+		let origin: *mut AnyObject = msg_send![frame, securityOrigin];
+		let host: *mut AnyObject = msg_send![origin, host];
+		nsstring_to_string(host)
+	};
+	let title = if host.is_empty() {
+		"This page says".to_string()
+	} else {
+		format!("{host} says")
+	};
+	let alert = objc2_app_kit::NSAlert::new(mtm);
+	alert.setMessageText(&NSString::from_str(&title));
+	if !message.is_null() {
+		alert.setInformativeText(&*(message as *const NSString));
+	}
+	alert
+}
+
 /// Notify the registered callback (best-effort, no panic on poison).
 fn notify(webview: *mut AnyObject, dialog_type: DialogType, message: String) {
 	let ptr = webview as usize;
@@ -285,13 +342,13 @@ extern "C-unwind" fn handle_alert(
 	_sel: Sel,
 	webview: *mut AnyObject,
 	message: *mut AnyObject,
-	_frame: *mut AnyObject,
+	frame: *mut AnyObject,
 	completion_handler: *mut AnyObject,
 ) {
 	let msg = nsstring_to_string(message);
 	tracing::debug!(ptr = webview as usize, %msg, "JS alert dialog");
 	// MCP-armed: acknowledge without showing a popup.
-	if take_policy().is_some() {
+	if take_policy(webview as usize).is_some() {
 		unsafe {
 			let block = completion_handler as *const block2::Block<dyn Fn()>;
 			(*block).call(());
@@ -303,9 +360,7 @@ extern "C-unwind" fn handle_alert(
 		// Show native dialog (synchronous — its own run loop spin satisfies
 		// CompletionHandlerCallChecker before we call the block).
 		let mtm = objc2::MainThreadMarker::new_unchecked();
-		let alert = objc2_app_kit::NSAlert::new(mtm);
-		alert.setMessageText(&*(message as *const objc2_foundation::NSString));
-		alert.runModal();
+		page_alert(mtm, frame, message).runModal();
 
 		let block = completion_handler as *const block2::Block<dyn Fn()>;
 		(*block).call(());
@@ -318,19 +373,18 @@ extern "C-unwind" fn handle_confirm(
 	_sel: Sel,
 	webview: *mut AnyObject,
 	message: *mut AnyObject,
-	_frame: *mut AnyObject,
+	frame: *mut AnyObject,
 	completion_handler: *mut AnyObject,
 ) {
 	let msg = nsstring_to_string(message);
 	tracing::debug!(ptr = webview as usize, %msg, "JS confirm dialog");
-	let accepted = if let Some(policy) = take_policy() {
+	let accepted = if let Some(policy) = take_policy(webview as usize) {
 		// MCP-armed: answer without showing a popup.
 		policy.accept
 	} else {
 		unsafe {
 			let mtm = objc2::MainThreadMarker::new_unchecked();
-			let alert = objc2_app_kit::NSAlert::new(mtm);
-			alert.setMessageText(&*(message as *const objc2_foundation::NSString));
+			let alert = page_alert(mtm, frame, message);
 			alert.addButtonWithTitle(objc2_foundation::ns_string!("OK"));
 			alert.addButtonWithTitle(objc2_foundation::ns_string!("Cancel"));
 			alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
@@ -353,13 +407,13 @@ extern "C-unwind" fn handle_prompt(
 	webview: *mut AnyObject,
 	prompt: *mut AnyObject,
 	default_text: *mut AnyObject,
-	_frame: *mut AnyObject,
+	page_frame: *mut AnyObject,
 	completion_handler: *mut AnyObject,
 ) {
 	let msg = nsstring_to_string(prompt);
 	let default = nsstring_to_string(default_text);
 	tracing::debug!(ptr = webview as usize, %msg, %default, "JS prompt dialog");
-	let result: Option<String> = if let Some(policy) = take_policy() {
+	let result: Option<String> = if let Some(policy) = take_policy(webview as usize) {
 		// MCP-armed: answer without showing a popup. Accept uses the armed
 		// text (falling back to the page's default), dismiss returns nil.
 		if policy.accept {
@@ -372,8 +426,7 @@ extern "C-unwind" fn handle_prompt(
 			use objc2_app_kit::NSTextField;
 			use objc2_foundation::{NSPoint, NSRect, NSSize};
 			let mtm = objc2::MainThreadMarker::new_unchecked();
-			let alert = objc2_app_kit::NSAlert::new(mtm);
-			alert.setMessageText(&*(prompt as *const objc2_foundation::NSString));
+			let alert = page_alert(mtm, page_frame, prompt);
 			alert.addButtonWithTitle(objc2_foundation::ns_string!("OK"));
 			alert.addButtonWithTitle(objc2_foundation::ns_string!("Cancel"));
 
@@ -387,9 +440,11 @@ extern "C-unwind" fn handle_prompt(
 			};
 			let field = NSTextField::initWithFrame(mtm.alloc::<NSTextField>(), frame);
 			if !default_text.is_null() {
-				field.setStringValue(&*(default_text as *const objc2_foundation::NSString));
+				field.setStringValue(&*(default_text as *const NSString));
 			}
 			alert.setAccessoryView(Some(&field));
+			// Ready to type into, as in Safari.
+			alert.window().setInitialFirstResponder(Some(&field));
 
 			if alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn {
 				Some(field.stringValue().to_string())
@@ -402,14 +457,34 @@ extern "C-unwind" fn handle_prompt(
 		let block = completion_handler as *const block2::Block<dyn Fn(*mut AnyObject)>;
 		match result {
 			Some(text) => {
-				let ns: *mut AnyObject = msg_send![
-					objc2::class!(NSString),
-					stringWithUTF8String: text.as_ptr() as *const i8
-				];
-				(*block).call((ns,));
+				let ns = NSString::from_str(&text);
+				(*block).call((objc2::rc::Retained::as_ptr(&ns) as *mut AnyObject,));
 			}
 			None => (*block).call((std::ptr::null_mut(),)),
 		}
 	}
 	notify(webview, DialogType::Prompt, msg);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// One test: the armed answers are process-wide.
+	#[test]
+	fn armed_answers_go_only_to_a_page_an_agent_is_working_in() {
+		let (user_page, agent_page) = (0xA1, 0xA2);
+		register(user_page, 9_000_001, |_| {});
+		register(agent_page, 9_000_002, |_| {});
+		arm_upload(vec!["/tmp/report.pdf".into()]);
+		arm_dialogs(true, None, 1);
+		assert!(take_upload(agent_page).is_none(), "no agent acted there yet");
+		agent_acted(9_000_002);
+		assert!(take_upload(user_page).is_none() && take_policy(user_page).is_none());
+		assert_eq!(take_upload(agent_page).unwrap(), ["/tmp/report.pdf"]);
+		assert!(take_policy(agent_page).unwrap().accept);
+		assert!(take_upload(agent_page).is_none() && take_policy(agent_page).is_none(), "used once");
+		unregister(user_page);
+		unregister(agent_page);
+	}
 }

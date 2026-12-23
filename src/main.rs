@@ -6615,13 +6615,16 @@ fn main() {
                     }
                     agent::AgentEvent::Account { signed_in, usage } => {
                         let json_str = usage.to_string();
-                        if let Some(s) = workspace_manager.at_mut(ws_idx).acp_sessions.iter_mut().find(|s| s.id == sid) {
-                            s.account_json = Some(json_str.clone());
+                        // Every session is asked once a minute; the sidebar only
+                        // needs to hear of a change.
+                        let changed = workspace_manager.at_mut(ws_idx).acp_sessions.iter_mut().find(|s| s.id == sid)
+                            .is_none_or(|s| s.account_json.replace(json_str.clone()).as_ref() != Some(&json_str));
+                        if changed || login_pollers.contains_key(&sid) {
+                            let escaped = webview_utils::escape_js_template(&json_str);
+                            let _ = sidebar_wv.evaluate_script(&format!(
+                                "window.__setAccount && window.__setAccount({sid},`{escaped}`)"
+                            ));
                         }
-                        let escaped = webview_utils::escape_js_template(&json_str);
-                        let _ = sidebar_wv.evaluate_script(&format!(
-                            "window.__setAccount && window.__setAccount({sid},`{escaped}`)"
-                        ));
                         // A login flow was in flight and just succeeded: stop the
                         // poller. The server applies the new octohub key to its
                         // own process on login, so every session already uses it.
@@ -7069,6 +7072,7 @@ fn main() {
                 // overlays the page animates away would otherwise never leave.
                 if let Some(id) = page_tab {
                     driven_tabs.touch(id, std::time::Instant::now());
+                    dialog_patch::agent_acted(id);
                     if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
                         // Mid-swap the old tab is still the page on screen.
                         if id == active_wv_id || id == visible_tab_id(active_wv_id, pending_swap) {
@@ -7170,6 +7174,7 @@ fn main() {
                                 // Load it awake, so the page renders the way it would
                                 // for a user and the readiness probe sees that.
                                 driven_tabs.touch(new_id, std::time::Instant::now());
+                                dialog_patch::agent_acted(new_id);
                                 if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&new_id) {
                                     park_tab!(wv);
                                 }
