@@ -1320,12 +1320,15 @@ pub fn html() -> String {
 
   urlInput.addEventListener('keydown', function(e) {
     if (e.key === 'Enter') {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
+      // The untouched address reloads: a longer page of the same site is only
+      // a prefix match, not what Enter asks for.
+      var edited = urlInput.value !== (currentUrl || '');
       if (filtered.length && activeIdx >= 0 && activeIdx < filtered.length
           && filtered[activeIdx].url
           && urlInput.value.trim() !== ''
-          && (explicitSelection || filtered[activeIdx].score >= 60)) {
+          && (explicitSelection || (edited && filtered[activeIdx].score >= 60))) {
         submit(filtered[activeIdx].url);
       } else {
         submit();
@@ -1686,8 +1689,12 @@ pub fn html() -> String {
   function renderPermPop() {
     if (!permOpen || !permState) return;
     if (permMode === 'prompt' && !permState.prompt) permMode = 'manage';
+    // Each state change rebuilds the popover: keep the keyboard on its button.
+    var focused = Array.prototype.indexOf.call(permPop.querySelectorAll('button'), document.activeElement);
     permPop.replaceChildren();
     if (permMode === 'prompt') renderPermPrompt(); else renderPermManage();
+    var buttons = permPop.querySelectorAll('button');
+    if (focused >= 0 && buttons.length) buttons[Math.min(focused, buttons.length - 1)].focus();
     positionPermPop();
     var r = permPop.getBoundingClientRect();
     sendPermHeight(Math.ceil(r.bottom + 14) - 32);

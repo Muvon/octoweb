@@ -41,7 +41,7 @@ pub fn html(slots_json: &str, later_json: &str) -> String {
     <span><kbd class="kbd">⌘⇧1</kbd>–<kbd class="kbd">⌘⇧0</kbd> save current page</span>
   </p>
   <section class="later" id="later" hidden>
-    <h2 class="later-title">Later <span id="later-count"></span> <span class="later-hint"><kbd class="kbd">⌘⇧L</kbd> saves the current page</span></h2>
+    <h2 class="later-title">Later <span id="later-count"></span> <span class="later-hint"><kbd class="kbd" id="later-shortcut"></kbd> saves the current page</span></h2>
     <div id="later-list"></div>
   </section>
 </main>
@@ -215,10 +215,12 @@ pub fn html(slots_json: &str, later_json: &str) -> String {
 
   window.__setShortcuts = function(data) {{
     const actions = data && Array.isArray(data.actions) ? data.actions : [];
-    const action = actions.find(function(item) {{ return item.id === 'command_palette'; }});
-    document.getElementById('palette-shortcut').textContent = action && Array.isArray(action.keys)
-      ? action.keys.join('')
-      : '';
+    [['palette-shortcut', 'command_palette'], ['later-shortcut', 'save_later']].forEach(function(pair) {{
+      const action = actions.find(function(item) {{ return item.id === pair[1]; }});
+      document.getElementById(pair[0]).textContent = action && Array.isArray(action.keys)
+        ? action.keys.join('')
+        : '';
+    }});
   }};
 
   document.addEventListener('visibilitychange', function() {{

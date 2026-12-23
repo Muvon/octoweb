@@ -476,7 +476,7 @@ pub fn html() -> String {
       </button>
     </div>
 
-    <div class="tabs">
+    <div class="tabs" role="tablist" aria-label="Settings">
       <button class="tab active" data-pane="tab-general">General</button>
       <button class="tab" data-pane="tab-keybindings">Keyboard shortcuts</button>
       <button class="tab" data-pane="tab-mcp">MCP</button>
@@ -1976,8 +1976,38 @@ pub fn html() -> String {
   };
   function renderMailKeepFocus() {
     var active = document.activeElement;
-    if (active && mailList.contains(active) && active.tagName !== 'BUTTON') return;
+    if (active && mailList.contains(active) && active.tagName !== 'BUTTON') {
+      mailAccounts.forEach(function(_, i) { refreshMailCard(i); });
+      return;
+    }
     renderMail();
+  }
+  // What an edit or a check changes in a card besides the field itself, updated
+  // in place: a full render would destroy the field focus is moving to, and the
+  // button being clicked.
+  function refreshMailCard(i) {
+    var a = mailAccounts[i], st = mailState(a);
+    var card = mailList.querySelector('[data-mail-i="' + i + '"]');
+    if (!card) return;
+    card.querySelector('.proxy-head .proxy-dot').style.background = a.color || MAIL_COLORS[i % MAIL_COLORS.length];
+    card.querySelector('.proxy-name').textContent = a.address || 'New account';
+    card.querySelector('.proxy-sub').textContent = PROVIDERS[a.provider] + ' · ' + st.text;
+    var status = card.querySelector('.proxy-status');
+    if (!status) return;
+    status.querySelector('.proxy-dot').className = 'proxy-dot ' + st.state;
+    status.querySelector('.proxy-status-text').textContent = st.text;
+    refreshAliasState(card, a, i);
+  }
+  // For edits that add or remove rows. After the event, so that focus has
+  // reached the next field; what was typed there meanwhile is kept.
+  function renderMailAfterEdit() {
+    setTimeout(function() {
+      var active = document.activeElement;
+      var id = active && mailList.contains(active) ? active.id : '';
+      var typed = active && active.value;
+      renderMail(id && '#' + id);
+      if (id && document.activeElement.id === id && document.activeElement.value !== typed) document.activeElement.value = typed;
+    }, 0);
   }
   function checkMail(a) {
     var k = mailHex(a);
@@ -2090,6 +2120,8 @@ pub fn html() -> String {
     if (!el.dataset.mail) return;
     var field = el.dataset.mail;
     var value = field === 'signature' ? el.value : el.value.trim();
+    var shape = function() { return [a.provider, a.auth, a.has_password, a.has_client_secret].join(); };
+    var before = shape();
     if (field === 'password') {
       if (!el.value) return;
       a.password = el.value;
@@ -2114,7 +2146,7 @@ pub fn html() -> String {
     saveMail();
     // A new password or address is worth checking at once (ACC-2).
     if ((field === 'password' || field === 'address') && a.auth !== 'oauth' && a.has_password && a.address.indexOf('@') > 0) checkMail(a);
-    renderMail();
+    if (shape() === before) refreshMailCard(i); else renderMailAfterEdit();
   });
 
   document.getElementById('mail-add').addEventListener('click', function() {
@@ -2141,13 +2173,30 @@ pub fn html() -> String {
 
   // ── Tabs ──────────────────────────────────────────────────────────────────
   function showTab(pane) {
-    document.querySelectorAll('.tab').forEach(function(x) { x.classList.toggle('active', x.dataset.pane === pane); });
+    document.querySelectorAll('.tab').forEach(function(x) {
+      var on = x.dataset.pane === pane;
+      x.classList.toggle('active', on);
+      x.setAttribute('aria-selected', String(on));
+      x.tabIndex = on ? 0 : -1;
+    });
     document.querySelectorAll('.tab-pane').forEach(function(x) { x.classList.toggle('active', x.id === pane); });
     cancelRecord();
   }
-  document.querySelectorAll('.tab').forEach(function(t) {
+  document.querySelectorAll('.tab').forEach(function(t, n, tabs) {
+    t.setAttribute('role', 'tab');
+    t.setAttribute('aria-controls', t.dataset.pane);
     t.addEventListener('click', function() { showTab(t.dataset.pane); });
+    t.addEventListener('keydown', function(e) {
+      var step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+      if (!step || e.metaKey || e.ctrlKey || e.altKey) return;
+      e.preventDefault();
+      var next = tabs[(n + step + tabs.length) % tabs.length];
+      showTab(next.dataset.pane);
+      next.focus();
+    });
   });
+  document.querySelectorAll('.tab-pane').forEach(function(p) { p.setAttribute('role', 'tabpanel'); });
+  showTab('tab-general');
   window.__showTab = showTab;
 
   // ── Keybindings ───────────────────────────────────────────────────────

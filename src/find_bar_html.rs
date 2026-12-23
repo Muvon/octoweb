@@ -162,6 +162,7 @@ pub fn html() -> String {
 
 
   input.addEventListener('keydown', function(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       ipc({ type: 'find_close' });

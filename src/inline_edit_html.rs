@@ -255,11 +255,11 @@ pub fn html() -> String {
 
   // ── Keyboard handler (non-history keys) ─────────────────────────────────
   input.addEventListener('keydown', function(e) {
+    // An input method takes Enter and Escape for its own candidates (229: Safari
+    // ends the composition before the Enter that confirmed it).
+    if (e.isComposing || e.keyCode === 229) return;
     if (_ph.isInSearchMode()) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      ipc({ type: 'inline_edit_close' });
-    } else if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === 'j' || e.key === 'J' || e.code === 'KeyJ')) {
+    if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === 'j' || e.key === 'J' || e.code === 'KeyJ')) {
       // Ctrl+J → newline (mirrors Shift+Enter via the same WKWebView path)
       e.preventDefault();
       document.execCommand('insertText', false, '\n');
@@ -270,6 +270,15 @@ pub fn html() -> String {
       e.preventDefault();
       submit();
     }
+  });
+
+  // On the document, not the input: that is disabled while the AI works, which
+  // is when Escape cancels.
+  document.addEventListener('keydown', function(e) {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (_ph.isInSearchMode()) return;
+    e.preventDefault();
+    ipc({ type: 'inline_edit_close' });
   });
 
   applyBtn.addEventListener('click', submit);

@@ -344,6 +344,11 @@ pub fn html() -> String {
   // Uses userQuery (what user typed) not queryEl.value (which may be autofilled URL).
   window.__refreshItems = function(data) {
     items = Array.isArray(data) ? data : [];
+    // Page text results come from the host: ask again.
+    if (userQuery.startsWith('/')) {
+      render(userQuery);
+      return;
+    }
     const q = userQuery.trim().toLowerCase();
     if (!q) {
       // Empty query: same sort logic as render()
@@ -401,7 +406,7 @@ pub fn html() -> String {
       e.preventDefault();
       move(-1);
     } else if (e.key === 'Enter') {
-      if (e.isComposing) return;
+      if (e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       if (e.metaKey && e.shiftKey) {
         // ⌘⇧Enter → open the selection in an isolated (incognito) tab
@@ -431,7 +436,7 @@ pub fn html() -> String {
       var idx = e.key === '0' ? 10 : parseInt(e.key, 10);
       if (idx < filtered.length) {
         var target = filtered[idx];
-        if (target.kind === 'tab' || target.kind === 'history') {
+        if (target.kind === 'tab' || target.kind === 'history' || target.kind === 'later') {
           sel = idx;
           confirmSelection();
         }
@@ -836,8 +841,11 @@ pub fn html() -> String {
       : item.kind === 'later'
       ? 'data-later-url="' + esc(item.url) + '"'
       : 'data-history-url="' + esc(item.url) + '"';
+    const closeLabel = item.kind === 'tab' ? 'Close tab'
+      : item.kind === 'later' ? 'Remove from Later'
+      : 'Remove from history';
     const closeHtml = canClose
-      ? '<button class="close-btn" ' + closeAttr + ' title="Close tab" aria-label="Close tab">×</button>'
+      ? '<button class="close-btn" ' + closeAttr + ' title="' + closeLabel + '" aria-label="' + closeLabel + '">×</button>'
       : '';
 
     return '<div class="item' + selected + '" id="result-' + idx + '" role="option" aria-selected="' + (idx === sel ? 'true' : 'false') + '" data-idx="' + idx + '">' +
