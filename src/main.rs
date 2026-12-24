@@ -164,6 +164,7 @@ enum AppEvent {
 	AcpSessionRename(u64, String),    // (session_id, title) — rename session
 	SidebarReady,                     // sidebar JS finished initializing — push restore
 	SidebarReFocus,                   // sidebar window became key — restore textarea focus
+	BrowserWindowCovered(bool),       // other windows hide the browser window entirely, or no longer do
 	AskAI(String),                    // overlay Ask AI row — open sidebar + send prompt
 	AskSelectionRequest,              // ⌘⇧K — capture the page selection for the sidebar
 	SelectionCaptured(usize, String, String, bool), // (tab_id, text, purpose ask|copy|copy_md, whole_page)
@@ -3334,6 +3335,7 @@ fn main() {
 	let keymap = Arc::new(std::sync::RwLock::new(keybindings::Keymap::load()));
 	keymap.write().unwrap().set_layout(macos::typed_with_command);
 	macos::watch_keyboard_layout(proxy.clone());
+	unsafe { macos::watch_window_covered(browser_win.ns_window(), proxy.clone()) };
 	if let Ok(k) = keymap.read() {
 		let _ = address_bar_wv.evaluate_script(&format!(
 			"window.__setShortcuts && window.__setShortcuts({})",
@@ -3818,6 +3820,9 @@ fn main() {
 	// Last agent-chip state sent to the address bar, to skip repeats.
 	let mut agent_chip_pushed = String::new();
 	let mut site_perm_check_at = std::time::Instant::now();
+	let mut extensions_sync_next_at = std::time::Instant::now();
+	// A pass came too soon after the last sync: wake again to make up for it.
+	let mut extensions_sync_due = false;
 	let mut overlay_focus_target = PanelFocusTarget::ActiveTab;
 	let mut settings_focus_target = PanelFocusTarget::ActiveTab;
 	let mut shortcuts_focus_target = PanelFocusTarget::ActiveTab;
@@ -5864,6 +5869,9 @@ fn main() {
 	// WebKit reports no event when a view stops loading without a page load, so
 	// an MCP call waiting for that is polled, only while one waits.
 	const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(16);
+	// A sync looks at every tab of every workspace, and each mouse move or streamed
+	// word is a loop pass of its own.
+	const EXTENSIONS_SYNC_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 	event_loop.run(move |event, _, control_flow| {
         // Drain URLs captured before the event loop callback was registered (cold launch).
         // Checked every tick — macOS may deliver the URL after the run loop starts.
@@ -5872,7 +5880,12 @@ fn main() {
             let _ = proxy.send_event(AppEvent::OpenExternalLink(url));
         }
         if matches!(event, Event::MainEventsCleared) {
-            extensions::sync(&workspace_manager);
+            let now = std::time::Instant::now();
+            extensions_sync_due = now < extensions_sync_next_at;
+            if !extensions_sync_due {
+                extensions::sync(&workspace_manager);
+                extensions_sync_next_at = now + EXTENSIONS_SYNC_EVERY;
+            }
             if mail_network_reconnect_at.is_some_and(|at| std::time::Instant::now() >= at) {
                 mail_network_reconnect_at = None;
                 if let Some(engine) = &mail_engine {
@@ -5902,6 +5915,9 @@ fn main() {
         }
         if let Some(reconnect_at) = mail_network_reconnect_at {
             next_wake = next_wake.min(reconnect_at);
+        }
+        if extensions_sync_due {
+            next_wake = next_wake.min(extensions_sync_next_at);
         }
         let longest_wait = if mcp_settle_pending.is_empty() { LOOP_HEARTBEAT } else { SETTLE_POLL };
         *control_flow = ControlFlow::WaitUntil(next_wake.min(std::time::Instant::now() + longest_wait));
@@ -9897,6 +9913,12 @@ fn main() {
                     k.reset_all();
                 }
                 sync_keybindings!(None::<String>);
+            }
+            Event::UserEvent(AppEvent::BrowserWindowCovered(covered)) => {
+                // The sidebar's own window is no guide (see where the sidebar is built),
+                // the browser window under it is: with that covered nobody sees the
+                // sidebar, and its "working" animations would keep the GPU awake.
+                agent_tabs::keep_rendering(&sidebar_wv, !covered);
             }
             Event::UserEvent(AppEvent::KeyboardLayoutChanged) => {
                 // Between layouts that agree with ⌘ held, as US and Russian do,

@@ -755,6 +755,35 @@ pub fn watch_keyboard_layout(proxy: tao::event_loop::EventLoopProxy<crate::AppEv
 	}
 }
 
+/// Tell the event loop when `ns_window` gets covered entirely (or is minimized)
+/// and when any of it shows again.
+///
+/// # Safety
+/// `ns_window` must be a live `NSWindow` that is never closed before the app exits.
+pub unsafe fn watch_window_covered(
+	ns_window: *mut std::ffi::c_void,
+	proxy: tao::event_loop::EventLoopProxy<crate::AppEvent>,
+) {
+	use objc2::msg_send;
+	use objc2::runtime::AnyObject;
+	/// `NSWindowOcclusionStateVisible`
+	const VISIBLE: usize = 1 << 1;
+	let window = ns_window as *mut AnyObject;
+	let block = block2::RcBlock::new(move |_notif: *mut AnyObject| {
+		let state: usize = unsafe { msg_send![window, occlusionState] };
+		let _ = proxy.send_event(crate::AppEvent::BrowserWindowCovered(state & VISIBLE == 0));
+	});
+	let name = objc2_foundation::NSString::from_str("NSWindowDidChangeOcclusionStateNotification");
+	let center: *mut AnyObject = msg_send![objc2::class!(NSNotificationCenter), defaultCenter];
+	let _token: *mut AnyObject = msg_send![
+		center,
+		addObserverForName: &*name,
+		object: window,
+		queue: std::ptr::null::<AnyObject>(),
+		usingBlock: &*block,
+	];
+}
+
 /// A double click on the title bar: zoom, minimize or nothing, as set in System
 /// Settings → Desktop & Dock.
 pub fn title_bar_double_clicked(window: &objc2_app_kit::NSWindow) {

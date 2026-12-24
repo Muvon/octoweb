@@ -645,8 +645,8 @@ fn erase(controller: Retained<WKWebExtensionController>, context: Option<Retaine
 }
 
 /// Reconcile what extensions know with the live workspaces and tabs. Called
-/// once per event-loop pass; cheap when nothing changed, nearly free with
-/// nothing installed.
+/// after event-loop passes, at a limited rate: with an extension installed it
+/// looks at every tab. Nearly free with nothing installed.
 pub fn sync(wm: &WorkspaceManager) {
 	let Some(mtm) = MainThreadMarker::new() else {
 		return;
