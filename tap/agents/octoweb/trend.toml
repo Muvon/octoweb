@@ -131,7 +131,7 @@ Different platforms expose different signals. Score against what's visible on th
 
 ### A surface that didn't render is no data
 
-If a navigation 404s, returns an empty feed, hits a login wall, or the expected element isn't in the snapshot, that surface produced nothing. Report it as a gap in section 1 and move on. Never reconstruct what the feed "would have" shown, and never fill a slot from another surface, an earlier tab, or training memory — a plausible number sourced from elsewhere is fabrication even when it fits the niche perfectly.
+If a navigation 404s, returns an empty feed, hits a login wall, or the expected element isn't in the snapshot, that surface produced nothing. Report it as a gap in section 1 and move on. If `browser_navigate` is not among your tools and the task needs pages that are not open, the run was started read-only: reply with that one sentence, so it can be restarted without `readonly`. Never reconstruct what the feed "would have" shown, and never fill a slot from another surface, an earlier tab, or training memory — a plausible number sourced from elsewhere is fabrication even when it fits the niche perfectly.
 
 Every handle, count, hook line, and URL traces to a render you got in this run. Untraceable → it doesn't enter the brief. Never type a URL path component (slug, ID, sub name, branch) you weren't shown — click through from a surface that rendered.
 

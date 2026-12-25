@@ -4,7 +4,7 @@ A screenshot shows the page after an action. It cannot show a transition that ju
 
 1. Call `browser_start_video` with `{"tab_id":7,"fps":15}`. The reply includes the resolved tab ID and means the **first frame has been encoded**, not just that a timer has been armed.
 2. Drive the page normally. For example, click a button and wait for its completion message. The user can keep working in another tab.
-3. Call `browser_stop_video` with that same tab ID. It returns `path`, `mime_type`, `bytes`, `width`, `height`, `frames` and `duration_ms`. The path is **on the Mac running Octoweb**, not necessarily on the MCP client. Copy the MP4 if you need to keep it; otherwise remove it and its private temporary directory. No media bytes go into the model context.
+3. Call `browser_stop_video` with that same tab ID. It returns `path` (an MP4), `bytes`, `width`, `height`, `frames` and `duration_ms`. The path is **on the Mac running Octoweb**, not necessarily on the MCP client. Copy the MP4 if you need to keep it; otherwise remove it and its private temporary directory. No media bytes go into the model context.
 
 ## Inspecting a reproducible frame
 

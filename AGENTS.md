@@ -13,6 +13,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
    ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
+   ├── mcp/output.rs         ← What each tool returns: the typed results, their readable text, the schema clean-up
    ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation; tabs hidden for 30 s leave the window
    │
    ├── calendar.rs           ← Calendar engine (specs/002-calendar): store, sync thread, next meeting, availability
@@ -121,11 +122,22 @@ as-you-type checks run. Keep these rules:
 - Focus is checked before every key (`type_paced` in `main.rs`): typing stops and says so rather than land in another field
 - Known gaps: scrolling sends no wheel events, and `<select>` values are set by script
 
+**Typed results (`mcp/output.rs`):** every tool declares an `outputSchema` and sends `structuredContent`, so an agent
+that writes scripts (octomind's `code` tool, Claude Code) can filter one result and pass it to the next call without
+reading text. The readable text goes out beside it. The rules for a result type are at the top of `mcp/output.rs`:
+- The root is an object; a list sits in a named field; objects nest at most three levels deep
+- A field named like a parameter fits it (`tab_id`, `account`, `thread`, `key`); an element's `ref` goes in as `selector`
+- A field with nothing to say is left out, never `null`; times are RFC 3339 in local time
+- Long text by others (page text, mail bodies, event and task notes) keeps the `<untrusted>` wrapper; short fields are plain
+- Keep types small: octomind prints them all with every request, and past its `mcp_response_tokens_threshold` it sends no
+  list at all, so agents have to search for tools
+- Every tool sets a title and all four hints; `readOnlyHint` decides what a read-only session may call
+
 **Architecture:**
 - `McpServer` tool handlers → `McpCommand` enum → `mpsc` channel → main event loop
 - Main loop drains commands synchronously (WebView is not thread-safe)
 - Responses via `oneshot` channels with 30s timeout
-- `send_command<T>()` helper eliminates boilerplate across all 20 handlers
+- `send_command<T>()` sends a command and waits; its `Err` text becomes a tool error the model reads
 - Pause: `mcp::AGENTS_PAUSED` (toggled by the address bar's agent chip, `AppEvent::ToggleAgentPause`) makes
   `call_tool` refuse every call; the chip and the palette's `Agent` pill come from `AgentTabs::awake`
 - Scoping: the `X-Octoweb-Workspace` header token names the caller's workspace (and chat). The shared octomind
@@ -134,10 +146,12 @@ as-you-type checks run. Keep these rules:
   `route_agent_session` (set by `agent.rs` before binding) to that session's own token
 
 **Adding a new MCP tool:**
-1. Add `McpCommand` variant with `response: oneshot::Sender<Result<T, String>>`
-2. Add request type with `#[derive(Deserialize, schemars::JsonSchema)]` + `#[schemars(description)]` on each field
-3. Add `#[tool(description = "...")]` method in `#[tool_router] impl McpServer` — use `send_command()`
-4. Handle the command in `main.rs` MCP drain loop
+1. Add the result type to `mcp/output.rs`, with a comment on each field that needs one: it becomes the description
+2. Add `McpCommand` variant with `response: Reply<T>`
+3. Add request type with `#[derive(Deserialize, schemars::JsonSchema)]` + `#[schemars(description)]` on each field
+4. Add `#[tool(title, description, annotations(...))]` method in `#[tool_router] impl McpServer` — use `send_command()`
+5. Handle the command in `main.rs` MCP drain loop
+6. `cargo test every_tool_is_typed_and_annotated` checks the schema and the hints
 
 ### Keyboard Shortcuts (CGEventTap in `main.rs`)
 
@@ -188,6 +202,7 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 | Assistant sessions | `agent.rs` → `AgentHandle`, `AgentSpec`, `AgentEvent` |
 | octomind server process | `octomind_server.rs` → `endpoint()`, `shutdown()` |
 | MCP (AI tool server) | `mcp.rs` → `McpServer`, `McpCommand`, `send_command()` |
+| MCP results | `mcp/output.rs` → `Json`, `ActionOutcome`, `lean_schema()` |
 | Calendar sync & store | `calendar.rs` → `Engine`, `source()`, `next_meeting()`, `free_slots()`; providers in `calendar_{google,graph,dav}.rs` |
 | Calendar pane | `calendar_html.rs` (`window.__cal`), `main.rs` → `mount_calendar!`, `AppEvent::Calendar`, meeting clock (`meeting_check_at`) |
 | Quick add parsing | `calendar_quick.rs` → `parse()` |
@@ -277,7 +292,7 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 - URL/input parsing → `url.rs`
 - Injected JS scripts or favicon/overlay helpers → `webview_utils.rs`
 - macOS-specific (dock, system APIs) → `macos.rs`; a browser command also gets a line in `menu_bar.rs` (a test checks)
-- MCP tool for AI control → `mcp.rs` (add `McpCommand` + `#[tool]` method)
+- MCP tool for AI control → `mcp.rs` (add `McpCommand` + `#[tool]` method), its result type in `mcp/output.rs`
 - New HTML component → new `*_html.rs` file (pattern: `pub fn html() -> &'static str` or `-> String`)
 - Shared JS between HTML modules → `prompt_history_js.rs` pattern (const fn returning `&'static str`)
 - Keep `main.rs` for event loop wiring only — extract logic into modules
@@ -310,11 +325,10 @@ Run with `RUST_LOG=debug cargo run` to see debug output. Default is `warn`.
 
 **MCP tool pattern:**
 ```rust
-// In mcp.rs — tool handler (5 lines with send_command helper):
-#[tool(description = "...")]
-async fn browser_X(&self, Parameters(req): Parameters<XRequest>) -> Result<CallToolResult, McpError> {
-    let result = self.send_command(|tx| McpCommand::X { ..., response: tx }).await?;
-    Ok(CallToolResult::success(vec![Content::text(...)]))
+// In mcp.rs — tool handler. The return type must be spelled `Json<T>`: the macro reads the schema from it.
+#[tool(title = "...", description = "...", annotations(read_only_hint = true, ...))]
+async fn browser_X(&self, Parameters(req): Parameters<XRequest>) -> Result<Json<X>, String> {
+    self.send_command(|response| McpCommand::X { ..., response }).await.map(Json::new)
 }
 
 // In main.rs — command handler:
@@ -373,6 +387,7 @@ Run with `RUST_LOG=debug cargo run` to see all debug-level tracing output.
 | `config.rs` | Disk persistence (config, session, favicons, prompt history) | In-memory caches |
 | `browser.rs` | Tab state, history, visit counts | WebView instances |
 | `mcp.rs` | MCP protocol, tool definitions, `send_command` helper | Command execution (in main.rs) |
+| `mcp/output.rs` | Result types, their text, schema clean-up | Collecting the data (main.rs, mail.rs, calendar.rs, snapshot_js.rs) |
 | `agent.rs` | Session protocol, `AgentHandle`, turn routing, idle timeout | UI updates (in main.rs) |
 | `octomind_server.rs` | The server process: start, token, restart, shutdown | Session state |
 | `prompt_history_js.rs` | Shared JS factory for prompt history | Per-component wiring |

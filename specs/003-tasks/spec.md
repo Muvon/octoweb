@@ -139,7 +139,7 @@ text, in the same scroll, as an Obsidian note can open with a Tasks query.
 ## Agents
 
 - **AGT-1** MCP shall expose `tasks_list` (the workspace's tasks with text,
-  due date, day, notes and done; open ones unless asked) and `tasks_add` (text, an
+  due date, the day added, notes and done; open ones unless asked) and `tasks_add` (text, an
   optional due date and optional notes, added under today's heading). `mail_add_tasks` stays for
   tasks that link a conversation.
 - **AGT-2** Task text from agents shall have its brackets removed, as

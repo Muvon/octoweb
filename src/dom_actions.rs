@@ -33,6 +33,8 @@
 //! Timers use `setTimeout`, never `requestAnimationFrame`: rAF is suspended
 //! in hidden webviews, and MCP-driven tabs are background tabs by design.
 
+use crate::mcp::output::ScrollPosition;
+
 /// How long an action retries before reporting its last failure reason.
 pub const RETRY_MS: u64 = 2500;
 
@@ -151,6 +153,48 @@ pub fn typing_step_script(id: u64, wait_ms: u64) -> String {
 	)
 }
 
+/// Is an expectation satisfied right now? `exp` is {kind, value} or null.
+const CHECK_JS: &str = r#"function check(exp) {
+      if (!exp) return true;
+      // innerText forces a layout flush and walks the document — only the two
+      // text kinds need it, and the callers poll.
+      var v = exp.value;
+      function body() { return document.body ? document.body.innerText : ''; }
+      if (exp.kind === 'text') return body().indexOf(v) !== -1;
+      if (exp.kind === 'text_gone') return body().indexOf(v) === -1;
+      if (exp.kind === 'url') return location.href.indexOf(v) !== -1;
+      if (exp.kind === 'selector') { try { return !!document.querySelector(v); } catch (e) { return false; } }
+      if (exp.kind === 'selector_gone') { try { return !document.querySelector(v); } catch (e) { return false; } }
+      return true;
+    }"#;
+
+/// How long the page an action led to gets to meet the action's `expect` once
+/// it has settled.
+pub const ARRIVAL_EXPECT_MS: u64 = 3000;
+
+/// Wait until the page an action led to has settled, then for `expect` to hold
+/// on it. Resolves to `{readiness, title, met}`.
+pub fn arrival_script(expect: Option<&str>) -> String {
+	format!(
+		"(function () {{
+  {CHECK_JS}
+  var exp = {exp};
+  return ({readiness}).then(function (r) {{
+    var until = performance.now() + {ARRIVAL_EXPECT_MS};
+    return new Promise(function (done) {{
+      (function poll() {{
+        var met = check(exp);
+        if (met || performance.now() >= until) return done({{ readiness: r, title: document.title, met: met }});
+        setTimeout(poll, 100);
+      }})();
+    }});
+  }});
+}})()",
+		exp = expect_json(expect),
+		readiness = crate::readiness_js::READINESS_JS
+	)
+}
+
 /// Effect-capture helpers, shared by the harness and the standalone effect
 /// probe. Installs `window.__octoweb_pre` with a `diff()` method.
 const EFFECT_PRE_JS: &str = r#"
@@ -207,14 +251,15 @@ const EFFECT_PRE_JS: &str = r#"
     st.diff = function () {
       try { if (st.mo) st.mo.disconnect(); } catch (e) {}
       var out = {};
-      if (location.href !== st.url) out.url = location.href.substring(0, 200);
-      if (document.title !== st.title) out.title = document.title.substring(0, 80);
+      if (location.href !== st.url) out.url = location.href;
+      // A new address always comes with its title, also when that stayed the same.
+      if (out.url || document.title !== st.title) out.title = document.title;
       var net = (window.__octoweb_net || []).concat(window.__octoweb_res || []).filter(function (e) { return e.seq > st.seq; });
       net.sort(function (a, b) { return a.seq - b.seq; });
-      if (net.length) out.net = net.slice(0, 4).map(function (e) {
-        return e.method + ' ' + String(e.url).substring(0, 90) + (e.status ? ' ' + e.status : '') + (e.error ? ' ERR' : '');
+      if (net.length) out.net = net.slice(0, 20).map(function (e) {
+        var silent = !e.status && (e.type === 'fetch' || e.type === 'xhr');
+        return { method: e.method, url: String(e.url), status: e.status || undefined, failed: silent || e.status >= 400 };
       });
-      if (net.length > 4) out.net.push('+' + (net.length - 4) + ' more');
       if (st.added || st.removed) out.dom = '+' + st.added + '/-' + st.removed;
       if (st.texts.length) out.text = st.texts.join(' | ').substring(0, 300);
       var d = dialogs().length;
@@ -249,20 +294,7 @@ const EFFECT_PRE_JS: &str = r#"
       } catch (e) {}
       return out;
     };
-    // Is an expectation currently satisfied? `exp` is {kind, value} or null.
-    st.check = function (exp) {
-      if (!exp) return true;
-      // innerText forces a layout flush and walks the document — only the two
-      // text kinds need it, and this polls every 100ms for up to maxMs.
-      var v = exp.value;
-      function body() { return document.body ? document.body.innerText : ''; }
-      if (exp.kind === 'text') return body().indexOf(v) !== -1;
-      if (exp.kind === 'text_gone') return body().indexOf(v) === -1;
-      if (exp.kind === 'url') return location.href.indexOf(v) !== -1;
-      if (exp.kind === 'selector') { try { return !!document.querySelector(v); } catch (e) { return false; } }
-      if (exp.kind === 'selector_gone') { try { return !document.querySelector(v); } catch (e) { return false; } }
-      return true;
-    };
+    __CHECK__
     // Settle after an action: with no expectation, wait baseMs then snapshot the
     // diff. With one, poll until it holds (met:true) or maxMs elapses (met:false)
     // — one call decides whether the action achieved its goal.
@@ -274,7 +306,7 @@ const EFFECT_PRE_JS: &str = r#"
           if (!exp) { setTimeout(function () { fin(true); }, baseMs); return; }
           var start = performance.now();
           (function poll() {
-            if (self.check(exp)) return fin(true);
+            if (check(exp)) return fin(true);
             if (performance.now() - start >= maxMs) return fin(false);
             setTimeout(poll, 100);
           })();
@@ -326,10 +358,10 @@ new Promise(function(__resolve){
   function __done(v) {
     if (!__EFFECT__ || v !== 'true') { __vfy(); return __resolve(v); }
     var p = window.__octoweb_pre;
-    if (!p) return __resolve('true|' + JSON.stringify({ diff: {}, met: !__EXPECT__, val: __vfy() }));
+    if (!p) return __resolve('true|' + __octoweb_json({ diff: {}, met: !__EXPECT__, val: __vfy() }));
     p.settle(__EXPECT__, __EFFECT_MS__, __SETTLE_MS__).then(function (r) {
       r.val = __vfy();
-      __resolve('true|' + JSON.stringify(r));
+      __resolve('true|' + __octoweb_json(r));
     });
   }
 
@@ -468,6 +500,7 @@ fn build(sel_json: &str, gate: &str, stability: bool, occlusion: bool, expect_js
 		.replace("__SEL__", sel_json)
 		.replace("__RETRY_MS__", &RETRY_MS.to_string())
 		.replace("__PRE__", EFFECT_PRE_JS)
+		.replace("__CHECK__", CHECK_JS)
 		.replace("__EFFECT_MS__", &EFFECT_MS.to_string())
 		.replace("__SETTLE_MS__", &SETTLE_MS.to_string())
 		.replace("__KEY_STALL_MS__", &KEY_STALL_MS.to_string())
@@ -542,7 +575,7 @@ pub fn parse_target(val: &str) -> Result<Option<Target>, String> {
 const LOCATE_ACT: &str = r#"
     var d = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || '').trim().replace(/\s+/g, ' ').substring(0, 40);
     var p = top(el, x, y);
-    __resolve(JSON.stringify({ x: p.x, y: p.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
+    __resolve(__octoweb_json({ x: p.x, y: p.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
 "#;
 
 /// Locate a click target. File inputs are activated in JS (the native click()
@@ -574,7 +607,7 @@ pub fn hover_locate_script(selector: &str) -> String {
     fire(el, new MouseEvent('mousemove', o));
     var d = (el.getAttribute('aria-label') || el.innerText || el.value || el.placeholder || '').trim().replace(/\s+/g, ' ').substring(0, 40);
     var pt = top(el, x, y);
-    __resolve(JSON.stringify({ x: pt.x, y: pt.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
+    __resolve(__octoweb_json({ x: pt.x, y: pt.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
 "#;
 	build(&json(selector), "", true, false, "null", act)
 }
@@ -586,7 +619,7 @@ pub fn key_focus_script(selector: Option<&str>) -> String {
     if (SEL !== null && el.focus) try { el.focus(); } catch (e) {}
     var d = (el.getAttribute('aria-label') || el.placeholder || el.name || el.innerText || '').trim().replace(/\s+/g, ' ').substring(0, 40);
     var p = top(el, x, y);
-    __resolve(JSON.stringify({ x: p.x, y: p.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
+    __resolve(__octoweb_json({ x: p.x, y: p.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
 "#;
 	let sel_json = match selector {
 		Some(s) => json(s),
@@ -618,7 +651,9 @@ pub fn dismiss_overlay_script() -> String {
 	// `return` would trip ASI into `return;` and drop the Promise.
 	format!(
 		"(function(){{{pre}\nreturn ({body});}})()",
-		pre = EFFECT_PRE_JS.replace("__KEY_STALL_MS__", &KEY_STALL_MS.to_string()),
+		pre = EFFECT_PRE_JS
+			.replace("__CHECK__", CHECK_JS)
+			.replace("__KEY_STALL_MS__", &KEY_STALL_MS.to_string()),
 		body = DISMISS_BODY
 	)
 }
@@ -680,10 +715,10 @@ new Promise(function(__resolve){
   if (best){
     var r = best.el.getBoundingClientRect(), off = frameOffset(best.el);
     try { __pre(); } catch(e){}  // arm effect capture so the follow-up probe sees the overlay leave
-    return __resolve(JSON.stringify({ x: r.left + r.width / 2 + off.x, y: r.top + r.height / 2 + off.y, desc: best.t, kind: best.kind }));
+    return __resolve(__octoweb_json({ x: r.left + r.width / 2 + off.x, y: r.top + r.height / 2 + off.y, desc: best.t, kind: best.kind }));
   }
-  if (acceptFallback) return __resolve(JSON.stringify({ kind: 'accept-only', desc: acceptFallback }));
-  return __resolve(JSON.stringify({ kind: 'none' }));
+  if (acceptFallback) return __resolve(__octoweb_json({ kind: 'accept-only', desc: acceptFallback }));
+  return __resolve(__octoweb_json({ kind: 'none' }));
 })
 "##;
 
@@ -702,7 +737,7 @@ pub fn parse_dismiss(val: &str) -> Result<DismissTarget, String> {
 pub fn effect_script(expect: Option<&str>) -> String {
 	let exp = expect_json(expect);
 	format!(
-        "new Promise(function(r){{ var p = window.__octoweb_pre;          if (!p) return r(JSON.stringify({{ diff: {{}}, met: {no_exp} }}));          p.settle({exp}, {EFFECT_MS}, {SETTLE_MS}).then(function(x){{            var f = window.__octoweb_verify;            if (f) {{ try {{ delete window.__octoweb_verify; }} catch (e) {{}} try {{ x.val = f(); }} catch (e) {{ x.val = {{ ok: false }}; }} }}            r(JSON.stringify(x)); }}); }})",
+        "new Promise(function(r){{ var p = window.__octoweb_pre;          if (!p) return r(__octoweb_json({{ diff: {{}}, met: {no_exp} }}));          p.settle({exp}, {EFFECT_MS}, {SETTLE_MS}).then(function(x){{            var f = window.__octoweb_verify;            if (f) {{ try {{ delete window.__octoweb_verify; }} catch (e) {{}} try {{ x.val = f(); }} catch (e) {{ x.val = {{ ok: false }}; }} }}            r(__octoweb_json(x)); }}); }})",
         no_exp = if exp == "null" { "true" } else { "false" },
     )
 }
@@ -911,6 +946,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
       if (TXT === '') {
         selAll();
         try { doc.execCommand('delete', false, null); } catch (e) {}
+        armVerify();
         return __done('true');
       }
       if (KEYS_ONLY) return cut(function () { aim(); armKeys(); armVerify(); __resolve('keys'); });
@@ -1034,9 +1070,44 @@ pub fn select_option_script(selector: &str, value: &str, expect: Option<&str>) -
 	build(&json(selector), GATE_ENABLED, false, false, &expect_json(expect), &act)
 }
 
+/// How long a `scroll-behavior: smooth` page gets before its position is read.
+const SCROLL_SETTLE_MS: u64 = 150;
+
+/// JS function: where scroller `s` is, as `output::ScrollPosition`. A chat list
+/// laid out with `column-reverse` counts from its end: 0 is the bottom and
+/// further up is negative.
+const SCROLL_POSITION_JS: &str = "(function (s) { \
+	var max = Math.max(0, Math.round(s.scrollHeight - s.clientHeight)); \
+	var reversed = getComputedStyle(s).flexDirection === 'column-reverse'; \
+	var top = Math.round(s.scrollTop) + (reversed ? max : 0); \
+	return { top: top, max: max, viewport: Math.round(s.clientHeight), at_bottom: top >= max - 2 }; })";
+
+/// Read the answer of either scroll script.
+pub fn parse_scroll(val: &str, selector: &str) -> Result<ScrollPosition, String> {
+	let position = crate::mcp::interpret_dom_result(val, selector)?;
+	serde_json::from_str(&position).map_err(|e| format!("Unreadable scroll position: {e}"))
+}
+
+/// Scroll the window. Reports where the page ended up: a feed is paged until
+/// the bottom, and "scrolled down" alone never says when that is.
+pub fn window_scroll_script(direction: &str, pixels: Option<i32>) -> String {
+	let distance = pixels.map_or("(window.innerHeight - 100)".to_string(), |px| format!("({px})"));
+	let scroll = match direction {
+		"top" => "window.scrollTo(0, 0)".to_string(),
+		"bottom" => "window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))"
+			.to_string(),
+		"up" => format!("window.scrollBy(0, -{distance})"),
+		_ => format!("window.scrollBy(0, {distance})"),
+	};
+	format!(
+		"new Promise(function (r) {{ {scroll}; setTimeout(function () {{ \
+		 r('true|' + __octoweb_json({SCROLL_POSITION_JS}(document.scrollingElement || document.documentElement))); \
+		 }}, {SCROLL_SETTLE_MS}); }})"
+	)
+}
+
 /// Scroll the nearest scrollable container of `selector` (or the element
-/// itself when it scrolls). Used when `browser_scroll` gets a selector;
-/// window scrolling stays on the cheap non-callback path in main.rs.
+/// itself when it scrolls). Used when `browser_scroll` gets a selector.
 pub fn scroll_script(selector: &str, direction: &str, pixels: Option<i32>) -> String {
 	let act = r#"
     var DIR = __DIR__, PX = __PX__;
@@ -1050,27 +1121,60 @@ pub fn scroll_script(selector: &str, direction: &str, pixels: Option<i32>) -> St
     }
     var c = container(el);
     var amt = PX !== null ? PX : Math.max(c.clientHeight - 100, 50);
-    if (DIR === 'top') c.scrollTop = 0;
+    // Past the top: 0 is the bottom of a `column-reverse` list.
+    if (DIR === 'top') c.scrollTop = -c.scrollHeight;
     else if (DIR === 'bottom') c.scrollTop = c.scrollHeight;
     else if (DIR === 'up') c.scrollTop -= amt;
     else c.scrollTop += amt;
-    // Resolves bare 'true': `interpret_dom_result` treats anything else as a
-    // failure status, so a position readback would have to travel as a
-    // 'true|<effect>' payload through `format_effect`, which is a diff format,
-    // not free text. Element-scoped scrolls therefore report no position.
-    __resolve('true');
+    // After 'true|' as an action's effect would, so that a failure status
+    // stays distinct from a position.
+    setTimeout(function () { __resolve('true|' + __octoweb_json(__POSITION__(c))); }, __SCROLL_SETTLE_MS__);
 "#
 	.replace("__DIR__", &json(direction))
 	.replace(
 		"__PX__",
 		&pixels.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
-	);
+	)
+	.replace("__POSITION__", SCROLL_POSITION_JS)
+	.replace("__SCROLL_SETTLE_MS__", &SCROLL_SETTLE_MS.to_string());
 	build(&json(selector), "", false, false, "null", &act)
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The page an action led to is asked for what the action expected.
+	#[test]
+	fn arrival_judges_the_expectation_on_the_new_page() {
+		// A clock that jumps to each timer: the waits take no real time.
+		const PAGE: &str = "
+			var clock = 0, window = {}, location = { href: 'https://x.test/done' };
+			var performance = { now: function () { return clock; } };
+			var setTimeout = function (f, ms) { Promise.resolve().then(function () { clock += ms; f(); }); };
+			var MutationObserver = function () { return { observe: function () {}, disconnect: function () {} }; };
+			var document = { readyState: 'complete', title: 'Done', body: { innerText: 'Saved' } };
+		";
+		let run = |expect: Option<&str>| {
+			let source = format!(
+				"(async function () {{ {PAGE} process.stdout.write(JSON.stringify(await {})); }})()",
+				arrival_script(expect)
+			);
+			let out = crate::a2ui_js::run_node("arrival", &source, &[])?;
+			assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+			Some(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap())
+		};
+		let Some(met) = run(Some("text:Saved")) else {
+			return;
+		};
+		assert_eq!(
+			met,
+			serde_json::json!({"readiness": "ready", "title": "Done", "met": true})
+		);
+		assert_eq!(run(Some("url:/done")).unwrap()["met"], true);
+		assert_eq!(run(Some("text:Refused")).unwrap()["met"], false);
+		assert_eq!(run(None).unwrap()["met"], true);
+	}
 
 	#[test]
 	fn keystroke_wait_scales_with_text_length() {
@@ -1147,6 +1251,8 @@ mod tests {
 			typing_step_script(1, 90),
 			select_option_script("#s", "v", None),
 			scroll_script("#c", "down", Some(10)),
+			window_scroll_script("up", None),
+			window_scroll_script("bottom", None),
 			effect_script(None),
 			effect_script(Some("url:/next")),
 			dismiss_overlay_script(),

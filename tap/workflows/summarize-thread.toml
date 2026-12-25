@@ -24,7 +24,7 @@ URL:
 {{input}}
 
 1. `browser_navigate` with the URL only (background tab); note tab_id and the landed URL. A consent banner shows → `browser_dismiss_overlay` (it rejects).
-2. `browser_get_page_content` on that tab_id. Its footer reports the total: keep calling with `offset` until everything is read (stop at 300000 characters and say so). On threads, `browser_snapshot` with `find` "more comments" / "load more" / "continue this thread" — a control is there → `browser_click` it (at most 3 times), `browser_wait`, read the new text.
+2. `browser_get_page_content` on that tab_id. `total` says how long the text is: keep calling with `next_offset` as `offset` until it is absent (stop at 300000 characters and say so). On threads, `browser_snapshot` with `find` "more comments" / "load more" / "continue this thread" — a control is there → `browser_click` it (at most 3 times), `browser_wait`, read the new text.
 3. Leave the tab open — the next step verifies against it.
 
 Output exactly:

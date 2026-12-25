@@ -16,6 +16,11 @@ use objc2::msg_send;
 use objc2::runtime::AnyObject;
 use wry::WebViewExtMacOS;
 
+/// JSON that Rust can parse. Text cut in the middle of an emoji keeps half a
+/// surrogate pair, which `JSON.stringify` writes as an escape serde refuses.
+/// Scripts run here call it too, for JSON they put inside a string.
+const TO_JSON_JS: &str = "const __octoweb_json = v => JSON.stringify(v, (k, x) => typeof x === 'string' && x.toWellFormed ? x.toWellFormed() : x);\n";
+
 /// Evaluate `expr` (a JS *expression*; promises are awaited) in the tab's
 /// main frame. The callback receives the JSON-encoded result — same
 /// encoding wry produces (strings arrive quoted) — or an error message.
@@ -35,7 +40,7 @@ pub fn eval_async_expr_ptr(wk: *mut AnyObject, expr: &str, callback: impl Fn(Res
 	// undefined stays undefined so the callback still sees an empty result.
 	// Parenthesised on the same line as `await` — prevents ASI from
 	// turning `await\nnew Promise(...)` into `await;`.
-	let body = format!("const __octoweb_v = await ({expr});\nreturn __octoweb_v === undefined ? undefined : JSON.stringify(__octoweb_v);");
+	let body = format!("{TO_JSON_JS}const __octoweb_v = await ({expr});\nreturn __octoweb_v === undefined ? undefined : __octoweb_json(__octoweb_v);");
 
 	let handler = block2::RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
 		if !error.is_null() {
@@ -111,4 +116,25 @@ unsafe fn describe_error(error: *mut AnyObject) -> String {
 	}
 	let desc: *mut AnyObject = msg_send![&*error, localizedDescription];
 	ns_string(desc).unwrap_or_else(|| "JS evaluation failed".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+	#[test]
+	fn text_cut_inside_an_emoji_stays_readable() {
+		// 'a' and the first half of an emoji, as a value and inside JSON a script built.
+		let source = format!(
+			"{}const cut = 'a😀'.slice(0, 2);
+			process.stdout.write(__octoweb_json([cut, __octoweb_json({{ cut: cut }})]));",
+			super::TO_JSON_JS
+		);
+		let Some(out) = crate::a2ui_js::run_node("half_emoji", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let [value, inner]: [String; 2] = serde_json::from_slice(&out.stdout).unwrap();
+		assert_eq!(value, "a\u{FFFD}");
+		let inner: serde_json::Value = serde_json::from_str(&inner).unwrap();
+		assert_eq!(inner["cut"], "a\u{FFFD}");
+	}
 }

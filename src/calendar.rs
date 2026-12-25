@@ -18,6 +18,8 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::calendar_time::{self as t, Date};
 use crate::config::{MailAccount, MailAuth, MailProvider};
+use crate::mcp::output::{self, Json};
+use crate::mcp::Reply;
 
 /// How often each account re-syncs while nothing wakes it.
 const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -160,6 +162,47 @@ pub struct Draft {
 }
 
 impl Draft {
+	/// Put the times an agent gave over the ones read from its text. With
+	/// neither, the form proposes a time and nothing is set here.
+	pub fn set_times(&mut self, start: Option<&str>, end: Option<&str>, all_day: bool) -> Result<(), String> {
+		// The time, and whether it names a day only.
+		let read = |given: Option<&str>| match given.map(str::trim) {
+			None | Some("") => Ok(None),
+			Some(w) => match parse_when(w) {
+				Some(ts) => Ok(Some((ts, Date::parse(w).is_some()))),
+				// Opening the form at another time would hide the mistake.
+				None => Err(format!(
+					"\"{w}\" is not a time: give it as YYYY-MM-DDTHH:MM, RFC 3339 or YYYY-MM-DD."
+				)),
+			},
+		};
+		let (start, end) = (read(start)?, read(end)?);
+		self.all_day |= all_day;
+		if start.is_none() && end.is_none() {
+			return Ok(());
+		}
+		const DEFAULT_LENGTH: i64 = 3600;
+		let length = if self.end > self.start {
+			self.end - self.start
+		} else {
+			DEFAULT_LENGTH
+		};
+		match start {
+			Some((ts, day_only)) => {
+				self.start = ts;
+				self.all_day = all_day || day_only;
+			}
+			None if self.start == 0 => return Err("Give the start too: an end alone sets no time.".into()),
+			None => {}
+		}
+		self.end = end.map_or(self.start + length, |(ts, _)| ts);
+		let first = t::local_date(self.start);
+		let last = t::local_date(self.end - 1).max(first);
+		self.start_date = first.iso();
+		self.end_date = last.add_days(1).iso();
+		Ok(())
+	}
+
 	/// Why it can't be saved, if it can't.
 	pub fn invalid(&self) -> Option<&'static str> {
 		if self.title.trim().is_empty() {
@@ -1761,7 +1804,7 @@ pub fn describe(e: &CalEvent, calendars: &[Calendar]) -> String {
 		let people: Vec<String> = e
 			.attendees
 			.iter()
-			.take(12)
+			.take(LISTED_GUESTS)
 			.map(|a| {
 				let who = if a.name.is_empty() {
 					a.email.clone()
@@ -1772,9 +1815,16 @@ pub fn describe(e: &CalEvent, calendars: &[Calendar]) -> String {
 			})
 			.collect();
 		out.push_str(&format!("\n  guests: {}", people.join(", ")));
+		let more = e.attendees.len().saturating_sub(LISTED_GUESTS);
+		if more > 0 {
+			out.push_str(&format!(" and {more} more"));
+		}
 	}
 	out
 }
+
+/// Guests named in a description's text; a large meeting's others are counted.
+const LISTED_GUESTS: usize = 12;
 
 /// What an `.ics` file holds, for the import sheet: how many events, and
 /// the first few (title and start). `None` when it holds none.
@@ -1848,20 +1898,24 @@ pub enum McpRequest {
 		from: Option<String>,
 		days: Option<i64>,
 		query: Option<String>,
+		response: Reply<Json<output::Events>>,
 	},
 	Get {
 		key: String,
+		response: Reply<Json<output::Event>>,
 	},
 	FreeTime {
 		from: Option<String>,
 		days: Option<i64>,
 		minutes: Option<i64>,
+		response: Reply<Json<output::FreeTime>>,
 	},
 	Draft {
 		text: Option<String>,
 		draft: Box<Draft>,
 		start: Option<String>,
 		end: Option<String>,
+		response: Reply<Json<output::EventDraft>>,
 	},
 }
 
@@ -1873,6 +1927,25 @@ impl McpRequest {
 			Self::Get { .. } => "get",
 			Self::FreeTime { .. } => "free_time",
 			Self::Draft { .. } => "draft",
+		}
+	}
+
+	/// Answer with `error` without running the request.
+	pub fn refuse(self, error: String) {
+		// A failed send means the agent stopped waiting: nothing is left to tell.
+		match self {
+			Self::List { response, .. } => {
+				let _ = response.send(Err(error));
+			}
+			Self::Get { response, .. } => {
+				let _ = response.send(Err(error));
+			}
+			Self::FreeTime { response, .. } => {
+				let _ = response.send(Err(error));
+			}
+			Self::Draft { response, .. } => {
+				let _ = response.send(Err(error));
+			}
 		}
 	}
 }
@@ -1894,99 +1967,202 @@ pub fn parse_when(s: &str) -> Option<i64> {
 	(h < 24 && m < 60).then(|| t::local_ts(date, h * 60 + m))
 }
 
-/// Answer the read-only requests from the store, for `accounts`.
-pub fn answer(
+fn require_calendars(accounts: &[String]) -> Result<(), String> {
+	if accounts.is_empty() {
+		return Err("No calendars in this workspace: add a mail account with a calendar in Settings → Mail.".into());
+	}
+	Ok(())
+}
+
+/// The first day an agent asked about: today when it named none.
+fn first_day(from: Option<&str>) -> Result<Date, String> {
+	match from {
+		Some(f) if !f.trim().is_empty() => {
+			Date::parse(f.trim().get(..10).unwrap_or(f)).ok_or_else(|| format!("Unreadable date: {f}"))
+		}
+		_ => Ok(t::local_date(t::now())),
+	}
+}
+
+/// The events of `accounts` over `days` days, those matching `query`.
+pub fn find_events(
+	store: &Store,
+	accounts: &[String],
+	hidden: &[String],
+	from: Option<&str>,
+	days: Option<i64>,
+	query: Option<&str>,
+) -> Result<Json<output::Events>, String> {
+	require_calendars(accounts)?;
+	let calendars = store.calendars(accounts);
+	let first = first_day(from)?;
+	let days = days.unwrap_or(7).clamp(1, 62);
+	let mut events = store.events(
+		accounts,
+		t::local_midnight(first),
+		t::local_midnight(first.add_days(days)),
+		hidden,
+	);
+	let q = query.unwrap_or("").trim().to_lowercase();
+	events.retain(|e| {
+		q.is_empty()
+			|| e.title.to_lowercase().contains(&q)
+			|| e.location.to_lowercase().contains(&q)
+			|| e.attendees
+				.iter()
+				.any(|a| a.email.contains(&q) || a.name.to_lowercase().contains(&q))
+	});
+	let lines: Vec<String> = events.iter().map(|e| describe(e, &calendars)).collect();
+	let last = first.add_days(days - 1);
+	let zone = t::local_zone();
+	let span = format!("{} to {}", first.iso(), last.iso());
+	let text = if lines.is_empty() {
+		format!("No events {span} (times are local, {zone}).")
+	} else {
+		format!("Events {span}, local time ({zone}):\n{}", lines.join("\n"))
+	};
+	// The store puts all-day events ahead; the typed list goes by start time.
+	events.sort_by_key(|e| e.start);
+	let data = output::Events {
+		from: first.iso(),
+		to: last.iso(),
+		zone,
+		events: events.iter().map(|e| event_record(e, &calendars)).collect(),
+	};
+	Ok(Json::with_text(data, text))
+}
+
+/// One event of `accounts`, with its notes.
+pub fn get_event(store: &Store, accounts: &[String], key: &str) -> Result<Json<output::Event>, String> {
+	require_calendars(accounts)?;
+	let calendars = store.calendars(accounts);
+	let e = store
+		.event(key)
+		.filter(|e| accounts.contains(&e.account))
+		.ok_or("No such event in this workspace")?;
+	let mut text = describe(&e, &calendars);
+	let mut data = event_record(&e, &calendars);
+	if !e.description.is_empty() {
+		let notes = crate::mail::untrusted(&e.description);
+		text.push_str(&format!("\n  notes:\n{notes}"));
+		data.notes = Some(notes);
+	}
+	Ok(Json::with_text(data, text))
+}
+
+/// Free stretches of at least `minutes` in the working hours `day`, over
+/// `days` days that have one.
+pub fn free_time(
 	store: &Store,
 	accounts: &[String],
 	hidden: &[String],
 	day: (u32, u32),
-	req: &McpRequest,
-) -> Result<String, String> {
-	let calendars = store.calendars(accounts);
-	if accounts.is_empty() {
-		return Err("No calendars in this workspace: add a mail account with a calendar in Settings → Mail.".into());
-	}
-	let today = t::local_date(t::now());
-	let start_of = |from: &Option<String>| -> Result<Date, String> {
-		match from {
-			Some(f) if !f.trim().is_empty() => {
-				Date::parse(f.trim().get(..10).unwrap_or(f)).ok_or_else(|| format!("Unreadable date: {f}"))
-			}
-			_ => Ok(today),
-		}
+	from: Option<&str>,
+	days: Option<i64>,
+	minutes: Option<i64>,
+) -> Result<Json<output::FreeTime>, String> {
+	require_calendars(accounts)?;
+	let first = first_day(from)?;
+	let days = days.unwrap_or(5).clamp(1, 14);
+	let span = days + 2 * (days / 5 + 1);
+	let events = store.events(
+		accounts,
+		t::local_midnight(first),
+		t::local_midnight(first.add_days(span)),
+		hidden,
+	);
+	let mut slots = free_slots(
+		&events,
+		first,
+		span,
+		day.0,
+		day.1,
+		minutes.unwrap_or(30).clamp(5, 480) * 60,
+	);
+	keep_first_days(&mut slots, days);
+	let zone = t::local_zone();
+	let listed = availability_text(&slots, &zone);
+	let text = if listed.is_empty() {
+		"No free time in working hours on those days.".into()
+	} else {
+		format!(
+			"{listed}(Working hours {}–{}; busy events and weekends excluded.)",
+			hm(day.0),
+			hm(day.1)
+		)
 	};
-	match req {
-		McpRequest::List { from, days, query } => {
-			let first = start_of(from)?;
-			let days = days.unwrap_or(7).clamp(1, 62);
-			let events = store.events(
-				accounts,
-				t::local_midnight(first),
-				t::local_midnight(first.add_days(days)),
-				hidden,
-			);
-			let q = query.as_deref().unwrap_or("").trim().to_lowercase();
-			let lines: Vec<String> = events
-				.iter()
-				.filter(|e| {
-					q.is_empty()
-						|| e.title.to_lowercase().contains(&q)
-						|| e.location.to_lowercase().contains(&q)
-						|| e.attendees
-							.iter()
-							.any(|a| a.email.contains(&q) || a.name.to_lowercase().contains(&q))
-				})
-				.map(|e| describe(e, &calendars))
-				.collect();
-			let span = format!("{} to {}", first.iso(), first.add_days(days - 1).iso());
-			Ok(if lines.is_empty() {
-				format!("No events {span} (times are local, {}).", t::local_zone())
-			} else {
-				format!("Events {span}, local time ({}):\n{}", t::local_zone(), lines.join("\n"))
+	let slots = slots
+		.into_iter()
+		.map(|(start, end)| output::Slot {
+			start: output::time(start),
+			end: output::time(end),
+		})
+		.collect();
+	Ok(Json::with_text(output::FreeTime { zone, slots }, text))
+}
+
+/// Start and end as agents read them: days for an all-day event, the end the
+/// day after the last; times otherwise.
+fn when(all_day: bool, start: i64, end: i64, start_date: &str, end_date: &str) -> (String, String) {
+	if all_day {
+		(start_date.to_string(), end_date.to_string())
+	} else {
+		(output::time(start), output::time(end))
+	}
+}
+
+/// `e` as agents read it, without its notes: only `get_event` gives those.
+fn event_record(e: &CalEvent, calendars: &[Calendar]) -> output::Event {
+	let (start, end) = when(e.all_day, e.start, e.end, &e.start_date, &e.end_date);
+	let filled = |s: &str| (!s.is_empty()).then(|| s.to_string());
+	output::Event {
+		key: e.key.clone(),
+		title: e.title.clone(),
+		start,
+		end,
+		all_day: e.all_day,
+		calendar: calendars
+			.iter()
+			.find(|c| c.key == e.calendar)
+			.map_or_else(String::new, |c| c.name.clone()),
+		busy: e.busy,
+		recurring: e.recurring,
+		location: filled(&e.location),
+		video: filled(&e.join),
+		my_answer: filled(&e.me),
+		guests: e
+			.attendees
+			.iter()
+			.map(|a| output::Guest {
+				email: a.email.clone(),
+				name: a.name.clone(),
+				answer: a.status.clone(),
 			})
-		}
-		McpRequest::Get { key } => {
-			let e = store
-				.event(key)
-				.filter(|e| accounts.contains(&e.account))
-				.ok_or("No such event in this workspace")?;
-			let mut out = describe(&e, &calendars);
-			if !e.description.is_empty() {
-				out.push_str(&format!("\n  notes:\n{}", crate::mail::untrusted(&e.description)));
-			}
-			Ok(out)
-		}
-		McpRequest::FreeTime { from, days, minutes } => {
-			let first = start_of(from)?;
-			let days = days.unwrap_or(5).clamp(1, 14);
-			let span = days + 2 * (days / 5 + 1);
-			let events = store.events(
-				accounts,
-				t::local_midnight(first),
-				t::local_midnight(first.add_days(span)),
-				hidden,
-			);
-			let mut slots = free_slots(
-				&events,
-				first,
-				span,
-				day.0,
-				day.1,
-				minutes.unwrap_or(30).clamp(5, 480) * 60,
-			);
-			keep_first_days(&mut slots, days);
-			let text = availability_text(&slots, &t::local_zone());
-			Ok(if text.is_empty() {
-				"No free time in working hours on those days.".into()
-			} else {
-				format!(
-					"{text}(Working hours {}–{}; busy events and weekends excluded.)",
-					hm(day.0),
-					hm(day.1)
-				)
-			})
-		}
-		McpRequest::Draft { .. } => Err("Drafts open in the pane".into()),
+			.collect(),
+		notes: None,
+	}
+}
+
+/// The draft as the form opened for the user shows it.
+pub fn draft_record(draft: &Draft, calendar_name: &str) -> output::EventDraft {
+	// 0: no time was given, the form proposes one.
+	let times = (draft.start != 0).then(|| {
+		when(
+			draft.all_day,
+			draft.start,
+			draft.end,
+			&draft.start_date,
+			&draft.end_date,
+		)
+	});
+	let (start, end) = times.unzip();
+	output::EventDraft {
+		title: draft.title.clone(),
+		start,
+		end,
+		all_day: draft.all_day,
+		calendar: calendar_name.to_string(),
+		guests: draft.attendees.clone(),
 	}
 }
 
@@ -2337,6 +2513,87 @@ DTSTART:20261023T080000Z\r\nDTEND:20261023T090000Z\r\nORGANIZER;CN=Anna:mailto:a
 		d.start_date = "2026-10-22".into();
 		d.end_date = "2026-10-23".into();
 		assert_eq!(d.invalid(), None);
+	}
+
+	#[test]
+	fn an_all_day_event_ends_the_day_after_and_omits_what_it_lacks() {
+		let day = Date::parse("2031-10-20").unwrap();
+		let mut away = event("away", t::local_midnight(day), t::local_midnight(day.add_days(2)));
+		away.all_day = true;
+		away.start_date = "2031-10-20".into();
+		away.end_date = "2031-10-22".into();
+		let mut store = Store::in_memory();
+		store.set_range("a", "a/c", 0, i64::MAX, vec![away]);
+		let got = get_event(&store, &["a".into()], "away").unwrap().data;
+		assert_eq!((got.start.as_str(), got.end.as_str()), ("2031-10-20", "2031-10-22"));
+		assert!(got.all_day && got.guests.is_empty());
+		assert_eq!(
+			(got.location, got.video, got.my_answer, got.notes),
+			(None, None, None, None)
+		);
+	}
+
+	#[test]
+	fn an_agents_times_go_over_the_text_and_unreadable_ones_are_refused() {
+		let days = |d: &Draft| (d.all_day, d.start_date.clone(), d.end_date.clone());
+		let day = |all_day, first: &str, after: &str| (all_day, first.to_string(), after.to_string());
+
+		let mut none = Draft::default();
+		none.set_times(None, Some(" "), true).unwrap();
+		assert!(none.all_day && none.start == 0);
+		let record = draft_record(&none, "Work");
+		assert_eq!((record.start, record.end), (None, None));
+
+		let mut timed = Draft::default();
+		timed.set_times(Some("2031-10-20T15:00"), None, false).unwrap();
+		assert_eq!(timed.end - timed.start, 3600);
+		assert_eq!(days(&timed), day(false, "2031-10-20", "2031-10-21"));
+		// From the text's start to the agent's end.
+		let start = timed.start;
+		timed.set_times(None, Some("2031-10-20T17:00"), false).unwrap();
+		assert_eq!((timed.start, timed.end), (start, start + 7200));
+
+		let mut dated = Draft::default();
+		dated.set_times(Some("2031-10-20"), Some("2031-10-22"), false).unwrap();
+		assert_eq!(days(&dated), day(true, "2031-10-20", "2031-10-22"));
+		dated.set_times(Some("2031-10-20"), Some("2031-10-20"), false).unwrap();
+		assert_eq!(days(&dated), day(true, "2031-10-20", "2031-10-21"));
+
+		assert!(Draft::default().set_times(Some("tomorrow"), None, false).is_err());
+		assert!(Draft::default().set_times(None, Some("2031-10-20"), false).is_err());
+	}
+
+	#[test]
+	fn free_time_with_no_slots_is_an_empty_list() {
+		let store = Store::in_memory();
+		// An hour of working day cannot hold the eight hours asked for.
+		let free = free_time(
+			&store,
+			&["a".into()],
+			&[],
+			(540, 600),
+			Some("2031-10-20"),
+			Some(1),
+			Some(480),
+		);
+		assert!(free.unwrap().data.slots.is_empty());
+		assert!(free_time(&store, &[], &[], (540, 600), None, None, None).is_err());
+	}
+
+	#[test]
+	fn a_long_guest_list_says_how_many_it_leaves_out() {
+		let mut meeting = event("m", 0, 3600);
+		meeting.attendees = (0..LISTED_GUESTS + 3)
+			.map(|i| Attendee {
+				email: format!("{i}@x.com"),
+				name: String::new(),
+				status: "needs".into(),
+				organizer: false,
+				me: false,
+				optional: false,
+			})
+			.collect();
+		assert!(describe(&meeting, &[]).ends_with("(needs) and 3 more"));
 	}
 
 	#[test]

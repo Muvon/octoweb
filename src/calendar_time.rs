@@ -390,6 +390,19 @@ pub fn rfc3339_utc(ts: i64) -> String {
 	)
 }
 
+/// `2026-10-22T10:00:00+02:00`: the same instant as the user's clock shows it.
+pub fn rfc3339_local(ts: i64) -> String {
+	let offset = local_tm(ts).tm_gmtoff;
+	let wall = rfc3339_utc(ts + offset);
+	let (sign, minutes) = (if offset < 0 { '-' } else { '+' }, offset.abs() / 60);
+	format!(
+		"{}{sign}{:02}:{:02}",
+		wall.trim_end_matches('Z'),
+		minutes / 60,
+		minutes % 60
+	)
+}
+
 /// `20261022T080000Z`, iCalendar's UTC form.
 pub fn ical_utc(ts: i64) -> String {
 	rfc3339_utc(ts).replace(['-', ':'], "")
@@ -437,6 +450,13 @@ mod tests {
 			"CET is UTC+1"
 		);
 		assert_eq!(rfc3339_utc(utc), "2026-10-22T08:00:00Z");
+		for ts in [0, utc, utc + 61 * 86_400, -1] {
+			assert_eq!(
+				parse_rfc3339(&rfc3339_local(ts), ""),
+				Some(ts),
+				"the offset keeps the instant"
+			);
+		}
 		assert_eq!(ical_utc(utc), "20261022T080000Z");
 	}
 

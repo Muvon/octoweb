@@ -26,7 +26,7 @@ Request (a URL, then optionally what to watch):
 1. `browser_navigate` with the URL only (opens a background tab). Note the returned tab_id and the URL it landed on.
 2. A consent banner covers the page → `browser_dismiss_overlay` (it rejects; never accept).
 3. `browser_get_page_content` on that tab_id. The watched part is not in the first chunk → page with `offset` until you find it (stop at 200000 characters).
-4. Extract the watched text verbatim. Nothing specified → the main readable content, first 3000 characters. Drop relative timestamps ("3 minutes ago") and view counters that change on every load.
+4. Extract the watched text verbatim: the page's own lines, one item per line, in page order. A request that asks a question or says "report new comments" → still copy the items it is about (author and text of each), never your own summary, count or "nothing new"; no such items → `(none)`. Nothing specified → the main readable content, first 3000 characters. Drop relative timestamps ("3 minutes ago") and view counters that change on every load.
 5. `browser_close_tab` the tab.
 
 Output exactly:
@@ -55,8 +55,8 @@ It starts with LOAD FAILED → output that line verbatim and stop; touch nothing
 
 Otherwise:
 1. `remember` with query "watch-page snapshot <URL>" (the exact URL). Use the newest memory whose text starts with "watch-page snapshot <URL>"; ignore other URLs.
-2. Compare its stored text with SNAPSHOT line by line.
-3. `memorize` the new snapshot as one memory, importance 0.4, source agent_inferred, content exactly:
+2. Compare its stored text with SNAPSHOT line by line. CHANGED means the page added, removed or edited something. The same items in another order, spacing or wording of yours are UNCHANGED.
+3. `memorize` the new snapshot as one memory, content exactly:
    "watch-page snapshot <URL> ({{DATE}}) WATCH: <what>
    <SNAPSHOT text>"
    This workflow's snapshot is the one exception to the rule against storing page content.

@@ -1,9 +1,11 @@
-//! JavaScript for `browser_snapshot` — builds a compact element map with numeric refs.
+//! `browser_snapshot`: the script that maps a page's controls to numeric refs, and the
+//! reader of what it returns.
 //!
 //! The script discovers interactive elements, assigns `@N` refs, stores a
 //! `Map<string, Element>` on `window.__octoweb_refs` for subsequent tool calls
-//! (click, type, hover, etc.) to resolve by ref, and returns a compact text
-//! representation optimised for LLM token efficiency.
+//! (click, type, hover, etc.) to resolve by ref. It returns JSON holding a compact text
+//! representation optimised for LLM token efficiency, and the same elements as data.
+//! [`answer`] turns that into the tool's answer.
 //!
 //! Notes:
 //! - `__octoweb_refs` (element lookup) and `__octoweb_refkeys` (a WeakMap giving
@@ -21,6 +23,11 @@
 //! - `within` scopes the scan to one container (a dialog, a form); `diff`
 //!   returns only elements that appeared/changed/left since the last snapshot —
 //!   on a busy SPA that's the difference between 8 lines and 200.
+
+use serde::Deserialize;
+
+use crate::mcp::output::{fence_untrusted, Json, Snapshot};
+use crate::sanitize::{sanitize_text, sanitize_url};
 
 /// Default cap on emitted element lines. A dense SPA yields several hundred;
 /// past this the map costs more context than the task it is supporting.
@@ -58,15 +65,43 @@ pub fn snapshot_script(within: Option<&str>, diff: bool, find: Option<&str>, lim
 		.replace("__LIMIT__", &limit.to_string())
 }
 
+/// Read what the script's evaluation handed back: a JSON string that holds the JSON object
+/// the script built. The text is what the script wrote; the data has secrets in URLs and
+/// card numbers in values redacted.
+pub fn answer(tab_id: usize, raw: &str) -> Result<Json<Snapshot>, String> {
+	let unreadable = |e: serde_json::Error| format!("the page did not return a readable snapshot: {e}");
+	let payload: String = serde_json::from_str(raw).map_err(unreadable)?;
+	let payload: serde_json::Value = serde_json::from_str(&payload).map_err(unreadable)?;
+	if let Some(refusal) = payload["error"].as_str() {
+		return Err(refusal.to_string());
+	}
+	let text = String::deserialize(&payload["text"]).map_err(unreadable)?;
+	let mut snapshot = Snapshot::deserialize(&payload).map_err(unreadable)?;
+	snapshot.tab_id = tab_id;
+	snapshot.url = sanitize_url(&snapshot.url);
+	for element in &mut snapshot.elements {
+		element.href = element.href.as_deref().map(sanitize_url);
+		element.value = element.value.as_deref().map(sanitize_text);
+	}
+	Ok(Json::with_text(snapshot, fence_untrusted(&text)))
+}
+
 const SNAPSHOT_TEMPLATE: &str = r#"
 (function() {
   var DIFF = __DIFF__;
   var WITHIN = __WITHIN__;
   var FIND = __FIND__;
   var LIMIT = __LIMIT__;
+  var VALUE_MAX = 2000;       // chars of a field's value in the data; lines cut shorter
+  // A cut can split a surrogate pair, and Rust cannot parse the lone half.
+  function encode(payload) {
+    return JSON.stringify(payload, function (k, v) {
+      return typeof v === 'string' && v.toWellFormed ? v.toWellFormed() : v;
+    });
+  }
   var root = __ROOT__;
   if (WITHIN !== null && !root) {
-    return 'within: no element matched ' + WITHIN + ' — re-snapshot without `within`, or fix the selector.';
+    return encode({ error: 'within: no element matched ' + WITHIN + ' — re-snapshot without `within`, or fix the selector.' });
   }
   if (!root) root = document;
 
@@ -88,6 +123,7 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   var refs = new Map();       // ref -> element (this snapshot's actionable set)
   var seen = new WeakSet();
   var cur = {};               // ref -> line
+  var data = {};              // ref -> the same element as data
   var order = [];             // refs in document order
   var hiddenControls = 0;
   var crossFrames = 0;        // iframes we could not see into (cross-origin)
@@ -178,6 +214,15 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     return false;
   }
 
+  // innerText keeps a space between blocks; placeholder nodes (Medium's
+  // "Title" / "Tell your story…") are not content.
+  function editorText(el) {
+    var ce = el.innerText || el.textContent || '';
+    Array.prototype.forEach.call(el.querySelectorAll('[class*="placeholder" i],[class*="defaultvalue" i]'),
+      function (p) { ce = ce.replace(p.innerText || p.textContent, ''); });
+    return ce.trim().replace(/\s+/g, ' ');
+  }
+
   function getAttrs(el) {
     var parts = [];
     var tag = el.tagName.toLowerCase();
@@ -211,25 +256,49 @@ const SNAPSHOT_TEMPLATE: &str = r#"
       // textareas get val= above; give the editors the same, or "re-read each
       // part before you submit" is not executable on the sites that use them.
       if (!isSensitiveInput(el)) {
-        // innerText keeps a space between blocks; placeholder nodes (Medium's
-        // "Title" / "Tell your story…") are not content.
-        var ce = el.innerText || el.textContent || '';
-        Array.prototype.forEach.call(el.querySelectorAll('[class*="placeholder" i],[class*="defaultvalue" i]'),
-          function (p) { ce = ce.replace(p.innerText || p.textContent, ''); });
-        ce = ce.trim().replace(/\s+/g, ' ');
+        var ce = editorText(el);
         parts.push('val=' + (ce.length > 40 ? ce.substring(0, 40) + '…' : ce));
       }
     }
     return parts.length ? ' ' + parts.join(' ') : '';
   }
 
-  function record(el, role, textOverride) {
+  // Keys follow `output::Element`; one with nothing to say is left out.
+  function describe(el, ref, role, text) {
+    var o = { ref: ref, role: role, name: text };
+    if (role === 'clickable') return o;
+    var tag = el.tagName.toLowerCase();
+    var value = '';
+    // An SVG link's href is an object, not a URL.
+    if (tag === 'a' && typeof el.href === 'string' && el.href) o.href = el.href;
+    if (tag === 'input' && el.type && el.type !== 'text') o.type = el.type;
+    if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) o.checked = el.checked;
+    else {
+      var aria = el.getAttribute('aria-checked');
+      if (aria === 'true' || aria === 'false') o.checked = aria === 'true';
+    }
+    if (tag === 'select') {
+      o.options = Array.from(el.options).map(function (opt) { return { value: opt.value, label: opt.text.trim() }; });
+    }
+    if (!isSensitiveInput(el)) {
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') value = el.value;
+      else if (el.isContentEditable) value = editorText(el);
+    }
+    if (value) o.value = value.substring(0, VALUE_MAX);
+    if (el.disabled) o.disabled = true;
+    if (el.required) o.required = true;
+    if (el.readOnly) o.readonly = true;
+    return o;
+  }
+
+  function record(el, role) {
     var ref = assignRef(el);
     refs.set(ref, el);
-    var text = textOverride != null ? textOverride : getText(el);
+    var text = getText(el);
     var attrs = role === 'clickable' ? '' : getAttrs(el);
     var textPart = text ? ' "' + text.replace(/"/g, '\\"') + '"' : '';
     cur[ref] = ref + ' ' + role + textPart + attrs;
+    data[ref] = describe(el, ref, role, text);
     order.push(ref);
   }
 
@@ -292,11 +361,14 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     if (st.display === 'none' || st.visibility === 'hidden') return '';
     return clean(el.innerText, n);
   }
-  var state = [];
+  var state = [], headings = [], notices = [];
   var heads = [], hs = document.querySelectorAll('h1,h2,h3');
   for (var h = 0; h < hs.length && heads.length < 6; h++) {
     var ht = visibleText(hs[h], 80);
-    if (ht) heads.push(hs[h].tagName.toLowerCase() + ' "' + ht.replace(/"/g, '\\"') + '"');
+    if (ht) {
+      headings.push(ht);
+      heads.push(hs[h].tagName.toLowerCase() + ' "' + ht.replace(/"/g, '\\"') + '"');
+    }
   }
   if (heads.length) state.push(heads.join(' · '));
   var live = document.querySelectorAll('[role=alert],[role=status],[aria-live=polite],[aria-live=assertive],[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]');
@@ -306,6 +378,7 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     if (!lt) continue;
     var lrole = live[l].getAttribute('role') || (live[l].tagName === 'DIALOG' ? 'dialog' : (live[l].getAttribute('aria-modal') ? 'dialog' : 'live'));
     state.push(lrole + ': "' + lt.replace(/"/g, '\\"') + '"');
+    notices.push(lrole + ': ' + lt);
     liveSeen++;
   }
 
@@ -348,31 +421,22 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   }
 
   // Diff against the previous snapshot of this tab, then store the new baseline.
-  var outLines;
-  if (DIFF) {
-    outLines = [];
-    for (var oi = 0; oi < order.length; oi++) {
-      var rref = order[oi];
-      if (cur[rref] !== prev[rref]) outLines.push(cur[rref]);
-    }
-  } else {
-    outLines = order.map(function (r) { return cur[r]; });
-  }
+  // Refs are filtered, not lines: text and data come from the same list.
+  var outRefs = DIFF ? order.filter(function (r) { return cur[r] !== prev[r]; }) : order;
   Object.defineProperty(window, '__octoweb_snaplines', { value: nextLines, configurable: true });
 
   // Filter, then cap. Both are about the caller's context budget: a dense app
   // yields hundreds of lines, and an agent that spends its window on the map
   // has none left for the task.
-  var matched = outLines.length;
   if (FIND) {
     var needle = FIND.toLowerCase();
-    outLines = outLines.filter(function (l) { return l.toLowerCase().indexOf(needle) !== -1; });
-    matched = outLines.length;
+    outRefs = outRefs.filter(function (r) { return cur[r].toLowerCase().indexOf(needle) !== -1; });
   }
+  var matched = outRefs.length;
   var dropped = 0;
-  if (LIMIT > 0 && outLines.length > LIMIT) {
-    dropped = outLines.length - LIMIT;
-    outLines = outLines.slice(0, LIMIT);
+  if (LIMIT > 0 && outRefs.length > LIMIT) {
+    dropped = outRefs.length - LIMIT;
+    outRefs = outRefs.slice(0, LIMIT);
   }
 
   // The document scroller is often not the one that scrolls: app shells put the
@@ -426,9 +490,9 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     }
     return null;
   }
-  var hiddenNote = '';
+  var hiddenLines = [];
   if (FIND && !DIFF && matched === 0 && hiddenMatches.length) {
-    var notes = hiddenMatches.map(function (h) {
+    var found = hiddenMatches.map(function (h) {
       var line = 'not rendered: ' + getRole(h) + ' "' + getText(h).replace(/"/g, '\\"') + '"';
       var op = opener(h);
       if (!op) return { line: line + ' — present but not displayed in this state of the page; clicking it fails' };
@@ -436,25 +500,160 @@ const SNAPSHOT_TEMPLATE: &str = r#"
       nextRefs.set(oref, op);
       return { opens: true, line: line + ' — in a closed menu: browser_click ' + oref + ' ' + getRole(op) + ' "' + getText(op).replace(/"/g, '\\"') + '" to open it, then find again' };
     });
-    notes.sort(function (a, b) { return (b.opens ? 1 : 0) - (a.opens ? 1 : 0); });
-    hiddenNote = notes.map(function (n) { return n.line; }).join('\n');
+    found.sort(function (a, b) { return (b.opens ? 1 : 0) - (a.opens ? 1 : 0); });
+    hiddenLines = found.map(function (f) { return f.line; });
   }
-  if (dropped) header += ' — showing first ' + LIMIT + ', +' + dropped + ' more (narrow with find:"text" or within:"<selector>", or raise limit)';
-  if (hiddenControls) header += ' +' + hiddenControls + ' present-but-hidden controls (auto-hiding UI: browser_hover a visible element or the page centre to reveal, then re-snapshot)';
-  if (crossFrames) header += ' +' + crossFrames + ' cross-origin frame(s) NOT scannable' + (crossFrameUrls.length ? ' (' + crossFrameUrls.join(' ') + ')' : '') + ' — browser_navigate to the frame URL to work inside it';
+  var notes = [];
+  function note(joint, sentence) {
+    header += joint + sentence;
+    notes.push(sentence);
+  }
+  if (dropped) note(' — ', 'showing first ' + LIMIT + ', +' + dropped + ' more (narrow with find:"text" or within:"<selector>", or raise limit)');
+  if (hiddenControls) note(' +', hiddenControls + ' present-but-hidden controls (auto-hiding UI: browser_hover a visible element or the page centre to reveal, then re-snapshot)');
+  if (crossFrames) note(' +', crossFrames + ' cross-origin frame(s) NOT scannable' + (crossFrameUrls.length ? ' (' + crossFrameUrls.join(' ') + ')' : '') + ' — browser_navigate to the frame URL to work inside it');
+  notes = notes.concat(hiddenLines);
 
   var out = [meta];
   if (state.length) out.push(state.join('\n'));
   out.push(header);
-  if (outLines.length) out.push(outLines.join('\n'));
-  if (hiddenNote) out.push(hiddenNote);
-  return out.join('\n');
+  if (outRefs.length) out.push(outRefs.map(function (r) { return cur[r]; }).join('\n'));
+  out = out.concat(hiddenLines);
+  return encode({
+    text: out.join('\n'),
+    url: location.href,
+    title: document.title,
+    headings: headings,
+    notices: notices,
+    elements: outRefs.map(function (r) { return data[r]; }),
+    total: matched,
+    removed: DIFF ? removed : [],
+    notes: notes
+  });
 })()
 "#;
 
 #[cfg(test)]
 mod tests {
-	use super::snapshot_script;
+	use super::{answer, snapshot_script};
+	use crate::mcp::output::Snapshot;
+
+	/// The callback value: the script's JSON, encoded once more by WebKit.
+	fn callback(payload: serde_json::Value) -> String {
+		serde_json::to_string(&payload.to_string()).unwrap()
+	}
+
+	fn page(elements: serde_json::Value) -> serde_json::Value {
+		serde_json::json!({
+			"text": "page: https://example.com",
+			"url": "https://example.com/?token=abc",
+			"title": "Example",
+			"headings": ["Sign in"],
+			"notices": ["alert: Wrong code"],
+			"elements": elements,
+			"total": 3,
+			"removed": ["@9"],
+			"notes": ["showing first 1, +2 more"],
+		})
+	}
+
+	fn data(raw: &str) -> Snapshot {
+		answer(7, raw).expect("a snapshot").data
+	}
+
+	#[test]
+	fn answer_reads_a_full_payload() {
+		let snapshot = data(&callback(page(serde_json::json!([{
+			"ref": "@1", "role": "combobox", "name": "Country", "value": "4111 1111 1111 1111",
+			"href": "https://example.com/next?token=secret&page=2", "type": "search", "checked": false,
+			"disabled": true, "required": true, "readonly": true,
+			"options": [{"value": "ua", "label": "Ukraine"}],
+		}]))));
+		assert_eq!(snapshot.tab_id, 7);
+		assert_eq!(snapshot.url, "https://example.com/?token=[REDACTED]");
+		assert_eq!(snapshot.headings, ["Sign in"]);
+		assert_eq!(snapshot.notices, ["alert: Wrong code"]);
+		assert_eq!(snapshot.total, 3);
+		assert_eq!(snapshot.removed, ["@9"]);
+		assert_eq!(snapshot.notes.len(), 1);
+		let element = &snapshot.elements[0];
+		assert_eq!(
+			element.href.as_deref(),
+			Some("https://example.com/next?token=[REDACTED]&page=2")
+		);
+		assert!(!element.value.as_deref().unwrap().contains("4111 1111 1111 1111"));
+		assert_eq!(element.checked, Some(false));
+		assert!(element.disabled && element.required && element.readonly);
+		assert_eq!(element.options[0].label, "Ukraine");
+	}
+
+	#[test]
+	fn answer_accepts_absent_keys() {
+		let snapshot = data(&callback(page(
+			serde_json::json!([{"ref": "@1", "role": "button", "name": ""}]),
+		)));
+		let element = &snapshot.elements[0];
+		assert!(element.value.is_none() && element.href.is_none() && element.r#type.is_none());
+		assert!(element.checked.is_none() && element.options.is_empty());
+		assert!(!element.disabled && !element.required && !element.readonly);
+	}
+
+	#[test]
+	fn answer_refuses_what_is_not_a_snapshot() {
+		let refused = callback(serde_json::json!({"error": "within: no element matched"}));
+		assert_eq!(answer(1, &refused).unwrap_err(), "within: no element matched");
+		for garbage in ["", "not json", "\"not json\"", "\"{}\""] {
+			assert!(
+				answer(1, garbage).unwrap_err().contains("readable snapshot"),
+				"{garbage}"
+			);
+		}
+	}
+
+	/// Runs the script over a stand-in DOM, so that its payload and `answer` cannot drift apart.
+	#[test]
+	fn script_payload_is_read_back() {
+		const DOM: &str = r#"
+			function el(tag, props) {
+				var attrs = props.attrs || {};
+				return Object.assign({
+					tagName: tag, offsetParent: {}, labels: [], type: '', name: '', id: '', innerText: '',
+					getAttribute: function (n) { return n in attrs ? attrs[n] : null; },
+					getBoundingClientRect: function () { return { width: 10, height: 10 }; },
+					closest: function () { return null; },
+					querySelector: function () { return null; }
+				}, props);
+			}
+			var controls = [
+				el('INPUT', { type: 'password', value: 'hunter2', attrs: { placeholder: 'Password' } }),
+				el('INPUT', { type: 'text', value: 'x'.repeat(100), required: true, attrs: { 'aria-label': 'Query' } })
+			];
+			var window = {}, location = { href: 'https://example.com/' };
+			var getComputedStyle = function () { return {}; };
+			var document = {
+				title: 'Stand-in',
+				scrollingElement: { scrollTop: 0, scrollHeight: 100, clientHeight: 100 },
+				querySelectorAll: function (s) { return s.indexOf('a[href],') === 0 ? controls : []; }
+			};
+		"#;
+		let source = format!(
+			"{DOM}\nprocess.stdout.write(JSON.stringify({}));",
+			snapshot_script(None, false, None, 200)
+		);
+		let Some(out) = crate::a2ui_js::run_node("snapshot_payload", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let snapshot = data(&String::from_utf8_lossy(&out.stdout));
+		assert_eq!(snapshot.title, "Stand-in");
+		assert_eq!(snapshot.total, 2);
+		let [password, query] = &snapshot.elements[..] else {
+			panic!("two elements, got {:?}", snapshot.elements);
+		};
+		assert_eq!((password.name.as_str(), password.value.as_deref()), ("Password", None));
+		assert_eq!(password.r#type.as_deref(), Some("password"));
+		assert_eq!(query.value.as_deref().map(str::len), Some(100));
+		assert!(query.required && query.r#type.is_none());
+	}
 
 	#[test]
 	fn root_expression_by_mode() {

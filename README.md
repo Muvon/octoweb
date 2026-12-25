@@ -36,7 +36,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard �
 
 2. **AI assistant built in** — Not an extension, not a tab. A sidebar overlay powered by a local [octomind](https://github.com/muvon/octomind) agent server. Ask questions about the current page, get code explanations, summarize content — all without leaving the browser.
 
-3. **MCP server inside the browser** — Your AI tools can actually *drive* the browser. Octoweb runs an MCP server on `localhost:3434/mcp` that exposes 38 tools for navigation, tab management, page interaction, content extraction, and mail. Point Claude Desktop or any MCP client at it and watch it browse.
+3. **MCP server inside the browser** — Your AI tools can actually *drive* the browser. Octoweb runs an MCP server on `localhost:3434/mcp` that exposes 47 tools for navigation, tab management, page interaction, content extraction, mail, calendar and tasks. Point Claude Desktop or any MCP client at it and watch it browse.
 
 ---
 
@@ -164,7 +164,7 @@ The learning agent runs as its own `octoweb:learning` session on the shared octo
 
 ## MCP server (AI browser control)
 
-octoweb runs an MCP server on `localhost:3434/mcp`. Any MCP-compatible AI client — Claude Desktop, octomind itself, your own scripts — can use it to control the browser directly.
+octoweb runs an MCP server on `localhost:3434/mcp`. Any MCP-compatible AI client — Claude Desktop, octomind itself, your own scripts — can use it to control the browser directly. Every tool returns typed data (`outputSchema` and `structuredContent`) beside the readable text, so an agent that writes scripts can filter a result and pass it to the next call in the same script.
 
 ```
 Claude Desktop / octomind / any MCP client
@@ -199,7 +199,7 @@ Claude Desktop / octomind / any MCP client
 | `browser_fill_form` | Fill several fields — and optionally submit — in one call |
 | `browser_dismiss_overlay` | Dismiss cookie/consent overlays — prefers Reject/Decline, never auto-accepts |
 | `browser_hover` | Hover with full pointer + mouse event sequence |
-| `browser_scroll` | Scroll the window, or an element's scrollable container via `selector`. Scrolling the window returns the resulting position and whether it hit the bottom |
+| `browser_scroll` | Scroll the window, or an element's scrollable container via `selector`. Returns the resulting position and whether it hit the bottom |
 | `browser_press_key` | Press a key; Enter on a form input submits like a real keypress |
 | `browser_select_option` | Select an option in a `<select>` by value or label |
 | `browser_screenshot` | Take a screenshot (`full_page: true` for entire page) |
@@ -224,7 +224,7 @@ Claude Desktop / octomind / any MCP client
 | `tasks_add` | Add a task to the workspace notes, with an optional due date and details |
 | `calendar_list_events` | The workspace's calendar events, local time |
 | `calendar_get_event` | One event in full: guests and answers, video link, notes (fenced as untrusted) |
-| `calendar_find_free_time` | Free working-hours slots over the next working days, as pasteable text |
+| `calendar_find_free_time` | Free working-hours slots over the next working days, as data and as pasteable text |
 | `calendar_draft_event` | Open a filled-in event in the calendar pane for the user to add — never creates or invites |
 | `render_ui` | Draw an interactive A2UI surface (forms, approval cards, live views) in the AI sidebar and block until the user clicks |
 

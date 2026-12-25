@@ -358,7 +358,9 @@ already uses, and a message cannot close that wrapper early.
 - **AI-7** MCP shall expose `mail_search`, `mail_read_thread`,
   `mail_list_inbox` and `mail_create_draft` to agents of the workspace whose
   accounts they touch; there shall be no MCP tool that sends, archives or
-  deletes mail.
+  deletes mail. Results are typed: conversations carry the account and thread
+  the other mail tools take, and the inbox is one list that names each
+  conversation's section. Message bodies stay inside the untrusted wrapper.
 - **AI-8** AI features shall be off until the user turns them on in Settings →
   Mail, with a line saying mail text is sent to the configured agent.
 

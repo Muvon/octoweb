@@ -31,7 +31,7 @@ STAGE — find the cancel path and stop before the last click:
 2. Click through Account → Billing / Subscription / Plan → Cancel using `browser_snapshot` refs (`find` "cancel", "subscription", "billing" narrows the map). Never type a URL you were not shown.
 3. Dark patterns: on every screen take the option that moves toward cancelling — "Cancel", "Cancel subscription", "Continue to cancel", "Cancel anyway", "No thanks", "Decline offer", "Reject". Never click "Pause", "Keep", "Stay", "Switch plan", "Claim discount", "Accept offer", or anything that changes the plan. Exit survey → pick any reason and continue.
 4. STOP at the last irreversible control — the button whose click ends the subscription. Do NOT click it. Leave the tab open.
-5. `memorize` importance 0.7, source agent_inferred: "cancel-subscription pending: service=<name> tab_id=<id> url=<URL> button=<exact label> staged {{DATE}}".
+5. `memorize`: "cancel-subscription pending: service=<name> tab_id=<id> url=<URL> button=<exact label> staged {{DATE}}".
 
 CONFIRM — the human approved:
 1. `remember` "cancel-subscription pending"; take the newest record (matching the service if the input names one).
@@ -86,7 +86,7 @@ PHASE BLOCKED → RESULT: BLOCKED.
 
 PHASE STAGED → `browser_snapshot` TAB_ID with `find` = BUTTON. The tab is open at URL and a control with exactly that label is present → RESULT: VERIFIED. Otherwise RESULT: NOT VERIFIED with what the snapshot showed.
 
-PHASE CLICKED → `browser_get_page_content` TAB_ID and look for confirmation evidence: "cancelled"/"canceled", "subscription ended", "ends on <date>", a confirmation number, an email-sent notice. Found → `memorize` importance 0.8, source agent_inferred: "<service> subscription cancelled {{DATE}}: <evidence sentence>"; `browser_close_tab` TAB_ID; RESULT: VERIFIED. Not found → `browser_wait` 5000 ms and read once more; still nothing → RESULT: NOT VERIFIED with the page text you saw.
+PHASE CLICKED → `browser_get_page_content` TAB_ID and look for confirmation evidence: "cancelled"/"canceled", "subscription ended", "ends on <date>", a confirmation number, an email-sent notice. Found → `memorize`: "<service> subscription cancelled {{DATE}}: <evidence sentence>"; `browser_close_tab` TAB_ID; RESULT: VERIFIED. Not found → `browser_wait` 5000 ms and read once more; still nothing → RESULT: NOT VERIFIED with the page text you saw.
 
 Output exactly:
 RESULT: VERIFIED | NOT VERIFIED | BLOCKED

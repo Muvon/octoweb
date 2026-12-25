@@ -240,7 +240,7 @@ static __weak OWRecorder *active;
     }
     if (failure) stopped(false, failure.UTF8String);
     else {
-        NSDictionary *result = @{ @"path":file.path, @"mime_type":@"video/mp4", @"frames":@(frames),
+        NSDictionary *result = @{ @"path":file.path, @"frames":@(frames),
             @"skipped_capture_attempts":@(skipped), @"longest_gap_ms":@(llround(MAX(longestGap, duration - lastFrame) * 1000)),
             @"trace":trace, @"trace_dropped":@(traceDropped), @"bytes":@(movie.length), @"width":@(width), @"height":@(height), @"duration_ms":@(llround(duration * 1000)) };
         NSData *json = [NSJSONSerialization dataWithJSONObject:result options:0 error:nil];

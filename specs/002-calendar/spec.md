@@ -235,9 +235,13 @@ or sends.
 
 - **AGT-1** MCP shall expose `calendar_list_events`, `calendar_get_event`,
   `calendar_find_free_time` and `calendar_draft_event` to agents of the
-  workspace whose calendars they read.
+  workspace whose calendars they read. Results are typed: times are RFC 3339
+  in local time, all-day events give their first day and the day after the
+  last, and both fit `calendar_draft_event` as they are.
 - **AGT-2** `calendar_draft_event` shall only open a filled-in form in the
-  pane; nothing is created and no invitation sent until the user saves.
+  pane; nothing is created and no invitation sent until the user saves. A
+  start or end it cannot read shall be an error, and a start that is a date
+  without a time shall make an all-day event.
   There shall be no MCP tool that creates, changes, deletes or answers.
 - **AGT-3** Event notes reach agents inside the untrusted wrapper.
 

@@ -1,8 +1,9 @@
 //! Main-thread bridge to the tab-scoped AVFoundation recorder.
+use crate::mcp::output::{TabRef, VideoClip};
+use crate::mcp::Reply;
 use block2::{Block, RcBlock};
 use objc2::{rc::Retained, runtime::AnyObject};
 use std::{cell::RefCell, ffi::CStr, os::raw::c_char};
-use tokio::sync::oneshot;
 use wry::WebViewExtMacOS;
 
 extern "C" {
@@ -14,22 +15,40 @@ pub fn cancel() {
 	unsafe { octoweb_cancel_video() };
 }
 
-pub fn record(wv: &wry::WebView, tab_id: usize, fps: Option<u32>, response: oneshot::Sender<Result<String, String>>) {
+/// Begin recording. Answered after the first frame.
+pub fn start(wv: &wry::WebView, tab_id: usize, fps: u32, response: Reply<TabRef>) {
+	call(wv, fps, response, move |_| Ok(TabRef { tab_id }));
+}
+
+/// Finish the recording. A clip nobody can receive any more is deleted.
+pub fn stop(wv: &wry::WebView, response: Reply<VideoClip>) {
+	call(wv, STOP, response, |clip| {
+		serde_json::from_str(clip).map_err(|e| format!("Unreadable recorder result: {e}"))
+	});
+}
+
+/// The frame rate that tells the recorder to finish instead of begin.
+const STOP: u32 = 0;
+
+fn call<T: 'static>(
+	wv: &wry::WebView,
+	fps: u32,
+	response: Reply<T>,
+	read: impl Fn(&str) -> Result<T, String> + 'static,
+) {
 	let tx = RefCell::new(Some(response));
 	let callback = RcBlock::new(move |success: i32, message: *const c_char| -> i32 {
 		let reply = if message.is_null() {
 			Err("No response from video recorder".into())
-		} else if success != 0 && fps.is_some() {
-			Ok(serde_json::json!({ "tab_id": tab_id, "state": "recording" }).to_string())
 		} else {
-			let text = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+			let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
 			if success != 0 {
-				Ok(text)
+				read(&text)
 			} else {
-				Err(text)
+				Err(text.into_owned())
 			}
 		};
 		tx.take().is_some_and(|tx| tx.send(reply).is_ok()) as i32
 	});
-	unsafe { octoweb_record_video(Retained::as_ptr(&wv.webview()).cast(), fps.unwrap_or(0), &callback) };
+	unsafe { octoweb_record_video(Retained::as_ptr(&wv.webview()).cast(), fps, &callback) };
 }
