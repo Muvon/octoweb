@@ -48,6 +48,10 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
+      - uses: muvon/ci-workflow/actions/rust-cache@master
+        with:
+          key: build
+
       - name: Build debug
         run: cargo build --locked
 
@@ -70,6 +74,10 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+
+      - uses: muvon/ci-workflow/actions/rust-cache@master
+        with:
+          key: e2e
 
       - name: Build release
         run: cargo build --locked --release
