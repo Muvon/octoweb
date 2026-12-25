@@ -63,7 +63,11 @@ pub fn snapshot_script(within: Option<&str>, diff: bool, find: Option<&str>, lim
 		.replace("__DIFF__", if diff { "true" } else { "false" })
 		.replace("__FIND__", &find_expr)
 		.replace("__LIMIT__", &limit.to_string())
+		.replace("__URL_SHOWN__", &URL_SHOWN.to_string())
 }
+
+/// Characters of the page's address in the text's first line.
+const URL_SHOWN: usize = 150;
 
 /// Read what the script's evaluation handed back: a JSON string that holds the JSON object
 /// the script built. The text is what the script wrote; the data has secrets in URLs and
@@ -78,7 +82,10 @@ pub fn answer(tab_id: usize, raw: &str) -> Result<Json<Snapshot>, String> {
 	let text = String::deserialize(&payload["text"]).map_err(unreadable)?;
 	let mut snapshot = Snapshot::deserialize(&payload).map_err(unreadable)?;
 	snapshot.tab_id = tab_id;
-	snapshot.url = sanitize_url(&snapshot.url);
+	let url = sanitize_url(&snapshot.url);
+	let shown = |url: &str| url.chars().take(URL_SHOWN).collect::<String>();
+	let text = text.replacen(&shown(&snapshot.url), &shown(&url), 1);
+	snapshot.url = url;
 	for element in &mut snapshot.elements {
 		// A redacted address opens the wrong page, so it is left out rather than altered.
 		element.href = element.href.take().filter(|href| sanitize_url(href) == *href);
@@ -480,7 +487,7 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   }
   var sc = scroller();
   var se = sc.el;
-  var meta = 'page: ' + location.href.substring(0, 150)
+  var meta = 'page: ' + location.href.substring(0, __URL_SHOWN__)
     + (document.title ? ' | title: ' + clean(document.title, 80) : '')
     + (WITHIN !== null ? ' | within: ' + WITHIN : '')
     + ' | viewport ' + Math.round(se.scrollTop) + '-' + Math.round(se.scrollTop + se.clientHeight)
@@ -557,7 +564,7 @@ mod tests {
 	use rmcp::handler::server::tool::IntoCallToolResult;
 	use rmcp::model::CallToolResponse;
 
-	use super::{answer, snapshot_script};
+	use super::{answer, snapshot_script, URL_SHOWN};
 	use crate::mcp::output::Snapshot;
 
 	/// Stands in for the page; a test fills `controls`.
@@ -641,6 +648,24 @@ mod tests {
 		assert_eq!(element.checked, Some(false));
 		assert!(element.disabled && element.required && element.readonly);
 		assert_eq!(element.options[0].label, "Ukraine");
+	}
+
+	#[test]
+	fn a_secret_in_the_address_stays_out_of_the_text_too() {
+		for url in [
+			"https://example.com/#access_token=secret".to_string(),
+			// The first line shows the address cut, here in the middle of the secret.
+			format!("https://example.com/{}?token=secretsecret", "a".repeat(URL_SHOWN - 30)),
+		] {
+			let shown: String = url.chars().take(URL_SHOWN).collect();
+			let raw = callback(serde_json::json!({
+				"url": url, "title": "", "headings": [], "notices": [], "elements": [], "total": 0, "removed": [], "notes": [],
+				"text": format!("page: {shown} | viewport 0-10 of 10px"),
+			}));
+			let text = text_block(&raw);
+			assert!(!text.contains("secre"), "{text}");
+			assert!(text.contains("| viewport 0-10"), "{text}");
+		}
 	}
 
 	#[test]

@@ -4223,8 +4223,9 @@ fn main() {
 				loop {
 					std::thread::sleep(std::time::Duration::from_millis(150));
 					let mut guard = arc_wd.lock().unwrap();
-					if guard.is_none() {
-						return; // the effect probe already answered
+					// Answered by the effect probe, or left to the page the action leads to.
+					if guard.is_none() || ctx_wd.on_its_way.load(Ordering::Acquire) {
+						return;
 					}
 					if ctx_wd.left_the_document() {
 						drop(guard);
@@ -7535,23 +7536,26 @@ fn main() {
                                 restoring_tabs.remove(&target_id);
                                 if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
                                     let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
-                                    let was_at = view_address(&*wv.webview());
+                                    let mut was_at = view_address(&*wv.webview());
                                     let _ = wv.load_url(&resolved);
                                     let mut tabs = workspace_manager.at(ws_idx).tabs.lock().unwrap();
-                                    let page = tabs.tabs().iter().find(|t| t.id == target_id).map(|t| (t.url.clone(), t.title.clone()));
+                                    let mut page = tabs.tabs().iter().find(|t| t.id == target_id).map(|t| (t.url.clone(), t.title.clone()));
                                     if tabs.update_url(target_id, resolved.clone()) {
                                         history_save_at.get_or_insert(
                                             std::time::Instant::now() + std::time::Duration::from_secs(60),
                                         );
                                     }
                                     drop(tabs);
-                                    // Only the latest navigate gets to resolve.
+                                    // Only the latest navigate gets to resolve. The page to fall back
+                                    // on is the one from before the first: the others never loaded.
                                     let waiting = arrivals.entry(target_id).or_default();
-                                    waiting.retain(|arrival| {
-                                        if arrival.navigate.is_some() {
-                                            arrival.ctx.answer(Err("Superseded by new navigation".into()));
-                                        }
-                                        arrival.navigate.is_none()
+                                    waiting.retain_mut(|arrival| {
+                                        let Some(replaced) = arrival.navigate.take() else {
+                                            return true;
+                                        };
+                                        (was_at, page) = (replaced.was_at, replaced.page);
+                                        arrival.ctx.answer(Err("Superseded by new navigation".into()));
+                                        false
                                     });
                                     waiting.push(Arrival::of_navigate(ctx, Navigate { asked: resolved, was_at, page }));
                                 } else {
@@ -7804,7 +7808,7 @@ fn main() {
                                 // stale / missing / detached / occluded:<what> / disabled).
                                 // Phase 2 (native): trusted mouse events at that point.
                                 // Phase 3 (JS): effect probe → one-line "what changed" summary.
-                                let script = dom_actions::click_locate_script(&selector);
+                                let script = dom_actions::click_locate_script(&selector, expect.as_deref());
                                 let ctx = ActionCtx::new(id, wv, response, &proxy, deadline);
                                 let ctx_wd = ctx.clone();
                                 let expect_wd = expect.clone();
@@ -7858,7 +7862,7 @@ fn main() {
                             if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
                                 // Same three phases as Click; the native event is a mouse move,
                                 // which is what real CSS :hover and JS hover menus react to.
-                                let script = dom_actions::hover_locate_script(&selector);
+                                let script = dom_actions::hover_locate_script(&selector, expect.as_deref());
                                 let ctx = ActionCtx::new(id, wv, response, &proxy, deadline);
                                 let ctx_wd = ctx.clone();
                                 let expect_wd = expect.clone();
@@ -8040,7 +8044,7 @@ fn main() {
                                     from.as_deref(),
                                     days,
                                     query.as_deref(),
-                                    calendar::not_covered(&cfg, &keys, &calendar_status),
+                                    calendar::not_covered(&cfg, &engine.store().calendars(&keys), &keys, &calendar_status),
                                 ));
                             }
                             calendar::McpRequest::Get { key, response } => {
@@ -8055,7 +8059,7 @@ fn main() {
                                     from.as_deref(),
                                     days,
                                     minutes,
-                                    calendar::not_covered(&cfg, &keys, &calendar_status),
+                                    calendar::not_covered(&cfg, &engine.store().calendars(&keys), &keys, &calendar_status),
                                 ));
                             }
                             calendar::McpRequest::Draft { text, draft, start, end, response } => {
@@ -8099,7 +8103,7 @@ fn main() {
                         if notes_visible && workspace_manager.active().id == ws {
                             let p = proxy.clone();
                             let list = Mutex::new(Some(AppEvent::ListTasks { ws, done, response }));
-                            let _ = notes_wv.evaluate_script_with_callback("window.__notesFlush()", move |_| {
+                            let _ = notes_wv.evaluate_script_with_callback("window.__notesSave()", move |_| {
                                 if let Some(list) = list.lock().unwrap().take() {
                                     let _ = p.send_event(list);
                                 }
@@ -8421,7 +8425,7 @@ fn main() {
                             // effect capture. Phase 2 (native): trusted key down/up — native
                             // default actions apply (Enter submits, Space activates, Tab moves
                             // focus, characters insert). Phase 3 (JS): effect probe.
-                            let script = dom_actions::key_focus_script(selector.as_deref());
+                            let script = dom_actions::key_focus_script(selector.as_deref(), expect.as_deref());
                             let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
                             let ctx_wd = ctx.clone();
                             let expect_wd = expect.clone();
@@ -13820,8 +13824,11 @@ fn main() {
 
             // ── WebContent process terminated (OS killed XPC process) ────────
             Event::UserEvent(AppEvent::WebContentTerminated(tab_id)) => {
+                let mut unwanted = false;
                 for arrival in arrivals.remove(&tab_id).unwrap_or_default() {
-                    arrival.ctx.answer(Err("The page's process crashed while it was loading".into()));
+                    unwanted |= tab_id != active_wv_id && arrival.navigate.is_some_and(|n| n.page.is_none());
+                    let left = if unwanted { " No tab was left open." } else { "" };
+                    arrival.ctx.answer(Err(format!("The page's process crashed while it was loading.{left}")));
                 }
                 // Prefer the deferred URL (mid-snapshot-restore) over TabManager
                 // since the latter may transiently hold "about:blank".
@@ -13850,6 +13857,12 @@ fn main() {
                     })
                     .unwrap_or((None, 0));
                 crash_report::log_webcontent_terminated(tab_id, loggable_url, pid, rss_mb);
+                // The caller got no tab id to close it with.
+                if let Some(ws_idx) = workspace_manager.index_of_tab(tab_id).filter(|_| unwanted) {
+                    drop_tab!(ws_idx, tab_id, "Tab closed");
+                    refresh_overlay!();
+                    return;
+                }
                 // A page that reliably kills its WebContent process used to be
                 // reloaded forever, spawning XPC processes as fast as the OS
                 // killed them, with nothing on screen to say so. Reload once,
@@ -15956,6 +15969,8 @@ struct ActionCtx {
 	deadline: std::time::Instant,
 	/// Only the watchdog knows how much was typed when another page loads, so it alone answers then.
 	typing: bool,
+	/// An `Arrival` has the reply now, and answers by `deadline` however slow the server is.
+	on_its_way: Arc<AtomicBool>,
 }
 
 impl ActionCtx {
@@ -15976,6 +15991,7 @@ impl ActionCtx {
 			proxy: proxy.clone(),
 			deadline,
 			typing: false,
+			on_its_way: Arc::default(),
 		}
 	}
 
@@ -16009,6 +16025,7 @@ impl ActionCtx {
 	/// Answer with `outcome` and the page the tab is on its way to, once that has settled.
 	/// `from`: see `Trip::new`.
 	fn answer_on_arrival(&self, outcome: ActionOutcome, from: Option<u64>) {
+		self.on_its_way.store(true, Ordering::Release);
 		let arrival = Arrival::new(self.clone(), outcome, from);
 		let _ = self.proxy.send_event(AppEvent::McpArrival(Box::new(arrival)));
 	}
@@ -17254,10 +17271,10 @@ mod chrome_js_syntax_tests {
 		// ever shows up as an MCP error from a live page.
 		use crate::dom_actions as d;
 		let cases: Vec<(&str, String)> = vec![
-			("click_locate", d::click_locate_script("@1")),
-			("hover_locate", d::hover_locate_script("#a")),
-			("key_focus_sel", d::key_focus_script(Some("@2"))),
-			("key_focus_none", d::key_focus_script(None)),
+			("click_locate", d::click_locate_script("@1", None)),
+			("hover_locate", d::hover_locate_script("#a", None)),
+			("key_focus_sel", d::key_focus_script(Some("@2"), None)),
+			("key_focus_none", d::key_focus_script(None, None)),
 			("dismiss_overlay", d::dismiss_overlay_script()),
 			("effect_plain", d::effect_script(None)),
 			("effect_expect", d::effect_script(Some("text:Saved"))),

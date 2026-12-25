@@ -499,15 +499,24 @@ pub fn keys_in(cfg: &crate::config::Config, ws: &str) -> Vec<String> {
 /// with why. `states` is what the engine last reported per account.
 pub fn not_covered(
 	cfg: &crate::config::Config,
+	calendars: &[Calendar],
 	keys: &[String],
 	states: &HashMap<String, (&'static str, String)>,
 ) -> Vec<String> {
 	// Only those the engine runs: a mail account without a calendar server never reports.
+	// One whose server was only guessed from its address, and which never showed a
+	// calendar, has none to miss.
+	let guessed = |a: &MailAccount| matches!(a.provider, MailProvider::Other) && a.caldav_url.trim().is_empty();
 	let mail = cfg
 		.mail_accounts
 		.iter()
 		.filter(|a| matches!(a.provider, MailProvider::Gmail | MailProvider::Outlook) || dav_url(a).is_some())
-		.map(|a| (crate::mail::hex(&a.id), a.address.clone()));
+		.map(|a| (crate::mail::hex(&a.id), a))
+		.filter(|(key, a)| {
+			let off = states.get(key).is_some_and(|(state, _)| *state == "off");
+			!(off && guessed(a) && !calendars.iter().any(|c| c.account == *key))
+		})
+		.map(|(key, a)| (key, a.address.clone()));
 	let feeds = cfg.calendar_feeds.iter().filter_map(|f| {
 		let url = feed_url(&f.url)?;
 		// A feed's address can hold a secret: only its host is shown.
@@ -2915,6 +2924,36 @@ DTSTART:20261023T080000Z\r\nDTEND:20261023T090000Z\r\nORGANIZER;CN=Anna:mailto:a
 	}
 
 	#[test]
+	fn a_mail_provider_without_calendars_is_not_called_incomplete() {
+		let account = |caldav_url: &str| -> MailAccount {
+			serde_json::from_value(serde_json::json!({
+				"id": vec![2; 16], "provider": MailProvider::Other, "address": "me@example.com", "caldav_url": caldav_url,
+			}))
+			.unwrap()
+		};
+		let mut cfg = crate::config::Config {
+			mail_accounts: vec![account("")],
+			..Default::default()
+		};
+		let key = crate::mail::hex(&[2; 16]);
+		let keys = [key.clone()];
+		let mut states = HashMap::new();
+		let missing = |cfg: &_, calendars: &[Calendar], states: &_| not_covered(cfg, calendars, &keys, states).len();
+		assert_eq!(missing(&cfg, &[], &states), 1, "nothing is known yet");
+		states.insert(key.clone(), ("off", "No calendar found".to_string()));
+		assert_eq!(missing(&cfg, &[], &states), 0);
+		// It had calendars before, so the server is out of reach.
+		let known = Calendar {
+			account: key,
+			..calendar("k/c", "Work")
+		};
+		assert_eq!(missing(&cfg, &[known], &states), 1);
+		// The user named the server.
+		cfg.mail_accounts = vec![account("dav.example.com")];
+		assert_eq!(missing(&cfg, &[], &states), 1);
+	}
+
+	#[test]
 	fn calendars_not_read_are_an_error_and_those_behind_are_named() {
 		let feed = crate::config::CalendarFeed {
 			id: [1; 16],
@@ -2929,12 +2968,12 @@ DTSTART:20261023T080000Z\r\nDTEND:20261023T090000Z\r\nORGANIZER;CN=Anna:mailto:a
 			..Default::default()
 		};
 		let mut states = HashMap::new();
-		assert_eq!(not_covered(&cfg, &keys, &states), ["example.com (not synced yet)"]);
+		assert_eq!(not_covered(&cfg, &[], &keys, &states), ["example.com (not synced yet)"]);
 		states.insert(keys[0].clone(), ("error", "The feed answered 500".to_string()));
-		let behind = not_covered(&cfg, &keys, &states);
+		let behind = not_covered(&cfg, &[], &keys, &states);
 		assert_eq!(behind, ["example.com (The feed answered 500)"]);
 		states.insert(keys[0].clone(), ("online", String::new()));
-		assert!(not_covered(&cfg, &keys, &states).is_empty());
+		assert!(not_covered(&cfg, &[], &keys, &states).is_empty());
 
 		let a = ["a".to_string()];
 		let none = Store::in_memory();

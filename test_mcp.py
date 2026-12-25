@@ -2413,6 +2413,19 @@ def navigate_to_a_204_says_no_page_came():
 
 
 @test
+def a_navigate_that_replaces_another_falls_back_on_the_page_shown():
+    with fixture_tab("basic.html") as tab, ThreadPoolExecutor() as pool:
+        first = pool.submit(tool_error, "browser_navigate",
+                            {"tab_id": tab, "url": fixture_url("api/page?ms=4000")}, NAVIGATE_TIMEOUT)
+        time.sleep(0.5)
+        text = tool_error("browser_navigate", {"tab_id": tab, "url": fixture_url("api/204")}, timeout=NAVIGATE_TIMEOUT)
+        expect("Superseded" in first.result(), f"first navigation: {first.result()!r}")
+        expect("sent no page" in text, f"an empty answer after a replaced load: {text!r}")
+        info = tool_data("browser_get_page_info", {"tab_id": tab})
+        expect(info["url"] == fixture_url("basic.html"), f"the tab must keep its page: {info}")
+
+
+@test
 def navigate_to_a_sound_file_answers_promptly():
     with fixture_tab("basic.html") as tab:
         result, elapsed = timed(tool_result, "browser_navigate", {"tab_id": tab, "url": fixture_url("api/tone.wav")},
@@ -2508,6 +2521,15 @@ def a_slow_first_byte_still_counts_as_navigation():
             outcome = tool_data(name, {"tab_id": tab, **args}, timeout=25)
             expect("/submitted" in outcome.get("navigated", {}).get("url", "") and outcome["changed"],
                    f"{name} did not report the navigation: {outcome}")
+
+
+@test
+def a_very_slow_page_is_waited_for():
+    """An action's own time limit is 13.5 s; one that is loading a page gets the caller's 29 s."""
+    with fixture_tab("slow_nav.html") as tab:
+        exec_js(tab, "document.getElementById('link').href = '/submitted?ms=16000&from=link'")
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#link"}, timeout=35)
+        expect("/submitted" in outcome.get("navigated", {}).get("url", ""), f"a page after 16 s: {outcome}")
 
 
 @test
@@ -2683,6 +2705,18 @@ def fill_form_stops_at_a_field_that_loads_another_page():
 
 
 @test
+def fill_form_stops_at_a_field_that_submits_slowly():
+    """The field still holds its text in the old page while the server takes its time."""
+    with fixture_tab("slow_nav.html") as tab:
+        exec_js(tab, "(document.getElementById('q').addEventListener('input', "
+                     "e => e.target.value === 'two' && e.target.form.submit()), 1)")
+        form = tool_data("browser_fill_form", {"tab_id": tab, "submit": "#link", "fields": [
+            {"selector": "#q", "value": "two"}, {"selector": "#q", "value": "three"}]}, timeout=25)
+        expect(form["submitted"] is False and len(form["fields"]) == 1 and form.get("problem", "").startswith("Stopped"),
+               f"filling went on into another page: {form}")
+
+
+@test
 def fill_form_reports_an_unusable_submit_control():
     with fixture_tab("spa.html") as tab:
         exec_js(tab, "(() => { const c = document.createElement('div'); c.style.cssText = "
@@ -2827,6 +2861,16 @@ def every_kind_of_expect_can_be_met():
         outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#to-settings", "expect": "url:settings"},
                             timeout=15)
         expect(outcome.get("expect_met") is True, f"url: {outcome}")
+
+
+@test
+def expect_met_the_moment_the_pointer_arrives_is_no_old_state():
+    with fixture_tab("effects.html") as tab:
+        exec_js(tab, "(document.getElementById('silent').addEventListener('mouseover', "
+                     "() => document.body.append('Opened at once')), 1)")
+        outcome = tool_data("browser_hover", {"tab_id": tab, "selector": "#silent", "expect": "text:Opened at once"},
+                            timeout=15)
+        expect(outcome.get("expect_met") is True and not has_warning(outcome, "already true"), f"instant menu: {outcome}")
 
 
 @test
@@ -3127,10 +3171,10 @@ def execute_js_edge_values_and_failures():
             expect(got == value and type(got) is type(value), f"{script} came back as {got!r}")
         big = exec_js(tab, "Array(1024).fill('x'.repeat(1024))")
         expect(len(big) == 1024 and len(big[-1]) == 1024, "1 MB was not returned whole")
-        for script, needle in (("1n", "BigInt"), ("var o = {}; o.o = o; o", "circular"),
+        for script, needle in (("1n", "BigInt"), ("(() => { const o = {}; o.o = o; return o })()", "cyclic"),
                                ("Promise.reject(new Error('rejected here'))", "rejected here"),
                                ("var a = 1; a", "SyntaxError"),
-                               ("let d = []; for (let i = 0; i < 200; i++) d = [d]; d", "flatten")):
+                               ("(() => { let d = []; for (let i = 0; i < 200; i++) d = [d]; return d })()", "flatten")):
             text = tool_error("browser_execute_js", {"tab_id": tab, "script": script})
             expect(needle.lower() in text.lower(), f"{script}: {text[:200]!r}")
 

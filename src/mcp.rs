@@ -962,7 +962,7 @@ pub struct MailCreateDraftRequest {
 	#[schemars(description = "Thread id to reply in; omit for a new message")]
 	#[serde(default)]
 	pub thread: Option<String>,
-	#[schemars(description = "How to answer the thread; all replies to everyone on it. Ignored without a thread")]
+	#[schemars(description = "How to answer the thread; all replies to everyone on it. Needs thread")]
 	#[serde(default)]
 	pub mode: Option<ReplyMode>,
 	#[schemars(description = "Recipients, comma-separated; replies default to the sender")]
@@ -1791,6 +1791,7 @@ impl McpServer {
 		// One form, one tab: nothing else acts in it before this is done.
 		let turn = self.turn(req.tab_id).await?;
 		let mut form = FormOutcome::default();
+		let page = crate::tab_nav::hard_get(turn.tab_id);
 		for (index, field) in req.fields.into_iter().enumerate() {
 			let mode = crate::dom_actions::auto_mode(&field.value);
 			let typed = self
@@ -1813,9 +1814,12 @@ impl McpServer {
 			// Fields are typed one after another into a document that can change
 			// underneath them. If one of them navigated the tab, everything after
 			// it lands in a different document and the submit fires on a form the
-			// caller never filled — stop instead. A field that still holds its text
-			// says that only the address changed, as search fields do while typing.
-			if navigated && !kept && (index + 1 < count || req.submit.is_some()) {
+			// caller never filled — stop instead. A field may still hold its text in the
+			// document that is on its way out, so the tab's own count decides; with the
+			// document unchanged it says that only the address changed, as search
+			// fields do while typing.
+			let replaced = crate::tab_nav::hard_get(turn.tab_id) != page;
+			if (replaced || (navigated && !kept)) && (index + 1 < count || req.submit.is_some()) {
 				form.problem = Some(
 					"Stopped: filling the last field navigated the tab, so the rest would land in a different \
 					 document and submit would fire on a form you did not fill. Re-snapshot and start again on \
@@ -3328,11 +3332,6 @@ mod tests {
 				check_schema(&format!("{name} {side}"), &schema, &schema, 1);
 			}
 		}
-	}
-
-	#[test]
-	fn zz_dump_tools_for_measuring() {
-		std::fs::write("/tmp/ow-tools-now.json", serde_json::to_string(&LOCAL_TOOLS.list_all()).unwrap()).unwrap();
 	}
 
 	#[test]

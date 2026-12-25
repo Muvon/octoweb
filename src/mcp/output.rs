@@ -429,7 +429,8 @@ pub struct ActionOutcome {
 	/// The control acted on, as the page names it.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub target: Option<String>,
-	/// Whether `expect` came true in time, on the new page when the action led to one.
+	/// Whether `expect` came true in time, on the new page when the action led to one. Absent
+	/// when it held before the action already.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub expect_met: Option<bool>,
 	/// Whether the field holds the text that was typed. Do not submit on false.
@@ -695,7 +696,7 @@ impl ActionOutcome {
 				"The condition \"{expect}\" was already true before this action, so it says nothing about it."
 			));
 		}
-		self.expect_met = met.filter(|_| expect.is_some());
+		self.expect_met = met.filter(|_| expect.is_some() && !early);
 		self.expect = expect;
 		self.changed |= diff.url.is_some()
 			|| diff.title.is_some()
@@ -1182,12 +1183,13 @@ pub struct Conversation {
 	/// One line saved by mail_set_summaries.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub summary: Option<String>,
+	/// Absent when the conversation is not in the inbox.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub section: Option<InboxSection>,
 	/// Why it is back in the inbox.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub returned: Option<Returned>,
-	/// When it will come back to the inbox.
+	/// When it will come back to the inbox if nobody answers by then.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub remind_at: Option<String>,
 	#[serde(default, skip_serializing_if = "is_false")]
@@ -1703,7 +1705,12 @@ mod tests {
 	#[test]
 	fn a_condition_that_was_true_before_proves_nothing() {
 		let early = effect(json!({"diff": {}, "met": true, "expect": "gone:Loading", "early": true}));
-		assert_eq!(early.expect_met, Some(true));
+		assert_eq!(early.expect_met, None);
+		assert_eq!(
+			early.unmet_expect(),
+			Some("gone:Loading"),
+			"judged on the page it leads to"
+		);
 		assert!(early.warnings[0].contains("already true"));
 		let met = effect(json!({"diff": {"dom": "+1/-0"}, "met": true, "expect": "text:Saved"}));
 		assert!(met.warnings.is_empty());

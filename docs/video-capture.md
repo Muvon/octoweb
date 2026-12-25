@@ -2,26 +2,26 @@
 
 A screenshot shows the page after an action. It cannot show a transition that jumped, a splash screen that flashed, or an animation that stalled. Use video when the intermediate frames are the evidence; keep using screenshots for static state.
 
-1. Call `browser_start_video` with `{"tab_id":7,"fps":15}`. The reply includes the resolved tab ID and means the **first frame has been encoded**, not just that a timer has been armed.
+1. Call `browser_start_video` with `{"tab_id":7,"fps":15}`. The reply gives the tab ID it records, and comes only once the **first frame has been encoded**, so the recording is already running when you act.
 2. Drive the page normally. For example, click a button and wait for its completion message. The user can keep working in another tab.
 3. Call `browser_stop_video` with that same tab ID. It returns `path` (an MP4), `bytes`, `width`, `height`, `frames` and `duration_ms`. The path is **on the Mac running Octoweb**, not necessarily on the MCP client. Copy the MP4 if you need to keep it; otherwise remove it and its private temporary directory. No media bytes go into the model context.
 
 ## Inspecting a reproducible frame
 
-Call `browser_control_animations` with `{"tab_id":7,"action":"seek","time_ms":500}`, then take a screenshot. This pauses the **currently discoverable** CSS animations, CSS transitions and Web Animations on document timelines and sets each one's local time to 500 ms (delays still apply). You can seek backward or forward without restarting. Use `"action":"pause"` without a time to hold the current frame; `"action":"resume"` continues only animations the tool found running. The response counts affected animations and skipped non-document timelines. The tool includes accessible same-origin frames but is not a virtual clock for future effects, cross-origin frames, JS, canvas or video playback.
+Call `browser_control_animations` with `{"tab_id":7,"action":"seek","time_ms":500}`, then take a screenshot. This pauses the CSS animations, CSS transitions and Web Animations that **exist at that moment** on document timelines, and sets each one's local time to 500 ms (delays still apply). You can seek backward or forward without restarting. Use `"action":"pause"` without a time to hold the current frame; `"action":"resume"` continues only animations the tool found running. The response counts affected animations and skipped non-document timelines. The tool reaches same-origin frames, but it is not a virtual clock: it does not control effects that start later, cross-origin frames, JS, canvas or video playback.
 
 ## Reading recorder diagnostics
 
-- `skipped_capture_attempts` counts timer expirations coalesced or skipped because the snapshot/encoder was busy or the input wasn't ready. It is **not** the number of frames dropped by the page.
+- `skipped_capture_attempts` counts the frames the recorder was due to take but skipped, because the previous snapshot or encode was still running, the main thread was busy, or the input wasn't ready. It is **not** the number of frames dropped by the page.
 - `longest_gap_ms` is the longest interval without a new encoded frame, including the last frame held until stop. Compare it with the target period (about 67 ms at 15 fps).
-- `trace` gives up to 128 `{time_ms, kind}` markers for main-document clicks, navigation (including SPA URL changes), console errors and observed failed requests. Timestamps are native message receipt relative to the first captured frame, not exact DOM dispatch times. The trace follows the recording across document loads and does not include URLs, console text, form data or bodies. `trace_dropped` counts excess markers. Page-generated markers are diagnostics, not an audit log.
+- `trace` gives up to 128 `{time_ms, kind}` markers for main-document clicks, navigation (including SPA URL changes), console errors and observed failed requests. A time is when Octoweb received the event, counted from the first captured frame, not the exact moment the page dispatched it. The trace follows the recording across document loads and does not include URLs, console text, form data or bodies. `trace_dropped` counts the markers past 128. The page itself sends these markers, so use them for debugging, not as an audit log.
 
 ## Capture and privacy limits
 
-- Captures one workspace-scoped WKWebView viewport, not the desktop, cursor, browser chrome, microphone or system audio. WebKit controls which pixels it makes available to snapshots; don't use this for protected video or as a display-compositor profiler.
-- One active recording per browser. Target 1–30 fps (default 15), up to 15 seconds, longest edge at most 1280 pixels. Request a lower rate for slow transitions. Capture is wall-clock, not a deterministic animation clock or a guarantee of every display frame.
+- Records the visible area of one tab in the caller's workspace, not the desktop, cursor, browser chrome, microphone or system audio. WebKit controls which pixels it makes available to snapshots; don't use this for protected video or to profile what the display shows.
+- One active recording per browser. Target 1–30 fps (default 15), up to 15 seconds, longest edge at most 1280 pixels. Request a lower rate for slow transitions. Frames are taken in real time, so the recording is not guaranteed to catch every frame the display shows.
 - After the time limit, stop still collects the finished clip for two minutes. Closing the tab discards its uncollected clip. Pausing agents cancels an active recording and blocks collection until agents resume.
-- Compressed segments stay in memory until collection, capped at 8 MiB per clip. Only a successful collection hands off a file in a new user-private directory. Like a screenshot, it may include account or form data.
+- Compressed segments stay in memory until collection, capped at 8 MiB per clip. A clip that grows past that fails with `Recording exceeded 8 MiB` and is discarded. Only a successful collection hands off a file in a new user-private directory. Like a screenshot, it may include account or form data.
 
 ## Why this path
 
@@ -44,7 +44,7 @@ This is a short, flat-color transition, **not** a general compression or energy 
 
 To reproduce: serve `tests/fixtures` over localhost. In each fresh `video.html` tab, await recording start, add the `playing` class to `document.body`, await its `animationend`, then time only the awaited stop. Use `browser_start_video` / `browser_stop_video` in Octoweb and `page.screencast.start({path, size: {width: 1280, height: 732}, fps: 15})` / `page.screencast.stop()` in Playwright. Count frames with `ffprobe -count_frames`, not the requested frame rate.
 
-In a separate timing check, suspending the isolated recorder process for 350 ms at a target of 30 fps produced 9 skipped attempts. The reported longest gap was 357 ms; the longest interval measured from decoded MP4 frame timestamps was also 357 ms. This validates recorder telemetry under a stall, not page rendering performance.
+In a separate timing check, suspending the isolated recorder process for 350 ms at a target of 30 fps produced 9 skipped attempts. The reported longest gap was 357 ms; the longest interval measured from decoded MP4 frame timestamps was also 357 ms. So the recorder reports its own stalls correctly. This says nothing about how fast the page renders.
 
 The live regression tests exercise repeatable screenshot pixels after backward and forward seeks, background animation playback, trace ordering across navigation, tab isolation, duplicate calls, close and automatic cutoff:
 

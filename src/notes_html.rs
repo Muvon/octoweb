@@ -12,6 +12,7 @@
 //! Called from Rust:
 //!   window.__notesLoad(ws, name, text, reveal) — show a workspace's notes
 //!   window.__notesError(ws, name, message)     — its file could not be read
+//!   window.__notesSave()                       — save now
 //!   window.__notesFlush()                      — save now, the panel is hiding
 //!   window.__notesFocus()                      — take the caret
 //!   window.__notesFullscreen(on)               — the column fills the window, or docks
@@ -645,6 +646,8 @@ pub fn html(keybindings_json: &str) -> String {
     render();
     renderTasks();
   };
+
+  window.__notesSave = save;
 
   // The pane is hiding: save, and drop the ticked tasks kept on show.
   window.__notesFlush = function() {

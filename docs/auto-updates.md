@@ -21,7 +21,7 @@ Octoweb updates itself with [Sparkle 2](https://sparkle-project.org). It checks 
 
 **Why never a relaunch on its own.** Session restore brings back tabs and their URLs. It does not bring back text typed into pages, private tabs, session cookies (sites that use them sign the user out), page scroll, playing media or terminal processes. So unlike a menu bar app, Octoweb never takes Sparkle's install-now handler to relaunch while the user is away. The install waits for a quit the user chose. If the user hasn't quit for a week (Sparkle's default `SUScheduledImpatientCheckInterval`), Sparkle shows its own window offering "Install and Relaunch", which the user can postpone.
 
-**Standard UI.** Octoweb is a regular Dock app, so it uses Sparkle's standard windows. Without gentle reminders a scheduled check found while Octoweb is in the background waits until the user comes back to the app (Sparkle's `immediateFocus` behaviour). With automatic downloads on, there is no window at all until that one-week prompt.
+**Standard UI.** Octoweb is a regular Dock app, so it uses Sparkle's standard windows. If a scheduled check finds an update while Octoweb is in the background, Sparkle waits until the user comes back to the app before showing it (its `immediateFocus` behaviour, because Octoweb doesn't implement Sparkle's gentle reminders). With automatic downloads on, there is no window at all until that one-week prompt.
 
 **Where the user sees it.**
 - The app menu (the "Octoweb" menu) has "Check for Updates…". It targets the controller's `checkForUpdates:`, which also enables and disables the item.
@@ -33,7 +33,7 @@ Octoweb updates itself with [Sparkle 2](https://sparkle-project.org). It checks 
 
 **Apple Silicon only.** The DMG `build.sh` makes on an Apple Silicon Mac holds an arm64 binary. `generate_appcast` infers the hardware requirement from the archive, so the appcast item asks for arm64 and an Intel copy would never be offered it.
 
-**Privacy.** A check is a plain GET of `appcast.xml` from octoweb.xyz, with a user agent like `Octoweb/0.19.0 Sparkle/2.10.0`. System profiling (`SUEnableSystemProfiling`) is off. The update itself downloads from cdn.octoweb.xyz. The privacy page on octoweb.xyz and the Settings row say this.
+**Privacy.** A check is a plain GET of `appcast.xml` from octoweb.xyz, with a user agent like `Octoweb/<version> Sparkle/<version>`. System profiling (`SUEnableSystemProfiling`) is off. The update itself downloads from cdn.octoweb.xyz. The privacy page on octoweb.xyz and the Settings row say this.
 
 ## One-time setup
 
@@ -86,7 +86,7 @@ Do these steps once, on the Mac you release from. **The octoweb key already exis
 
 ## Publishing a release
 
-1. Bump the version in `Cargo.toml` and `assets/Info.plist` (they must match), write its `CHANGELOG.md` section (Sparkle shows that section, as Markdown, in the update window), commit, and push the tag (`0.19.0`, no `v`). CI (`.github/workflows/release.yml`) checks the tag against `Cargo.toml`, builds with `./build.sh --sign` (build, embed and sign Sparkle, sign, DMG, notarize, staple) and attaches the DMG to a **draft** GitHub release.
+1. Bump the version in `Cargo.toml` and `assets/Info.plist` (they must match), write its `CHANGELOG.md` section (Sparkle shows that section, as Markdown, in the update window), commit, and push the tag (`<version>`, no `v`). CI (`.github/workflows/release.yml`) checks the tag against `Cargo.toml`, builds with `./build.sh --sign` (build, embed and sign Sparkle, sign, DMG, notarize, staple) and attaches the DMG to a **draft** GitHub release.
 2. Fetch CI's DMG and publish it: `git pull`, `gh release download <version> --repo Muvon/octoweb --pattern '*.dmg' --dir dist`, then `./release.sh --skip-build`. (Without CI: plain `./release.sh` builds locally first.) The script:
    - checks the public key, that `Cargo.toml` and Info.plist agree, the bucket and the web checkout, and refuses a version already in the appcast or already on the CDN (a shipped DMG is never replaced);
    - without `--skip-build`, runs `./build.sh --sign`; either way it checks the staple;
@@ -101,9 +101,7 @@ Do these steps once, on the Mac you release from. **The octoweb key already exis
 5. Check that it's live: `curl -s https://octoweb.xyz/appcast.xml | grep <version>`. In an installed older version, use Check for Updates….
 6. Publish the draft GitHub release. That fires `notify-tap.yml`, and the tap's `update-octoweb.yml` bumps the cask from the CDN DMG — the same file Sparkle signed. No GitHub release? `gh workflow run notify-tap.yml --repo Muvon/octoweb -f version=<version>`.
 
-Never upload any DMG by hand: only `release.sh` uploads, and only the file it just signed.
-
-The DMG must never be re-uploaded after signing. The appcast carries its signature and length, and a different file fails verification on every Mac.
+Never upload a DMG by hand, and never upload one again after signing. Only `release.sh` uploads, and only the file it just signed: the appcast carries that file's signature and length, so a different file fails verification on every Mac.
 
 ## When a release goes wrong
 
@@ -116,7 +114,7 @@ The DMG must never be re-uploaded after signing. The appcast carries its signatu
 - **Octoweb's update log:** run the app from Terminal, `RUST_LOG=octoweb::updates=debug /Applications/Octoweb.app/Contents/MacOS/octoweb`. Look for `updater started`, `updates off: …`, `update downloaded; installs when Octoweb quits` and `update aborted`.
 - **Sparkle's own log:** `/usr/bin/log show --predicate 'subsystem == "org.sparkle-project.Sparkle"' --info --last 1d`
 - **"Updates are off in this build":** a `--dev` build, a tar.gz from 0.18.1 or earlier (no framework), or `SUPublicEDKey` was empty when the app was built.
-- **"Sparkle.framework is not in the app bundle":** the bundle wasn't made by `build.sh` without `--dev`.
+- **"Sparkle.framework is not in the app bundle":** the bundle names a feed and a key but has no framework, so it wasn't built by `build.sh`. (A `--dev` build has no feed and logs `updates off: …` instead.)
 - **Signature error on the client:** the DMG on the CDN isn't the one that was signed, or the app was built with a different public key.
 - **The download in `build.sh` fails its checksum:** the archive on GitHub isn't the pinned one. Don't update the hash without checking why; a version bump changes both `SPARKLE_VERSION` and `SPARKLE_SHA256` in `build.sh`, and `SPARKLE_VERSION` in `release.sh`.
 

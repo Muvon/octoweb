@@ -5566,18 +5566,19 @@ async fn mcp(shared: &Arc<Shared>, ws: String, accounts: Vec<String>, req: McpRe
 	match req {
 		McpRequest::Search { query, response } => {
 			// One past the limit says whether older matches were left out.
-			let mut rows = shared.store().search(&refs, &query, SEARCH_LIMIT + 1);
+			let store = shared.store();
+			let mut rows = store.search(&refs, &query, SEARCH_LIMIT + 1);
+			let inbox = inbox_conversations(store.inbox(&refs, now())).conversations;
+			drop(store);
 			let more = rows.len() > SEARCH_LIMIT;
 			rows.truncate(SEARCH_LIMIT);
 			let conversations = rows
 				.into_iter()
 				.map(|row| {
-					let section = if row.class == "important" {
-						output::InboxSection::Important
-					} else {
-						output::InboxSection::Other
-					};
-					conversation(row, Some(section))
+					let listed = inbox
+						.iter()
+						.find(|c| (&c.account, &c.thread) == (&row.account, &row.thread));
+					conversation(row, listed.and_then(|c| c.section))
 				})
 				.collect();
 			let _ = response.send(Ok(Json::new(output::Conversations { conversations, more })));
@@ -5970,6 +5971,9 @@ mod tests {
 		assert_eq!(one.conversations.len(), 1);
 		assert_eq!(one.conversations[0].thread, bulk);
 		assert_eq!(one.conversations[0].section, Some(output::InboxSection::Other));
+		state.store().set_snooze("a", &bulk, Some(i64::MAX));
+		let snoozed = search("from:news").await.unwrap().data;
+		assert_eq!(snoozed.conversations[0].section, None, "it left the inbox");
 	}
 
 	#[tokio::test]

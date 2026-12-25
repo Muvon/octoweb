@@ -159,8 +159,10 @@ const CHECK_JS: &str = r#"// What `root` shows. A shadow root has no innerText o
     function rootText(root) {
       if (!root.host) return root.body ? root.body.innerText : '';
       var view = root.host.ownerDocument.defaultView;
-      return Array.prototype.filter.call(root.children, function (c) { return view.getComputedStyle(c).display !== 'none'; })
-        .map(function (c) { return c.innerText || ''; }).join('\n');
+      return Array.prototype.map.call(root.childNodes, function (c) {
+        if (c.nodeType === 3) return c.data;
+        return c.nodeType === 1 && view.getComputedStyle(c).display !== 'none' ? c.innerText || '' : '';
+      }).join('\n');
     }
     // `roots`: the documents and shadow roots around the target; the top document when absent.
     function check(exp, roots) {
@@ -189,12 +191,22 @@ pub fn arrival_script(expect: Option<&str>) -> String {
 	format!(
 		"(function () {{
   {CHECK_JS}
+  // Nothing says where on the new page to look: every open shadow root and readable frame counts.
+  function everyRoot(root, found) {{
+    found.push(root);
+    Array.prototype.forEach.call(root.querySelectorAll('*'), function (e) {{
+      var inner = e.shadowRoot;
+      try {{ inner = inner || e.contentDocument; }} catch (_) {{}}
+      if (inner) everyRoot(inner, found);
+    }});
+    return found;
+  }}
   var exp = {exp};
   return ({readiness}).then(function (r) {{
     var until = performance.now() + {ARRIVAL_EXPECT_MS};
     return new Promise(function (done) {{
       (function poll() {{
-        var met = check(exp);
+        var met = !exp || check(exp, everyRoot(document, []));
         if (met || performance.now() >= until) return done({{ readiness: r, title: document.title, met: met }});
         setTimeout(poll, 100);
       }})();
@@ -210,7 +222,8 @@ pub fn arrival_script(expect: Option<&str>) -> String {
 /// probe. Installs `window.__octoweb_pre` with a `diff()` method.
 const EFFECT_PRE_JS: &str = r#"
   // `el`: the target, or null for the top document alone. `exp`: the expectation,
-  // when the action runs in this script and can be judged before it.
+  // judged here, before the action, to tell a condition the action met from one that
+  // held already.
   function __pre(el, exp) {
     try { if (window.__octoweb_pre && window.__octoweb_pre.mo) window.__octoweb_pre.mo.disconnect(); } catch (e) {}
     // A readback belongs to the write that armed it, never to a later action.
@@ -326,13 +339,13 @@ const EFFECT_PRE_JS: &str = r#"
     __CHECK__
     // Settle after an action: with no expectation, wait baseMs then snapshot the
     // diff. With one, poll until it holds (met:true) or maxMs elapses (met:false)
-    // — one call decides whether the action achieved its goal. A trusted event
-    // is still queued when this starts, so a condition that already holds is
-    // looked at again after baseMs; `early` says it held both times.
+    // — one call decides whether the action achieved its goal. A condition that held
+    // before the action is looked at again after baseMs, as a trusted event may still
+    // be queued when this starts; `early` says it held both times.
     st.settle = function (exp, baseMs, maxMs) {
       var self = this;
       return new Promise(function (res) {
-        var first = !!exp && (self.before === undefined ? check(exp, roots()) : self.before);
+        var first = !!exp && !!self.before;
         function fin(met, early) {
           var r = { diff: self.diff(), met: met, expect: exp ? (exp.kind + ':' + exp.value) : null };
           if (early) r.early = true;
@@ -625,11 +638,11 @@ const LOCATE_ACT: &str = r#"
 /// Locate a click target. File inputs are activated in JS (the native click()
 /// path opens the armed chooser); everything else is returned as coordinates
 /// for a trusted native click.
-pub fn click_locate_script(selector: &str) -> String {
+pub fn click_locate_script(selector: &str, expect: Option<&str>) -> String {
 	let act = format!(
         "if (el.tagName === 'INPUT' && el.type === 'file') {{ try {{ el.click(); }} catch (e) {{}} return __resolve('true'); }}{LOCATE_ACT}"
     );
-	build(&json(selector), GATE_ENABLED, true, true, "null", &act)
+	build(&json(selector), GATE_ENABLED, true, true, &expect_json(expect), &act)
 }
 
 /// Locate a hover target (no occlusion gate — hovering the overlay is fine),
@@ -639,7 +652,7 @@ pub fn click_locate_script(selector: &str) -> String {
 /// pointerover/mouseover/mouseenter cover JS hover menus there (most don't
 /// gate on isTrusted); the native move that follows still upgrades a visible
 /// tab to a trusted hover.
-pub fn hover_locate_script(selector: &str) -> String {
+pub fn hover_locate_script(selector: &str, expect: Option<&str>) -> String {
 	let act = r#"
     var o = { bubbles: true, cancelable: true, composed: true, view: W, clientX: x, clientY: y };
     var p = Object.assign({}, o, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
@@ -653,12 +666,12 @@ pub fn hover_locate_script(selector: &str) -> String {
     var pt = top(el, x, y);
     __resolve(__octoweb_json({ x: pt.x, y: pt.y, desc: el.tagName.toLowerCase() + (d ? ' "' + d + '"' : '') }));
 "#;
-	build(&json(selector), "", true, false, "null", act)
+	build(&json(selector), "", true, false, &expect_json(expect), act)
 }
 
 /// Focus the key target (or keep the current focus when `selector` is None)
 /// and arm effect capture; the key itself is delivered natively.
-pub fn key_focus_script(selector: Option<&str>) -> String {
+pub fn key_focus_script(selector: Option<&str>, expect: Option<&str>) -> String {
 	let act = r#"
     if (SEL !== null && el.focus) try { el.focus(); } catch (e) {}
     var d = (el.getAttribute('aria-label') || el.placeholder || el.name || el.innerText || '').trim().replace(/\s+/g, ' ').substring(0, 40);
@@ -669,7 +682,7 @@ pub fn key_focus_script(selector: Option<&str>) -> String {
 		Some(s) => json(s),
 		None => "null".into(),
 	};
-	build(&sel_json, "", false, false, "null", act)
+	build(&sel_json, "", false, false, &expect_json(expect), act)
 }
 
 /// The dismiss control an overlay scan located.
@@ -1217,7 +1230,13 @@ mod tests {
 			var performance = { now: function () { return clock; } };
 			var setTimeout = function (f, ms) { Promise.resolve().then(function () { clock += ms; f(); }); };
 			var MutationObserver = function () { return { observe: function () {}, disconnect: function () {} }; };
-			var document = { readyState: 'complete', title: 'Done', body: { innerText: 'Saved' } };
+			var text = { nodeType: 3, data: 'In a component' };
+			var host = { ownerDocument: { defaultView: window } };
+			host.shadowRoot = { host: host, childNodes: [text], querySelectorAll: function () { return []; } };
+			var frame = { contentDocument: { body: { innerText: 'In a frame' }, querySelectorAll: function () { return []; } } };
+			var foreign = { get contentDocument() { throw new Error('cross-origin'); } };
+			var document = { readyState: 'complete', title: 'Done', body: { innerText: 'Saved' },
+				querySelectorAll: function () { return [host, foreign, frame]; } };
 		";
 		let run = |expect: Option<&str>| {
 			let source = format!(
@@ -1237,6 +1256,8 @@ mod tests {
 		);
 		assert_eq!(run(Some("url:/done")).unwrap()["met"], true);
 		assert_eq!(run(Some("text:Refused")).unwrap()["met"], false);
+		assert_eq!(run(Some("text:In a component")).unwrap()["met"], true);
+		assert_eq!(run(Some("text:In a frame")).unwrap()["met"], true);
 		assert_eq!(run(None).unwrap()["met"], true);
 	}
 
@@ -1294,7 +1315,8 @@ mod tests {
 			.replace("__CHECK__", CHECK_JS)
 			.replace("__KEY_STALL_MS__", &KEY_STALL_MS.to_string());
 		let script = format!(
-			"(function () {{ {pre} __pre(target); arm(); return {}; }})()",
+			"(function () {{ {pre} __pre(target, {}); arm(); return {}; }})()",
+			expect_json(expect),
 			effect_script(expect)
 		);
 		let setup = format!("var target = null, arm = function () {{}}; {setup}");
@@ -1326,10 +1348,30 @@ mod tests {
 		);
 	}
 
+	/// A menu that opens as the pointer arrives is there at the first look already.
+	#[test]
+	fn what_the_action_does_at_once_is_not_taken_for_an_old_state() {
+		let Some(menu) = probe_after(
+			"arm = function () { body.innerText = 'Settings'; };",
+			Some("text:Settings"),
+		) else {
+			return;
+		};
+		assert_eq!((menu["met"].as_bool(), menu.get("early")), (Some(true), None), "{menu}");
+		for script in [
+			click_locate_script("#a", Some("text:Settings")),
+			hover_locate_script("#a", Some("text:Settings")),
+			key_focus_script(None, Some("text:Settings")),
+		] {
+			assert!(script.contains(r#"__pre(el, {"kind":"text","value":"Settings"})"#));
+		}
+	}
+
 	#[test]
 	fn a_shadow_root_around_the_target_is_watched_and_read() {
 		let shadow = "var shadow = { host: { isConnected: true, ownerDocument: document, getRootNode: function () { return document; } }, \
-			children: [{ innerText: 'Saved' }, { innerText: 'Hidden', style: { display: 'none' } }], querySelectorAll: none }; \
+			childNodes: [{ nodeType: 3, data: 'Bare' }, { nodeType: 8, data: 'Comment' }, { nodeType: 1, innerText: 'Saved' }, \
+			{ nodeType: 1, innerText: 'Hidden', style: { display: 'none' } }], querySelectorAll: none }; \
 			target = { getRootNode: function () { return shadow; } };";
 		let Some(seen) = probe_after(shadow, Some("text:Saved")) else {
 			return;
@@ -1338,7 +1380,9 @@ mod tests {
 		let observed =
 			format!("{shadow} arm = function () {{ body.innerText = String(observed.indexOf(shadow) !== -1); }};");
 		assert_eq!(probe_after(&observed, Some("text:true")).unwrap()["met"], true);
-		assert_eq!(probe_after(shadow, Some("gone:Hidden")).unwrap()["met"], true);
+		for (expect, met) in [("gone:Hidden", true), ("text:Bare", true), ("text:Comment", false)] {
+			assert_eq!(probe_after(shadow, Some(expect)).unwrap()["met"], met, "{expect}");
+		}
 	}
 
 	#[test]
@@ -1496,10 +1540,10 @@ mod tests {
 		// async_eval wraps every script as `return (<expr>);` — a trailing
 		// semicolon or leftover placeholder would be a SyntaxError at runtime.
 		for s in [
-			click_locate_script("@1"),
-			hover_locate_script("#a"),
-			key_focus_script(None),
-			key_focus_script(Some("@2")),
+			click_locate_script("@1", None),
+			hover_locate_script("#a", Some("text:Saved")),
+			key_focus_script(None, None),
+			key_focus_script(Some("@2"), None),
 			type_script("#t", "he\"llo", None, TypeMode::Paced),
 			type_script("#t", "x", Some("text:Saved"), TypeMode::Paste),
 			type_script("#t", "a\nb", None, TypeMode::Keys),
@@ -1572,9 +1616,9 @@ mod tests {
 
 	#[test]
 	fn selector_is_json_escaped() {
-		let s = click_locate_script("a[href=\"x\"]");
+		let s = click_locate_script("a[href=\"x\"]", None);
 		assert!(s.contains("var SEL = \"a[href=\\\"x\\\"]\";"));
-		let k = key_focus_script(None);
+		let k = key_focus_script(None, None);
 		assert!(k.contains("var SEL = null;"));
 	}
 }

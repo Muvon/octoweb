@@ -21,8 +21,8 @@ use wry::WebViewExtMacOS;
 /// Scripts run here call it too, for JSON they put inside a string. A declaration, so
 /// that it can follow the script, whose errors then keep their line and column.
 /// `this[k]` is the value before any `toJSON`: old libraries give arrays one that
-/// returns text.
-const TO_JSON_JS: &str = "function __octoweb_json(v) { return JSON.stringify(v, function (k, x) { var raw = this[k]; if (typeof raw !== 'object' || Array.isArray(raw)) x = raw; return typeof x === 'string' && x.toWellFormed ? x.toWellFormed() : x; }); }";
+/// returns text. A BigInt has no JSON of its own, so there the page's `toJSON` is all there is.
+const TO_JSON_JS: &str = "function __octoweb_json(v) { return JSON.stringify(v, function (k, x) { var raw = this[k]; if ((typeof raw !== 'object' && typeof raw !== 'bigint') || Array.isArray(raw)) x = raw; return typeof x === 'string' && x.toWellFormed ? x.toWellFormed() : x; }); }";
 
 /// The body of the async function that runs `expr`.
 fn function_body(expr: &str) -> String {
@@ -151,8 +151,9 @@ mod tests {
 		let source = format!(
 			"Array.prototype.toJSON = function () {{ return '[array]'; }};
 			String.prototype.toJSON = function () {{ return '\"' + this + '\"'; }};
+			BigInt.prototype.toJSON = function () {{ return this.toString(); }};
 			{}
-			process.stdout.write(__octoweb_json({{ list: ['a', new String('b')], when: new Date(0) }}));",
+			process.stdout.write(__octoweb_json({{ list: ['a', new String('b')], when: new Date(0), big: 10n }}));",
 			super::TO_JSON_JS
 		);
 		let Some(out) = crate::a2ui_js::run_node("to_json", &source, &[]) else {
@@ -162,6 +163,7 @@ mod tests {
 		let read: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
 		assert_eq!(read["list"][0], "a");
 		assert_eq!(read["when"], "1970-01-01T00:00:00.000Z");
+		assert_eq!(read["big"], "10");
 	}
 
 	#[test]
