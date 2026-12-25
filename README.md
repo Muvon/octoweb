@@ -32,7 +32,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard: 
 
 **Three things it does differently:**
 
-1. **Keyboard-first navigation** — Tabs, search, panes and links on a page all have a shortcut, and you can [change them](#keyboard-shortcuts). The command palette (`⌘⇧P`) fuzzy-searches tabs and history. Pin any page to a fast-access slot with `⌘⇧1`–`⌘⇧0` and jump back with `⌘1`–`⌘9` from any tab.
+1. **Keyboard-first navigation** — Tabs, search, panes and links on a page all have a shortcut, and you can [change most of them](#keyboard-shortcuts). The command palette (`⌘⇧P`) fuzzy-searches tabs and history. Pin any page to a fast-access slot with `⌘⇧1`–`⌘⇧0` and jump back with `⌘1`–`⌘9` from any tab.
 
 2. **AI assistant built in** — A sidebar, not an extension and not a tab. It runs on [octomind](https://github.com/muvon/octomind), an agent server on your Mac. Ask questions about the current page, have code explained or content summarized, without leaving the browser.
 
@@ -43,12 +43,12 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard: 
 ## Features
 
 - **Command palette** (`⌘⇧P`) — Fuzzy search across tabs and history. Type a URL, a search query, or part of a page title.
-- **Page memory** (`/` in the palette) — Search the text of pages you have visited, not just their titles, when you know you saw that pricing table somewhere. The agent gets the same search as an MCP tool. Private tabs are never indexed.
+- **Page memory** (`/` in the palette) — Search the text of pages you have visited, not just their titles, when you know you saw that pricing table somewhere. The AI assistant can run the same search. Private tabs are never indexed.
 - **Copy for sharing** (`⌘⇧C`) — Copies the URL, or the selection with the URL under it, as plain text. `⌥⌘C` copies markdown instead: a quote with its source link, or the whole page as clean markdown when nothing is selected. ⌥-click the address bar's copy button for a `[title](url)` link.
-- **Save for later** (`⌘⇧L`) — A reading queue, not a bookmark shelf. Saved pages sit on top of the palette and the new-tab page, and opening one from there removes it. After `later_days` (14 by default) the rest drop out, but their text stays searchable. The `digest-later` workflow sums up each page you never opened in three lines.
+- **Save for later** (`⌘⇧L`) — A reading queue, not a bookmark shelf. Saved pages sit on top of the palette and the new-tab page, and opening one from there removes it. After `later_days` (14 by default) the rest drop out, but their text stays searchable. The assistant's `digest-later` workflow sums up the newest 20 you never opened, in three lines each.
 - **Ask about selection** (`⌘⇧K`) — Select text on any page and ask the sidebar to explain it, with the page as context. No selection asks about the page.
 - **Private tabs** (`⌘⇧↵` in the palette) — Open any result in an isolated tab with in-memory cookies and storage. Nothing is written to history, the session file, or the favicon cache; closing the tab discards everything.
-- **Fast-access slots** (`⌘1`–`⌘9`) — Pin up to 10 pages for instant access, one set per workspace. A footer bar shows all slots. Slot 10 has no shortcut to open it [until you rebind `⌘0`](#fast-access-slots).
+- **Fast-access slots** (`⌘1`–`⌘9`) — Pin up to 10 pages for instant access, one set per workspace. A footer bar shows all slots. Slot 10 opens with `⌘0` only after you [move zoom reset to another key](#fast-access-slots).
 - **Tab pinning** (`⌘⇧N`) — Put the current tab in the first free slot of the fast-access bar, or take it out again.
 - **Workspaces** (`⌘⇧O`) — Isolated browser profiles: each workspace has its own tabs, history, AI sessions, and a dedicated WebKit data store, so cookies, localStorage, and cache never leak between them. Switch with `⌘1`–`⌘0` while the popover is open.
 - **Link routing** — When another app opens a link, it goes to the workspace that lists the site (Settings → General → Links from other apps): Octoweb switches there and opens it in a new tab. Sites on no list open in the workspace you are in.
@@ -59,7 +59,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard: 
 - **Proactive learning** — A background agent looks at your recent browsing now and then and remembers patterns for the assistant. **Off by default**: it reads your tabs, history and page text, so you turn it on yourself in Settings (`⌘,`).
 - **MCP server** — 47 tools for AI clients to control the browser. Navigate, click, type, screenshot, extract content, read and search mail, read the calendar and draft events, list and add tasks.
 - **Mail** (`⌘⇧I`) — Gmail, iCloud, Outlook, Private Email, or any IMAP account in a pane beside the page: Important and Other, single-key triage, snooze, undo send, send later, search, attachment previews. Accounts are scoped per workspace.
-- **Calendar** (`⌘⇧G`) — The calendars of those same accounts (Google Calendar, Outlook, iCloud, CalDAV) in the pane: the next meeting with a Join button, an alert before it starts, `⌘J` to join from anywhere, list/day/week views, RSVP, quick add in plain English ("Lunch with anna@x.com tomorrow 1pm"), and your free times copied as text. Subscribe to `webcal://` / ICS feeds, import `.ics` files (drop them on the pane), and answer invitations right in the mail message. With mail AI on: an event drafted from an email, free times offered in a reply, meeting prep from the guests' mail and last notes, and tasks or a follow-up from the meeting's notes.
+- **Calendar** (`⌘⇧G`) — The calendars of those same accounts (Google Calendar, Outlook, iCloud, CalDAV) in the pane: the next meeting with a Join button, an alert before it starts, `⌘J` to join from anywhere, list/day/week views, RSVP, quick add in plain English ("Lunch with anna@x.com tomorrow 1pm"), and your free times copied as text. Subscribe to `webcal://` / ICS feeds, import `.ics` files (drop them on the pane), and answer invitations right in the mail message. With Mail AI on (Settings → Mail, off by default): an event drafted from an email, free times offered in a reply, meeting prep from the guests' mail and last notes, and tasks or a follow-up from the meeting's notes.
 - **Notes** (`⌘⇧J`) — One markdown file per workspace. `⌥⌘J` captures the page as a task, or the selection as a quote.
 - **Tasks** (`⌥⌘T`) — The open `- [ ]` lines of the notes, above the text in a block you can fold: an add field, then Overdue, Today, Upcoming and the ones without a date. Click a task to open its details: the lines indented under it, subtasks included. `>fri` in a task becomes an Obsidian Tasks date (`📅 2026-10-30`); due tasks show in the calendar and as a count on the Notes tab.
 - **Terminal** (`` ⌘` ``) — Your login shell under the page, with tabs and splits, per workspace. Layout, directories and output come back after a restart; programs that were running do not.
@@ -94,7 +94,7 @@ Octoweb starts one `octomind server` process the first time an assistant is need
 every chat in every workspace, inline edit, background learning and the mail jobs. Each gets its own session and its
 own agent tag (the agent's name, such as `octoweb:editor`). The server stops when Octoweb quits.
 
-octomind runs AI agents. An agent is a config file that holds the model, system prompt and tools, so you don't have to set those up yourself. The `octoweb` agents ship with Octoweb in its own tap, a folder of agent configs (`tap/` in this repo), which Octoweb registers with octomind as `muvon/octoweb` at startup.
+octomind runs AI agents. An agent is a config file with a system prompt and a set of tools, so you don't have to write those yourself. Octoweb brings its own agents in a folder of agent configs, called a tap (`tap/` in this repo), and registers it with octomind as `muvon/octoweb` at startup.
 
 ### Setup
 
@@ -133,7 +133,7 @@ Every directory has the same local tools, and links to the default workspace's `
 exist. If a workspace already has its own copy of either file, that copy is kept. Lessons saved before workspaces had
 their own directories stay with the default workspace. All other agents share the default directory.
 
-octomind makes the model calls, not the browser. Your prompts, and the page text an agent reads, go to the provider you chose in step 2; a model server on your Mac keeps them there. An agent can also send data elsewhere through its tools. octomind reports anonymous usage, without prompts or file contents, and you can [turn that off](https://github.com/muvon/octomind#telemetry).
+octomind makes the model calls, not the browser. Your prompts, and the page text an agent reads, go to the provider you chose in step 2. If that is a model server on your Mac, they stay on your Mac. An agent can also send data elsewhere through its tools. octomind reports anonymous usage, without prompts or file contents, and you can [turn that off](https://github.com/muvon/octomind#telemetry).
 
 ### Agent-rendered UI (A2UI)
 
@@ -189,7 +189,7 @@ Claude Code / octomind / any MCP client
 | `browser_wait` | Wait for load / SPA readiness / network idle / a CSS selector to appear |
 | `browser_get_tabs` | List all open tabs with IDs, titles, URLs |
 | `browser_get_current_tab` | Get the tab the user is viewing |
-| `browser_switch_tab` | Show a tab to the user. No other tool switches tabs, but closing the active tab also changes what the user sees |
+| `browser_switch_tab` | Show a tab to the user. Closing the active tab, or clicking a link in it that opens a new tab, also changes what the user sees |
 | `browser_close_tab` | Close a tab by ID |
 | `browser_snapshot` | Map of the page's controls, with `@N` refs to pass to the other tools. Includes same-origin iframes, open shadow DOM and elements that only a script makes clickable. `find` filters to matching controls, `limit` caps the map (default 200), and the header reports what was dropped and any cross-origin frames it could not see into |
 | `browser_get_page_info` | Get title, URL, meta description |
@@ -243,7 +243,7 @@ Claude Code / octomind / any MCP client
    | [ngrok](https://ngrok.com/docs/getting-started) | `brew install --cask ngrok`, then run the add-authtoken command from your ngrok dashboard | `ngrok http http://127.0.0.1:PORT --host-header=localhost --inspect=false` |
    | [Localtunnel](https://github.com/localtunnel/localtunnel) | `brew install localtunnel`; no account | `lt --port PORT --local-host 127.0.0.1` |
 
-2. Run the command **from the panel** in Terminal. It forwards a second local port, which asks for a workspace's secret on every request, even one that only lists the tools. None of the commands need your MCP secret or an open inbound firewall port.
+2. Run the command **shown in the panel** in Terminal. It forwards a second local port, which asks for a workspace's secret on every request, even one that only lists the tools. None of the commands need your MCP secret or an open inbound firewall port.
 3. Choose the workspace and **Copy tunnel config**. In the remote agent's private config replace **only the URL** with the public HTTPS address printed by your tunnel client, followed by `/mcp`. Keep the copied `Authorization: Bearer …` header. Only workspaces for which you copy a tunnel config get a remote secret; local and sidebar tokens do not work on the tunnel. Use **Streamable HTTP**, not SSE. As a quick check, the tunnel's `/mcp` URL without credentials should return HTTP **401**; a configured client should be able to list tools and call `browser_get_tabs` for the selected workspace.
 4. Keep Octoweb and the selected tunnel client running while connected. Press **Ctrl+C** in the tunnel terminal **before quitting Octoweb**. A new tunnel may have a different public URL; restarting Octoweb also changes the protected port and invalidates the workspace secrets. After a restart, repeat steps 2–3.
 
@@ -431,7 +431,7 @@ Prompt history works the same as in the sidebar (`⌃P`, `⌃N`, `⌃R`, `⌃E`,
 
 ### Find-in-page (`⌘F`)
 
-On a page, every match is highlighted and the page itself is not changed. In the terminal, Find searches only the split in focus, including its scrollback; `Esc` returns the keyboard to that shell.
+On a page, matches are highlighted (up to 5000) and the page's text is not changed. In the terminal, Find searches only the split in focus, including its scrollback; `Esc` returns the keyboard to that shell.
 
 | Shortcut | Action |
 |----------|--------|
@@ -505,7 +505,7 @@ max_ai_prompt_history    = 50         # sidebar prompt history size
 max_acp_session_messages = 500        # chat messages kept per AI session (oldest dropped first)
 proactive_learning       = false      # enable background learning agent (default: off)
 learning_interval_min    = 30         # minutes between learning runs (5 at least)
-aggressive_hibernation   = false      # unload idle background tabs sooner
+aggressive_hibernation   = false      # unload idle background tabs sooner (no effect on Macs with 8 GB or less)
 max_tabs                 = 500        # max open tabs; above it the least recently used are closed (0 = no limit)
 later_days               = 14         # days a "save for later" page stays queued (0 = forever)
 ```

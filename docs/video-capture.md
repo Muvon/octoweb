@@ -19,7 +19,7 @@ Call `browser_control_animations` with `{"tab_id":7,"action":"seek","time_ms":50
 ## Capture and privacy limits
 
 - Records the visible area of one tab in the caller's workspace, not the desktop, cursor, browser chrome, microphone or system audio. WebKit controls which pixels it makes available to snapshots; don't use this for protected video or to profile what the display shows.
-- One active recording per browser. Target 1–30 fps (default 15), up to 15 seconds, longest edge at most 1280 pixels. Request a lower rate for slow transitions. Frames are taken in real time, so the recording is not guaranteed to catch every frame the display shows.
+- One active recording per browser. Target 1–30 fps (default 15), up to 15 seconds, longest edge at most 1280 pixels. Request a lower rate for slow transitions. Frames are taken in real time and animations are not stepped frame by frame, so the recording is not guaranteed to catch every frame the display shows.
 - After the time limit, stop still collects the finished clip for two minutes. Closing the tab discards its uncollected clip. Pausing agents cancels an active recording and blocks collection until agents resume.
 - Compressed segments stay in memory until collection, capped at 8 MiB per clip. A clip that grows past that fails with `Recording exceeded 8 MiB` and is discarded. Only a successful collection hands off a file in a new user-private directory. Like a screenshot, it may include account or form data.
 
