@@ -2498,7 +2498,7 @@ def closing_a_loading_tab_answers_the_navigation():
         start = time.monotonic()
         close_tab(tab)
         text = pending.result()
-        expect("Tab closed" in text and time.monotonic() - start < 2, f"navigation of a closed tab: {text!r}")
+        expect(text == "Tab closed" and time.monotonic() - start < 2, f"navigation of a closed tab: {text!r}")
 
 
 @test
@@ -2852,7 +2852,7 @@ def disconnected_client_stops_the_form():
 def every_kind_of_expect_can_be_met():
     with fixture_tab("spa.html") as tab:
         for condition in ("text:Saved Zed", "Saved Zed", "text_gone:Saving", "gone:Saving",
-                          "selector:#result[role=status]", "css:#result[role=status]", "selector_gone:#nothing"):
+                          "selector:#result[role=status]", "css:#result[role=status]", "selector_gone:#result:not([role])"):
             exec_js(tab, "(() => { const r = document.getElementById('result'); r.textContent = ''; "
                          "r.removeAttribute('role'); document.getElementById('name').value = 'Zed'; })()")
             outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#save", "expect": condition},
@@ -2982,10 +2982,17 @@ def modifier_names_are_accepted_in_either_spelling():
     with fixture_tab("textarea.html") as tab:
         exec_js(tab, "(() => { window.__mods = []; document.getElementById('ta').addEventListener('keydown', "
                      "e => window.__mods.push(e.key + ':' + e.metaKey + e.ctrlKey)); })()")
-        for name in ("Meta", "meta", "Control", "ctrl"):
+        for name in ("Control", "ctrl"):
             tool_data("browser_press_key", {"tab_id": tab, "selector": "#ta", "key": "a", "modifiers": [name]})
         seen = [m for m in exec_js(tab, "window.__mods") if m.startswith("a:")]
-        expect(seen == ["a:truefalse"] * 2 + ["a:falsetrue"] * 2, f"modifiers that reached the page: {seen}")
+        expect(seen == ["a:falsetrue"] * 2, f"modifiers that reached the page: {seen}")
+        # Select all is an editing command: the page sees its effect, not the key.
+        for name in ("Meta", "meta"):
+            exec_js(tab, "(() => { const t = document.getElementById('ta'); t.value = 'abc'; t.setSelectionRange(3, 3); })()")
+            tool_data("browser_press_key", {"tab_id": tab, "selector": "#ta", "key": "a", "modifiers": [name]})
+            marked = exec_js(tab, "(t => [t.selectionStart, t.selectionEnd])(document.getElementById('ta'))")
+            expect(marked == [0, 3], f"{name}+a selected {marked}")
+        exec_js(tab, "(document.getElementById('ta').value = '', 1)")
         text = refused("browser_press_key", {"tab_id": tab, "selector": "#ta", "key": "b", "modifiers": ["hyper"]})
         expect(field_value(tab, "ta") == "", f"an unknown modifier still pressed the key: {text!r}")
 
@@ -3190,7 +3197,7 @@ def content_pages_join_to_the_whole_text():
             return tool_data("browser_get_page_content", {"tab_id": tab, **args})
 
         def inner(text):
-            return text[text.index("<untrusted>\n") + len("<untrusted>\n"):text.index("\n</untrusted>")]
+            return text.removeprefix("<untrusted>\n").removesuffix("</untrusted>")
 
         whole = window(limit=0)
         parts, offset = [], 0

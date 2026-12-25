@@ -4959,10 +4959,7 @@ fn main() {
 			sticky_hint_tabs.remove(&id);
 			waiting_calls.release(id);
 			for arrival in arrivals.remove(&id).unwrap_or_default() {
-				arrival.ctx.answer(match arrival.navigate {
-					Some(_) => Err($why.into()),
-					None => Ok(arrival.outcome.changed().warn($why)),
-				});
+				arrival.tab_gone($why);
 			}
 		}};
 	}
@@ -6052,7 +6049,10 @@ fn main() {
         // ── MCP calls answered on the page their tab is on its way to ────
         for id in arrivals.keys().copied().collect::<Vec<usize>>() {
             let Some(ws_idx) = workspace_manager.index_of_tab(id) else {
-                arrivals.remove(&id);
+                // Out of the list already, with its own event still to come.
+                for arrival in arrivals.remove(&id).unwrap_or_default() {
+                    arrival.tab_gone("Tab closed");
+                }
                 continue;
             };
             let mut waiting = Vec::new();
@@ -8037,29 +8037,34 @@ fn main() {
                         };
                         match request {
                             calendar::McpRequest::List { from, days, query, response } => {
+                                // One guard: taking the store twice in a statement locks up the event loop.
+                                let store = engine.store();
+                                let missing = calendar::not_covered(&cfg, &store.calendars(&keys), &keys, &calendar_status);
                                 let _ = response.send(calendar::find_events(
-                                    &engine.store(),
+                                    &store,
                                     &keys,
                                     &cfg.calendar_hidden,
                                     from.as_deref(),
                                     days,
                                     query.as_deref(),
-                                    calendar::not_covered(&cfg, &engine.store().calendars(&keys), &keys, &calendar_status),
+                                    missing,
                                 ));
                             }
                             calendar::McpRequest::Get { key, response } => {
                                 let _ = response.send(calendar::get_event(&engine.store(), &keys, &key));
                             }
                             calendar::McpRequest::FreeTime { from, days, minutes, response } => {
+                                let store = engine.store();
+                                let missing = calendar::not_covered(&cfg, &store.calendars(&keys), &keys, &calendar_status);
                                 let _ = response.send(calendar::free_time(
-                                    &engine.store(),
+                                    &store,
                                     &keys,
                                     &cfg.calendar_hidden,
                                     (cfg.calendar_day_start, cfg.calendar_day_end),
                                     from.as_deref(),
                                     days,
                                     minutes,
-                                    calendar::not_covered(&cfg, &engine.store().calendars(&keys), &keys, &calendar_status),
+                                    missing,
                                 ));
                             }
                             calendar::McpRequest::Draft { text, draft, start, end, response } => {
@@ -16080,6 +16085,14 @@ impl Arrival {
 			trip,
 			navigate: None,
 		}
+	}
+
+	/// The tab went away under the call. An action has happened all the same.
+	fn tab_gone(self, why: &str) {
+		self.ctx.answer(match self.navigate {
+			Some(_) => Err(why.into()),
+			None => Ok(self.outcome.changed().warn(why)),
+		});
 	}
 
 	fn of_navigate(ctx: ActionCtx, navigate: Navigate) -> Self {
