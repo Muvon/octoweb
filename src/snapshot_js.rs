@@ -67,7 +67,7 @@ pub fn snapshot_script(within: Option<&str>, diff: bool, find: Option<&str>, lim
 
 /// Read what the script's evaluation handed back: a JSON string that holds the JSON object
 /// the script built. The text is what the script wrote; the data has secrets in URLs and
-/// card numbers in values redacted.
+/// card numbers in values redacted, and no `href` that carried a secret.
 pub fn answer(tab_id: usize, raw: &str) -> Result<Json<Snapshot>, String> {
 	let unreadable = |e: serde_json::Error| format!("the page did not return a readable snapshot: {e}");
 	let payload: String = serde_json::from_str(raw).map_err(unreadable)?;
@@ -80,7 +80,8 @@ pub fn answer(tab_id: usize, raw: &str) -> Result<Json<Snapshot>, String> {
 	snapshot.tab_id = tab_id;
 	snapshot.url = sanitize_url(&snapshot.url);
 	for element in &mut snapshot.elements {
-		element.href = element.href.as_deref().map(sanitize_url);
+		// A redacted address opens the wrong page, so it is left out rather than altered.
+		element.href = element.href.take().filter(|href| sanitize_url(href) == *href);
 		element.value = element.value.as_deref().map(sanitize_text);
 	}
 	Ok(Json::with_text(snapshot, fence_untrusted(&text)))
@@ -93,9 +94,14 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   var FIND = __FIND__;
   var LIMIT = __LIMIT__;
   var VALUE_MAX = 2000;       // chars of a field's value in the data; lines cut shorter
+  var OPTIONS_SHOWN = 10;     // choices of a select in its line, besides the chosen ones
   // A cut can split a surrogate pair, and Rust cannot parse the lone half.
   function encode(payload) {
     return JSON.stringify(payload, function (k, v) {
+      // `this[k]` is the value before any `toJSON`: old libraries give arrays one that
+      // returns text.
+      var raw = this[k];
+      if (typeof raw !== 'object' || Array.isArray(raw)) v = raw;
       return typeof v === 'string' && v.toWellFormed ? v.toWellFormed() : v;
     });
   }
@@ -124,6 +130,7 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   var seen = new WeakSet();
   var cur = {};               // ref -> line
   var data = {};              // ref -> the same element as data
+  var keys = {};              // ref -> line and data
   var order = [];             // refs in document order
   var hiddenControls = 0;
   var crossFrames = 0;        // iframes we could not see into (cross-origin)
@@ -187,17 +194,20 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     var n = el.querySelector('img[alt]:not([alt=""]),[aria-label]:not([aria-label=""]),svg title');
     return n ? (n.getAttribute('alt') || n.getAttribute('aria-label') || n.textContent || '') : '';
   }
+  // Its value is the label on it.
+  function isButtonInput(el) { return el.tagName === 'INPUT' && /^(submit|button|reset)$/.test(el.type); }
   function getText(el) {
     var tag = el.tagName;
     var isControl = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     var text = el.getAttribute('aria-label')
       || labelledBy(el)
       || (isControl ? controlLabel(el) : '')
+      || (isButtonInput(el) ? el.value : '')
       || el.getAttribute('title')
       || el.getAttribute('alt')
       || el.getAttribute('placeholder')
       || (isControl ? '' : (el.innerText || '').trim() || childName(el));
-    return (text || '').trim().replace(/\s+/g, ' ').substring(0, 80);
+    return clean(text, 80);
   }
 
   var SENSITIVE_NAMES = /password|passwd|pwd|secret|token|csrf|xsrf|api_key|apikey|auth_token|access_token|refresh_token|session|nonce|ssn|credit.?card|cc.?number|card.?number|card.?no|card.?#|cc.?num|acct.?num|cvv|cvc|csc|cvn|security.?code|verification|card.?identification|otp|expir|exp.?date|exp.?month|exp.?year|ccmonth|cardmonth|card.?holder|name.?on.?card|cc.?name|cc.?full.?name/i;
@@ -223,7 +233,14 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     return ce.trim().replace(/\s+/g, ' ');
   }
 
-  function getAttrs(el) {
+  // Undefined for what cannot be checked.
+  function checkedState(el) {
+    if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) return el.checked;
+    var aria = el.getAttribute('aria-checked');
+    return aria === 'true' ? true : aria === 'false' ? false : undefined;
+  }
+
+  function getAttrs(el, text) {
     var parts = [];
     var tag = el.tagName.toLowerCase();
     if (tag === 'a' && el.href) {
@@ -233,17 +250,21 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     if (tag === 'input') {
       if (el.type && el.type !== 'text') parts.push('type=' + el.type);
       if (el.placeholder) parts.push('placeholder=' + el.placeholder.substring(0, 40));
-      if (el.type === 'checkbox' || el.type === 'radio') parts.push(el.checked ? 'checked' : 'unchecked');
-      if (el.value && !isSensitiveInput(el)) parts.push('val=' + el.value.substring(0, 40));
+    }
+    var checked = checkedState(el);
+    if (checked !== undefined) parts.push(checked ? 'checked' : 'unchecked');
+    if (tag === 'input' && el.value && !isSensitiveInput(el) && !(isButtonInput(el) && text === clean(el.value, 80))) {
+      parts.push('val=' + el.value.substring(0, 40));
     }
     if (tag === 'textarea' && el.value && !isSensitiveInput(el)) parts.push('val=' + el.value.substring(0, 40));
     if (tag === 'select') {
-      var opts = Array.from(el.options).slice(0, 10);
-      var optStr = opts.map(function(o) {
-        return (o.selected ? '*' : '') + o.text.trim().substring(0, 30) + '=' + o.value;
-      }).join('|');
-      if (el.options.length > 10) optStr += '|...';
-      if (optStr) parts.push('options=[' + optStr + ']');
+      var opts = Array.from(el.options);
+      var choice = function (o) { return (o.selected ? '*' : '') + o.text.trim().substring(0, 30) + '=' + o.value; };
+      var shown = opts.slice(0, OPTIONS_SHOWN).map(choice);
+      if (opts.length > OPTIONS_SHOWN) {
+        shown = shown.concat('...', opts.slice(OPTIONS_SHOWN).filter(function (o) { return o.selected; }).map(choice));
+      }
+      if (shown.length) parts.push('options=[' + shown.join('|') + ']');
     }
     if (el.disabled) parts.push('disabled');
     if (el.required) parts.push('required');
@@ -272,11 +293,8 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     // An SVG link's href is an object, not a URL.
     if (tag === 'a' && typeof el.href === 'string' && el.href) o.href = el.href;
     if (tag === 'input' && el.type && el.type !== 'text') o.type = el.type;
-    if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) o.checked = el.checked;
-    else {
-      var aria = el.getAttribute('aria-checked');
-      if (aria === 'true' || aria === 'false') o.checked = aria === 'true';
-    }
+    var checked = checkedState(el);
+    if (checked !== undefined) o.checked = checked;
     if (tag === 'select') {
       o.options = Array.from(el.options).map(function (opt) { return { value: opt.value, label: opt.text.trim() }; });
     }
@@ -295,10 +313,12 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     var ref = assignRef(el);
     refs.set(ref, el);
     var text = getText(el);
-    var attrs = role === 'clickable' ? '' : getAttrs(el);
+    var attrs = role === 'clickable' ? '' : getAttrs(el, text);
     var textPart = text ? ' "' + text.replace(/"/g, '\\"') + '"' : '';
     cur[ref] = ref + ' ' + role + textPart + attrs;
     data[ref] = describe(el, ref, role, text);
+    // What `diff` compares. The line leaves out states, later options and long values.
+    keys[ref] = cur[ref] + '\n' + encode(data[ref]);
     order.push(ref);
   }
 
@@ -389,16 +409,16 @@ const SNAPSHOT_TEMPLATE: &str = r#"
   // would stale every ref outside it and make the next diff report the rest of
   // the page as brand new — so a scoped snapshot merges instead of overwriting.
   var nextRefs = refs;
-  var nextLines = cur;
+  var nextKeys = keys;
   if (WITHIN !== null) {
     if (prevRefs && prevRefs.forEach) {
       nextRefs = new Map();
       prevRefs.forEach(function (v, k) { nextRefs.set(k, v); });
       refs.forEach(function (v, k) { nextRefs.set(k, v); });
     }
-    nextLines = {};
-    for (var bk in prev) { if (Object.prototype.hasOwnProperty.call(prev, bk)) nextLines[bk] = prev[bk]; }
-    for (var ck in cur) { if (Object.prototype.hasOwnProperty.call(cur, ck)) nextLines[ck] = cur[ck]; }
+    nextKeys = {};
+    for (var bk in prev) { if (Object.prototype.hasOwnProperty.call(prev, bk)) nextKeys[bk] = prev[bk]; }
+    for (var ck in keys) { if (Object.prototype.hasOwnProperty.call(keys, ck)) nextKeys[ck] = keys[ck]; }
   }
   Object.defineProperty(window, '__octoweb_refs', { value: nextRefs, configurable: true });
 
@@ -417,13 +437,13 @@ const SNAPSHOT_TEMPLATE: &str = r#"
     if (WITHIN === null || !pel || !pel.isConnected || inScope(pel)) removed.push(pk);
   }
   if (WITHIN !== null) {
-    removed.forEach(function (k) { if (nextRefs.delete) nextRefs.delete(k); delete nextLines[k]; });
+    removed.forEach(function (k) { if (nextRefs.delete) nextRefs.delete(k); delete nextKeys[k]; });
   }
 
   // Diff against the previous snapshot of this tab, then store the new baseline.
   // Refs are filtered, not lines: text and data come from the same list.
-  var outRefs = DIFF ? order.filter(function (r) { return cur[r] !== prev[r]; }) : order;
-  Object.defineProperty(window, '__octoweb_snaplines', { value: nextLines, configurable: true });
+  var outRefs = DIFF ? order.filter(function (r) { return keys[r] !== prev[r]; }) : order;
+  Object.defineProperty(window, '__octoweb_snaplines', { value: nextKeys, configurable: true });
 
   // Filter, then cap. Both are about the caller's context budget: a dense app
   // yields hundreds of lines, and an agent that spends its window on the map
@@ -534,8 +554,48 @@ const SNAPSHOT_TEMPLATE: &str = r#"
 
 #[cfg(test)]
 mod tests {
+	use rmcp::handler::server::tool::IntoCallToolResult;
+	use rmcp::model::CallToolResponse;
+
 	use super::{answer, snapshot_script};
 	use crate::mcp::output::Snapshot;
+
+	/// Stands in for the page; a test fills `controls`.
+	const DOM: &str = r#"
+		function el(tag, props) {
+			var attrs = props.attrs || {};
+			return Object.assign({
+				tagName: tag, offsetParent: {}, labels: [], type: '', name: '', id: '', innerText: '',
+				getAttribute: function (n) { return n in attrs ? attrs[n] : null; },
+				getBoundingClientRect: function () { return { width: 10, height: 10 }; },
+				closest: function () { return null; },
+				querySelector: function () { return null; }
+			}, props);
+		}
+		var controls = [];
+		var window = {}, location = { href: 'https://example.com/' };
+		var getComputedStyle = function () { return {}; };
+		var document = {
+			title: 'Stand-in',
+			scrollingElement: { scrollTop: 0, scrollHeight: 100, clientHeight: 100 },
+			querySelectorAll: function (s) { return s.indexOf('a[href],') === 0 ? controls : []; }
+		};
+	"#;
+
+	/// What node writes for `source` run over [`DOM`]; none without node.
+	fn run_over_dom(name: &str, source: &str) -> Option<String> {
+		let out = crate::a2ui_js::run_node(name, &format!("{DOM}\n{source}"), &[])?;
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		Some(String::from_utf8(out.stdout).unwrap())
+	}
+
+	/// The answer's text block, as a client that reads text gets it.
+	fn text_block(raw: &str) -> String {
+		let Ok(CallToolResponse::Complete(result)) = answer(7, raw).expect("a snapshot").into_call_tool_result() else {
+			panic!("a finished call");
+		};
+		serde_json::to_string(&result.content).unwrap()
+	}
 
 	/// The callback value: the script's JSON, encoded once more by WebKit.
 	fn callback(payload: serde_json::Value) -> String {
@@ -576,10 +636,7 @@ mod tests {
 		assert_eq!(snapshot.removed, ["@9"]);
 		assert_eq!(snapshot.notes.len(), 1);
 		let element = &snapshot.elements[0];
-		assert_eq!(
-			element.href.as_deref(),
-			Some("https://example.com/next?token=[REDACTED]&page=2")
-		);
+		assert_eq!(element.href, None, "it carried a secret");
 		assert!(!element.value.as_deref().unwrap().contains("4111 1111 1111 1111"));
 		assert_eq!(element.checked, Some(false));
 		assert!(element.disabled && element.required && element.readonly);
@@ -598,6 +655,15 @@ mod tests {
 	}
 
 	#[test]
+	fn answer_keeps_an_address_with_nothing_to_redact() {
+		let href = "https://example.com/next?page=2&&q#top";
+		let snapshot = data(&callback(page(
+			serde_json::json!([{"ref": "@1", "role": "link", "name": "", "href": href}]),
+		)));
+		assert_eq!(snapshot.elements[0].href.as_deref(), Some(href));
+	}
+
+	#[test]
 	fn answer_refuses_what_is_not_a_snapshot() {
 		let refused = callback(serde_json::json!({"error": "within: no element matched"}));
 		assert_eq!(answer(1, &refused).unwrap_err(), "within: no element matched");
@@ -612,47 +678,75 @@ mod tests {
 	/// Runs the script over a stand-in DOM, so that its payload and `answer` cannot drift apart.
 	#[test]
 	fn script_payload_is_read_back() {
-		const DOM: &str = r#"
-			function el(tag, props) {
-				var attrs = props.attrs || {};
-				return Object.assign({
-					tagName: tag, offsetParent: {}, labels: [], type: '', name: '', id: '', innerText: '',
-					getAttribute: function (n) { return n in attrs ? attrs[n] : null; },
-					getBoundingClientRect: function () { return { width: 10, height: 10 }; },
-					closest: function () { return null; },
-					querySelector: function () { return null; }
-				}, props);
-			}
-			var controls = [
-				el('INPUT', { type: 'password', value: 'hunter2', attrs: { placeholder: 'Password' } }),
-				el('INPUT', { type: 'text', value: 'x'.repeat(100), required: true, attrs: { 'aria-label': 'Query' } })
-			];
-			var window = {}, location = { href: 'https://example.com/' };
-			var getComputedStyle = function () { return {}; };
-			var document = {
-				title: 'Stand-in',
-				scrollingElement: { scrollTop: 0, scrollHeight: 100, clientHeight: 100 },
-				querySelectorAll: function (s) { return s.indexOf('a[href],') === 0 ? controls : []; }
-			};
-		"#;
 		let source = format!(
-			"{DOM}\nprocess.stdout.write(JSON.stringify({}));",
+			r#"
+			// Old libraries give every array and string a `toJSON` that returns text.
+			Array.prototype.toJSON = function () {{ return '[array]'; }};
+			String.prototype.toJSON = function () {{ return '"' + this + '"'; }};
+			controls = [
+				el('INPUT', {{ type: 'password', value: 'hunter2', attrs: {{ placeholder: 'Password' }} }}),
+				el('INPUT', {{ type: 'text', value: 'x'.repeat(100), required: true, attrs: {{ 'aria-label': 'Query' }} }}),
+				el('INPUT', {{ type: 'submit', value: 'Save' }})
+			];
+			process.stdout.write(JSON.stringify({}));"#,
 			snapshot_script(None, false, None, 200)
 		);
-		let Some(out) = crate::a2ui_js::run_node("snapshot_payload", &source, &[]) else {
+		let Some(out) = run_over_dom("snapshot_payload", &source) else {
 			return;
 		};
-		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-		let snapshot = data(&String::from_utf8_lossy(&out.stdout));
+		let snapshot = data(&out);
 		assert_eq!(snapshot.title, "Stand-in");
-		assert_eq!(snapshot.total, 2);
-		let [password, query] = &snapshot.elements[..] else {
-			panic!("two elements, got {:?}", snapshot.elements);
+		assert_eq!(snapshot.total, 3);
+		let [password, query, save] = &snapshot.elements[..] else {
+			panic!("three elements, got {:?}", snapshot.elements);
 		};
 		assert_eq!((password.name.as_str(), password.value.as_deref()), ("Password", None));
 		assert_eq!(password.r#type.as_deref(), Some("password"));
 		assert_eq!(query.value.as_deref().map(str::len), Some(100));
 		assert!(query.required && query.r#type.is_none());
+		assert_eq!((save.name.as_str(), save.value.as_deref()), ("Save", Some("Save")));
+
+		let text = text_block(&out);
+		for element in &snapshot.elements {
+			assert!(text.contains(&element.r#ref), "{} missing from {text}", element.r#ref);
+		}
+		assert!(!text.contains("val=Save"), "the name says it: {text}");
+	}
+
+	#[test]
+	fn diff_sees_what_a_line_leaves_out() {
+		let source = format!(
+			r#"
+			var options = Array.from({{ length: 20 }}, function (_, i) {{
+				return {{ value: 'v' + i, text: 'O' + i, selected: i === 12 }};
+			}});
+			var toggle = {{ role: 'switch', 'aria-checked': 'false' }};
+			controls = [
+				el('DIV', {{ attrs: toggle }}),
+				el('SELECT', {{ value: 'v12', options: options }}),
+				el('TEXTAREA', {{ value: 'a'.repeat(60) }}),
+				el('BUTTON', {{ innerText: 'Still' }})
+			];
+			{first};
+			toggle['aria-checked'] = 'true';
+			options[12].selected = false;
+			options[15].selected = true;
+			controls[1].value = 'v15';
+			controls[2].value = 'a'.repeat(50) + 'b'.repeat(10);
+			process.stdout.write(JSON.stringify({second}));"#,
+			first = snapshot_script(None, false, None, 200),
+			second = snapshot_script(None, true, None, 200)
+		);
+		let Some(out) = run_over_dom("snapshot_diff", &source) else {
+			return;
+		};
+		let snapshot = data(&out);
+		let refs: Vec<&str> = snapshot.elements.iter().map(|e| e.r#ref.as_str()).collect();
+		assert_eq!(refs, ["@1", "@2", "@3"]);
+		assert_eq!(snapshot.elements[0].checked, Some(true));
+		let text = text_block(&out);
+		assert!(text.contains("@1 switch checked"), "{text}");
+		assert!(text.contains("|...|*O15=v15]"), "{text}");
 	}
 
 	#[test]

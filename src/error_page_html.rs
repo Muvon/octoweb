@@ -1,7 +1,6 @@
-/// Returns the HTML for a custom error page (WKWebView load failure).
-/// The URL and error code are baked directly into the HTML so no JS call is needed after load.
-pub fn html(url: &str, error_code: &str) -> String {
-	let (reason, is_certificate_error) = match error_code {
+/// Why a page did not load, in a sentence, and whether its certificate is the cause.
+pub fn reason(error_code: &str) -> (&'static str, bool) {
+	match error_code {
 		"-1001" => ("The request timed out before the page responded.", false),
 		"-1003" => ("The server for this address could not be found.", false),
 		"-1004" => ("Octoweb could not connect to the server.", false),
@@ -22,7 +21,13 @@ pub fn html(url: &str, error_code: &str) -> String {
 			false,
 		),
 		_ => ("The page could not be loaded because of an unknown error.", false),
-	};
+	}
+}
+
+/// Returns the HTML for a custom error page (WKWebView load failure).
+/// The URL and error code are baked directly into the HTML so no JS call is needed after load.
+pub fn html(url: &str, error_code: &str) -> String {
+	let (reason, is_certificate_error) = reason(error_code);
 
 	let safe_url = html_escape(url);
 	let safe_code = html_escape(error_code);

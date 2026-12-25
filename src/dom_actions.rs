@@ -154,17 +154,28 @@ pub fn typing_step_script(id: u64, wait_ms: u64) -> String {
 }
 
 /// Is an expectation satisfied right now? `exp` is {kind, value} or null.
-const CHECK_JS: &str = r#"function check(exp) {
+const CHECK_JS: &str = r#"// What `root` shows. A shadow root has no innerText of its own, and a child that
+    // is not rendered answers with all its source text, so those are left out.
+    function rootText(root) {
+      if (!root.host) return root.body ? root.body.innerText : '';
+      var view = root.host.ownerDocument.defaultView;
+      return Array.prototype.filter.call(root.children, function (c) { return view.getComputedStyle(c).display !== 'none'; })
+        .map(function (c) { return c.innerText || ''; }).join('\n');
+    }
+    // `roots`: the documents and shadow roots around the target; the top document when absent.
+    function check(exp, roots) {
       if (!exp) return true;
       // innerText forces a layout flush and walks the document — only the two
       // text kinds need it, and the callers poll.
       var v = exp.value;
-      function body() { return document.body ? document.body.innerText : ''; }
-      if (exp.kind === 'text') return body().indexOf(v) !== -1;
-      if (exp.kind === 'text_gone') return body().indexOf(v) === -1;
+      var all = roots || [document];
+      function shows() { return all.some(function (r) { return rootText(r).indexOf(v) !== -1; }); }
+      function has() { return all.some(function (r) { return !!r.querySelector(v); }); }
+      if (exp.kind === 'text') return shows();
+      if (exp.kind === 'text_gone') return !shows();
       if (exp.kind === 'url') return location.href.indexOf(v) !== -1;
-      if (exp.kind === 'selector') { try { return !!document.querySelector(v); } catch (e) { return false; } }
-      if (exp.kind === 'selector_gone') { try { return !document.querySelector(v); } catch (e) { return false; } }
+      if (exp.kind === 'selector') { try { return has(); } catch (e) { return false; } }
+      if (exp.kind === 'selector_gone') { try { return !has(); } catch (e) { return false; } }
       return true;
     }"#;
 
@@ -198,7 +209,9 @@ pub fn arrival_script(expect: Option<&str>) -> String {
 /// Effect-capture helpers, shared by the harness and the standalone effect
 /// probe. Installs `window.__octoweb_pre` with a `diff()` method.
 const EFFECT_PRE_JS: &str = r#"
-  function __pre() {
+  // `el`: the target, or null for the top document alone. `exp`: the expectation,
+  // when the action runs in this script and can be judged before it.
+  function __pre(el, exp) {
     try { if (window.__octoweb_pre && window.__octoweb_pre.mo) window.__octoweb_pre.mo.disconnect(); } catch (e) {}
     // A readback belongs to the write that armed it, never to a later action.
     try { delete window.__octoweb_verify; } catch (e) {}
@@ -212,7 +225,21 @@ const EFFECT_PRE_JS: &str = r#"
       window.__octoweb_keys = { want: 0, got: 0 };
       document.addEventListener('keyup', function () { window.__octoweb_keys.got++; }, true);
     }
-    function dialogs() { return document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]'); }
+    // A MutationObserver, innerText and querySelector all stop at a shadow root
+    // and at a frame, so each one on the way up from the target is watched too.
+    var path = [document];
+    for (var n = el; n; ) {
+      var root = n.getRootNode();
+      if (root !== document && (root.host || root.defaultView)) path.push(root);
+      n = root.host || (root.defaultView && root.defaultView !== window ? root.defaultView.frameElement : null);
+    }
+    // A removed host or frame still answers with its old text: drop it.
+    function roots() { return path.filter(function (r) { return r === document || (r.host ? r.host.isConnected : !!r.defaultView); }); }
+    function dialogs() {
+      return roots().reduce(function (found, r) {
+        return found.concat(Array.prototype.slice.call(r.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]')));
+      }, []);
+    }
     function dialogText() { var d = dialogs(); if (!d.length) return ''; return (d[d.length - 1].innerText || '').trim().replace(/\s+/g, ' ').substring(0, 160); }
     function focusDesc() {
       var a = document.activeElement;
@@ -246,8 +273,9 @@ const EFFECT_PRE_JS: &str = r#"
           }
         }
       });
-      st.mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      path.forEach(function (r) { st.mo.observe(r.documentElement || r, { childList: true, subtree: true, characterData: true }); });
     } catch (e) {}
+    if (exp) st.before = check(exp, roots());
     st.diff = function () {
       try { if (st.mo) st.mo.disconnect(); } catch (e) {}
       var out = {};
@@ -257,8 +285,9 @@ const EFFECT_PRE_JS: &str = r#"
       var net = (window.__octoweb_net || []).concat(window.__octoweb_res || []).filter(function (e) { return e.seq > st.seq; });
       net.sort(function (a, b) { return a.seq - b.seq; });
       if (net.length) out.net = net.slice(0, 20).map(function (e) {
-        var silent = !e.status && (e.type === 'fetch' || e.type === 'xhr');
-        return { method: e.method, url: String(e.url), status: e.status || undefined, failed: silent || e.status >= 400 };
+        // Status 0 alone is not failure: an opaque fetch (no-cors) succeeds with it.
+        var failed = !!e.error || (e.type === 'xhr' && !e.status) || e.status >= 400;
+        return { method: e.method, url: String(e.url), status: e.status || undefined, failed: failed };
       });
       if (st.added || st.removed) out.dom = '+' + st.added + '/-' + st.removed;
       if (st.texts.length) out.text = st.texts.join(' | ').substring(0, 300);
@@ -297,19 +326,29 @@ const EFFECT_PRE_JS: &str = r#"
     __CHECK__
     // Settle after an action: with no expectation, wait baseMs then snapshot the
     // diff. With one, poll until it holds (met:true) or maxMs elapses (met:false)
-    // — one call decides whether the action achieved its goal.
+    // — one call decides whether the action achieved its goal. A trusted event
+    // is still queued when this starts, so a condition that already holds is
+    // looked at again after baseMs; `early` says it held both times.
     st.settle = function (exp, baseMs, maxMs) {
       var self = this;
       return new Promise(function (res) {
-        function fin(met) { res({ diff: self.diff(), met: met, expect: exp ? (exp.kind + ':' + exp.value) : null }); }
+        var first = !!exp && (self.before === undefined ? check(exp, roots()) : self.before);
+        function fin(met, early) {
+          var r = { diff: self.diff(), met: met, expect: exp ? (exp.kind + ':' + exp.value) : null };
+          if (early) r.early = true;
+          if (self.selected) r.selected = self.selected();
+          res(r);
+        }
         function measure() {
           if (!exp) { setTimeout(function () { fin(true); }, baseMs); return; }
           var start = performance.now();
-          (function poll() {
-            if (check(exp)) return fin(true);
+          function poll() {
+            if (check(exp, roots())) return fin(true);
             if (performance.now() - start >= maxMs) return fin(false);
             setTimeout(poll, 100);
-          })();
+          }
+          if (!first) return poll();
+          setTimeout(function () { if (check(exp, roots())) return fin(true, true); poll(); }, baseMs);
         }
         var k = window.__octoweb_keys, t0 = performance.now(), until = t0 + (k ? k.wait || 0 : 0);
         var seen = k ? k.got : 0, quietUntil = t0 + __KEY_STALL_MS__;
@@ -366,7 +405,12 @@ new Promise(function(__resolve){
   }
 
   function resolve() {
-    if (SEL === null) return { el: document.activeElement || document.body };
+    if (SEL === null) {
+      // The element with the keyboard may sit inside shadow roots and frames.
+      var a = document.activeElement || document.body, inner;
+      while ((inner = (a.shadowRoot && a.shadowRoot.activeElement) || (a.contentDocument && a.contentDocument.activeElement))) a = inner;
+      return { el: a };
+    }
     if (SEL[0] === '@') {
       var m = window.__octoweb_refs;
       if (!m) return { err: 'stale' };
@@ -485,7 +529,7 @@ new Promise(function(__resolve){
       }
     }
     var W = el.ownerDocument.defaultView || window;
-    if (__EFFECT__) __pre();
+    if (__EFFECT__) __pre(el, __EXPECT__);
     __ACT__
   }
 
@@ -543,7 +587,7 @@ const GATE_ENABLED: &str = "if (el.disabled) { lastErr = 'disabled'; return retr
 // non-editable element (e.g. a placeholder/label node overlaying the real
 // editor) silently "succeeds" and inserts nothing — the false success that
 // makes callers conclude the editor is broken.
-const GATE_TYPE: &str = "if (!(el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) { lastErr = 'noteditable'; return retry(); } if (el.disabled || el.readOnly) { lastErr = 'disabled'; return retry(); }";
+const GATE_TYPE: &str = "if (!(el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) { lastErr = 'noteditable'; return retry(); } if (el.disabled || el.readOnly) { lastErr = 'disabled'; return retry(); } if (el.tagName === 'INPUT' && /^(checkbox|radio|button|submit|reset|image|file|hidden)$/.test(el.type)) return __done('notfillable');";
 
 /// Located target: top-document CSS px centre plus a short description for
 /// the effect summary ("clicked button 'Request access' → …").
@@ -714,7 +758,7 @@ new Promise(function(__resolve){
 
   if (best){
     var r = best.el.getBoundingClientRect(), off = frameOffset(best.el);
-    try { __pre(); } catch(e){}  // arm effect capture so the follow-up probe sees the overlay leave
+    try { __pre(best.el); } catch(e){}  // arm effect capture so the follow-up probe sees the overlay leave
     return __resolve(__octoweb_json({ x: r.left + r.width / 2 + off.x, y: r.top + r.height / 2 + off.y, desc: best.t, kind: best.kind }));
   }
   if (acceptFallback) return __resolve(__octoweb_json({ kind: 'accept-only', desc: acceptFallback }));
@@ -733,12 +777,13 @@ pub fn parse_dismiss(val: &str) -> Result<DismissTarget, String> {
 /// locate phase) and resolves to `{diff, met, expect, val?}` — the same payload
 /// shape the harness emits after `true|`, including the readback a keystroke
 /// `browser_type` left in `__octoweb_verify`. With no expectation it waits
-/// `EFFECT_MS`; with one it polls up to `SETTLE_MS` for it to hold.
+/// `EFFECT_MS`; with one it polls up to `SETTLE_MS` for it to hold. It throws on
+/// a page that has no probe armed: the action led to a new document, which the
+/// caller then has to judge instead.
 pub fn effect_script(expect: Option<&str>) -> String {
 	let exp = expect_json(expect);
 	format!(
-        "new Promise(function(r){{ var p = window.__octoweb_pre;          if (!p) return r(__octoweb_json({{ diff: {{}}, met: {no_exp} }}));          p.settle({exp}, {EFFECT_MS}, {SETTLE_MS}).then(function(x){{            var f = window.__octoweb_verify;            if (f) {{ try {{ delete window.__octoweb_verify; }} catch (e) {{}} try {{ x.val = f(); }} catch (e) {{ x.val = {{ ok: false }}; }} }}            r(__octoweb_json(x)); }}); }})",
-        no_exp = if exp == "null" { "true" } else { "false" },
+        "new Promise(function(r){{ var p = window.__octoweb_pre;          if (!p) throw new Error('the page changed before its effect was read');          p.settle({exp}, {EFFECT_MS}, {SETTLE_MS}).then(function(x){{            var f = window.__octoweb_verify;            if (f) {{ try {{ delete window.__octoweb_verify; }} catch (e) {{}} try {{ x.val = f(); }} catch (e) {{ x.val = {{ ok: false }}; }} }}            r(__octoweb_json(x)); }}); }})",
     )
 }
 
@@ -886,6 +931,9 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
       // What the target held before, so the readback can tell a replace from
       // an insert in front of the old text — both contain what was sent.
       var oldProbe = norm(realText(el)).substring(0, 24);
+      // The markup just before the write, for text with no letter or digit
+      // (an emoji, "?") that `norm` cannot find again.
+      var markup;
       function sel(range) {
         try {
           var root = el.getRootNode(), s = (root.getSelection ? root : doc).getSelection();
@@ -905,7 +953,8 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
       // structure; pasting over the selection did not — Medium inserted in
       // front of it. Draft.js removes the fragment on a timer, hence the wait.
       function cut(next) {
-        if (empty) return next();
+        function write() { markup = host.innerHTML; next(); }
+        if (empty) return write();
         try {
           var blocks = el.querySelectorAll(BLOCKS), rg = doc.createRange();
           if (blocks.length) {
@@ -915,7 +964,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
           sel(rg);
           el.dispatchEvent(new ClipboardEvent('cut', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() }));
         } catch (e) {}
-        setTimeout(function () { empty = !norm(realText(el)); next(); }, 60);
+        setTimeout(function () { empty = !norm(realText(el)); write(); }, 60);
       }
       var want = norm(TXT), probe = want.substring(0, 24);
       // Read back after the settle window — on every path, the native
@@ -931,7 +980,7 @@ pub fn type_script(selector: &str, text: &str, expect: Option<&str>, mode: TypeM
           var stale = !!oldProbe && want.indexOf(oldProbe) === -1 && now.indexOf(oldProbe) !== -1;
           var k = window.__octoweb_keys;
           return {
-            ok: live && (want === '' || now.indexOf(want) !== -1) && !stale,
+            ok: live && (want === '' ? TXT === '' || host.innerHTML !== markup : now.indexOf(want) !== -1) && !stale,
             connected: live,
             stale: stale,
             got: (live ? String(host.textContent || '') : '').substring(0, 60),
@@ -1061,6 +1110,8 @@ pub fn select_option_script(selector: &str, value: &str, expect: Option<&str>) -
     var opt = Array.prototype.find.call(el.options, function (o) { return o.value === VAL; })
            || Array.prototype.find.call(el.options, function (o) { return o.text.trim() === VAL; });
     if (!opt) return __done('no-such-option');
+    // Read after the settle window; a select the page replaced says nothing.
+    window.__octoweb_pre.selected = function () { return el.isConnected ? el.value === opt.value : undefined; };
     el.value = opt.value;
     fire(el, new Event('input', { bubbles: true }));
     fire(el, new Event('change', { bubbles: true }));
@@ -1088,20 +1139,30 @@ pub fn parse_scroll(val: &str, selector: &str) -> Result<ScrollPosition, String>
 	serde_json::from_str(&position).map_err(|e| format!("Unreadable scroll position: {e}"))
 }
 
+/// JS function: does `c` scroll up and down? A box that only scrolls sideways
+/// would report itself at the bottom.
+const SCROLLS_DOWN_JS: &str = "(function (c) { \
+	return /(auto|scroll|overlay)/.test(c.ownerDocument.defaultView.getComputedStyle(c).overflowY) && c.scrollHeight > c.clientHeight + 1; })";
+
 /// Scroll the window. Reports where the page ended up: a feed is paged until
 /// the bottom, and "scrolled down" alone never says when that is.
 pub fn window_scroll_script(direction: &str, pixels: Option<i32>) -> String {
 	let distance = pixels.map_or("(window.innerHeight - 100)".to_string(), |px| format!("({px})"));
 	let scroll = match direction {
-		"top" => "window.scrollTo(0, 0)".to_string(),
-		"bottom" => "window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))"
-			.to_string(),
-		"up" => format!("window.scrollBy(0, -{distance})"),
-		_ => format!("window.scrollBy(0, {distance})"),
+		"top" => "w.scrollTo(0, 0)".to_string(),
+		"bottom" => {
+			"w.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight))".to_string()
+		}
+		"up" => format!("w.scrollBy(0, -{distance})"),
+		_ => format!("w.scrollBy(0, {distance})"),
 	};
+	// An app page can clip `html` and scroll `body`. While `html` overflows
+	// visibly, the body's overflow is the window's own.
 	format!(
-		"new Promise(function (r) {{ {scroll}; setTimeout(function () {{ \
-		 r('true|' + __octoweb_json({SCROLL_POSITION_JS}(document.scrollingElement || document.documentElement))); \
+		"new Promise(function (r) {{ var h = document.documentElement, b = document.body; \
+		 var box = b && getComputedStyle(h).overflowY !== 'visible' && {SCROLLS_DOWN_JS}(b) ? b : null; \
+		 var w = box || window; {scroll}; setTimeout(function () {{ \
+		 r('true|' + __octoweb_json({SCROLL_POSITION_JS}(box || document.scrollingElement || h))); \
 		 }}, {SCROLL_SETTLE_MS}); }})"
 	)
 }
@@ -1112,12 +1173,14 @@ pub fn scroll_script(selector: &str, direction: &str, pixels: Option<i32>) -> St
 	let act = r#"
     var DIR = __DIR__, PX = __PX__;
     function container(n) {
-      for (var c = n; c && c !== n.ownerDocument.body && c !== n.ownerDocument.documentElement; c = c.parentElement) {
-        var s; try { s = W.getComputedStyle(c); } catch (e) { break; }
-        if (/(auto|scroll|overlay)/.test(s.overflowY + s.overflowX)
-            && (c.scrollHeight > c.clientHeight + 1 || c.scrollWidth > c.clientWidth + 1)) return c;
+      var doc = n.ownerDocument, root = doc.documentElement;
+      // Slotted content is often scrolled by a box inside the component, and a
+      // shadow root's own parent is its host.
+      for (var c = n; c && c !== root; c = c.assignedSlot || c.parentElement || c.getRootNode().host || null) {
+        if (c === doc.body && W.getComputedStyle(root).overflowY === 'visible') break;
+        if (__SCROLLS_DOWN__(c)) return c;
       }
-      return n.ownerDocument.scrollingElement || n.ownerDocument.documentElement;
+      return doc.scrollingElement || root;
     }
     var c = container(el);
     var amt = PX !== null ? PX : Math.max(c.clientHeight - 100, 50);
@@ -1135,6 +1198,7 @@ pub fn scroll_script(selector: &str, direction: &str, pixels: Option<i32>) -> St
 		"__PX__",
 		&pixels.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
 	)
+	.replace("__SCROLLS_DOWN__", SCROLLS_DOWN_JS)
 	.replace("__POSITION__", SCROLL_POSITION_JS)
 	.replace("__SCROLL_SETTLE_MS__", &SCROLL_SETTLE_MS.to_string());
 	build(&json(selector), "", false, false, "null", &act)
@@ -1174,6 +1238,197 @@ mod tests {
 		assert_eq!(run(Some("url:/done")).unwrap()["met"], true);
 		assert_eq!(run(Some("text:Refused")).unwrap()["met"], false);
 		assert_eq!(run(None).unwrap()["met"], true);
+	}
+
+	/// A page for node: a clock that jumps to each timer, and a document whose
+	/// text, requests and fields the test sets.
+	const FAKE_PAGE: &str = r#"
+		var clock = 0, location = { href: 'https://x.test/' };
+		var performance = { now: function () { return clock; } };
+		var setTimeout = function (f, ms) { Promise.resolve().then(function () { clock += ms || 0; f(); }); };
+		var observed = [];
+		var MutationObserver = function () { return { observe: function (n) { observed.push(n); }, disconnect: function () {} }; };
+		var __octoweb_json = JSON.stringify;
+		var InputEvent = function () {}, Event = InputEvent, ClipboardEvent = InputEvent, DataTransfer = InputEvent;
+		var getComputedStyle = function (e) { return e.style || { display: 'block', overflowY: 'visible' }; };
+		var none = function () { return []; };
+		var body = { tagName: 'BODY', innerText: '' };
+		var document = { title: 'T', body: body, documentElement: {}, querySelectorAll: none, querySelector: function () { return null; },
+			addEventListener: function () {} };
+		var window = { getComputedStyle: getComputedStyle };
+		document.defaultView = window;
+		function element(fields) {
+			return Object.assign({ isConnected: true, ownerDocument: document, getRootNode: function () { return document; },
+				getBoundingClientRect: function () { return { left: 0, top: 0, width: 10, height: 10 }; },
+				getAttribute: function () { return null; }, setAttribute: function () {}, removeAttribute: function () {},
+				querySelector: function () { return null; }, querySelectorAll: none, focus: function () {},
+				dispatchEvent: function () { return true; } }, fields);
+		}
+	"#;
+
+	/// What `script` resolves to on `FAKE_PAGE` after `setup`, or the error it
+	/// rejected with. `None` without node.
+	fn run_on_page(setup: &str, script: &str) -> Option<Result<serde_json::Value, String>> {
+		let source = format!(
+			"(async function () {{ {FAKE_PAGE} {setup}\n var out; try {{ out = {{ ok: await {script} }}; }} \
+			 catch (e) {{ out = {{ err: String(e.message) }}; }} process.stdout.write(JSON.stringify(out)); }})()"
+		);
+		let out = crate::a2ui_js::run_node("actions", &source, &[])?;
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let mut out: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+		Some(match out.get("err") {
+			Some(err) => Err(err.as_str().unwrap().to_string()),
+			None => Ok(out["ok"].take()),
+		})
+	}
+
+	/// The payload after the `true|` or the bare JSON a script resolves to.
+	fn payload(out: serde_json::Value) -> serde_json::Value {
+		let out = out.as_str().unwrap();
+		serde_json::from_str(out.strip_prefix("true|").unwrap_or(out)).unwrap()
+	}
+
+	/// `__pre` as the locate scripts arm it, then the effect probe.
+	fn probe_after(setup: &str, expect: Option<&str>) -> Option<serde_json::Value> {
+		let pre = EFFECT_PRE_JS
+			.replace("__CHECK__", CHECK_JS)
+			.replace("__KEY_STALL_MS__", &KEY_STALL_MS.to_string());
+		let script = format!(
+			"(function () {{ {pre} __pre(target); arm(); return {}; }})()",
+			effect_script(expect)
+		);
+		let setup = format!("var target = null, arm = function () {{}}; {setup}");
+		run_on_page(&setup, &script).map(|out| payload(out.unwrap()))
+	}
+
+	#[test]
+	fn the_effect_probe_throws_on_a_page_that_never_armed_it() {
+		let Some(out) = run_on_page("", &effect_script(Some("text:Saved"))) else {
+			return;
+		};
+		assert!(out.unwrap_err().contains("page changed"));
+	}
+
+	#[test]
+	fn a_condition_true_before_the_page_reacted_is_looked_at_again() {
+		// The spinner appears after the first look and leaves later.
+		let spinner = "Object.defineProperty(body, 'innerText', { get: function () { \
+			return clock >= 100 && clock < 900 ? 'Loading' : ''; } });";
+		let Some(seen) = probe_after(spinner, Some("gone:Loading")) else {
+			return;
+		};
+		assert_eq!((seen["met"].as_bool(), seen.get("early")), (Some(true), None), "{seen}");
+		let toast = probe_after("body.innerText = 'Saved';", Some("text:Saved")).unwrap();
+		assert_eq!(
+			(toast["met"].as_bool(), toast["early"].as_bool()),
+			(Some(true), Some(true)),
+			"{toast}"
+		);
+	}
+
+	#[test]
+	fn a_shadow_root_around_the_target_is_watched_and_read() {
+		let shadow = "var shadow = { host: { isConnected: true, ownerDocument: document, getRootNode: function () { return document; } }, \
+			children: [{ innerText: 'Saved' }, { innerText: 'Hidden', style: { display: 'none' } }], querySelectorAll: none }; \
+			target = { getRootNode: function () { return shadow; } };";
+		let Some(seen) = probe_after(shadow, Some("text:Saved")) else {
+			return;
+		};
+		assert_eq!(seen["met"], true, "{seen}");
+		let observed =
+			format!("{shadow} arm = function () {{ body.innerText = String(observed.indexOf(shadow) !== -1); }};");
+		assert_eq!(probe_after(&observed, Some("text:true")).unwrap()["met"], true);
+		assert_eq!(probe_after(shadow, Some("gone:Hidden")).unwrap()["met"], true);
+	}
+
+	#[test]
+	fn an_opaque_fetch_is_not_a_failed_request() {
+		let requests = "var arm = function () { window.__octoweb_net = [ \
+			{ seq: 1, type: 'fetch', status: 0 }, { seq: 2, type: 'fetch', status: 0, error: 'offline' }, \
+			{ seq: 3, type: 'xhr', status: 0 }, { seq: 4, type: 'fetch', status: 404 } ]; };";
+		let Some(seen) = probe_after(requests, None) else {
+			return;
+		};
+		let failed: Vec<bool> = seen["diff"]["net"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|r| r["failed"] == true)
+			.collect();
+		assert_eq!(failed, [false, true, true, true]);
+	}
+
+	#[test]
+	fn a_checkbox_is_refused_and_left_alone() {
+		let setup = "var box = element({ tagName: 'INPUT', type: 'checkbox', value: 'on' }); \
+			document.querySelector = function () { return box; };";
+		let script = type_script("#terms", "true", None, TypeMode::Paste);
+		let Some(out) = run_on_page(
+			setup,
+			&format!("{script}.then(function (v) {{ return [v, box.value]; }})"),
+		) else {
+			return;
+		};
+		assert_eq!(out.unwrap(), serde_json::json!(["notfillable", "on"]));
+	}
+
+	#[test]
+	fn a_select_says_whether_it_holds_the_choice() {
+		let run = |react: &str| {
+			let setup = format!(
+				"var sel = element({{ tagName: 'SELECT', value: 'a', options: [{{ value: 'a', text: 'A' }}, {{ value: 'b', text: 'B' }}] }}); \
+				 sel.dispatchEvent = function (e) {{ {react} }}; document.querySelector = function () {{ return sel; }};"
+			);
+			run_on_page(&setup, &select_option_script("#s", "b", None)).map(|out| payload(out.unwrap()))
+		};
+		let Some(kept) = run("") else {
+			return;
+		};
+		assert_eq!(kept["selected"], true);
+		assert_eq!(run("sel.value = 'a';").unwrap()["selected"], false);
+		assert_eq!(run("sel.isConnected = false;").unwrap().get("selected"), None);
+	}
+
+	#[test]
+	fn an_emoji_is_kept_only_when_the_editor_changed() {
+		let run = |editor_takes_it: bool| {
+			let setup = "var editor = element({ tagName: 'DIV', isContentEditable: true, parentElement: null, \
+				textContent: '', innerHTML: '' }); document.querySelector = function () { return editor; }; \
+				document.getSelection = function () { return { removeAllRanges: function () {}, addRange: function () {} }; }; \
+				document.createRange = function () { return { setStart: function () {}, collapse: function () {} }; };";
+			let type_it = if editor_takes_it {
+				"editor.innerHTML = '<img>';"
+			} else {
+				""
+			};
+			let script = type_script("#e", "\u{1F44D}", None, TypeMode::Keys);
+			let script = format!("{script}.then(function () {{ {type_it} return window.__octoweb_verify().ok; }})");
+			run_on_page(setup, &script).map(|out| out.unwrap())
+		};
+		let Some(swallowed) = run(false) else {
+			return;
+		};
+		assert_eq!(swallowed, false);
+		assert_eq!(run(true).unwrap(), true);
+	}
+
+	#[test]
+	fn a_scroll_skips_a_box_that_only_scrolls_sideways() {
+		let setup = "var scroller = { style: { overflowY: 'auto' }, scrollHeight: 500, clientHeight: 100, scrollTop: 0, \
+			ownerDocument: document, parentElement: null, getRootNode: function () { return { host: null }; } }; \
+			var wide = { style: { overflowY: 'hidden' }, scrollHeight: 100, clientHeight: 100, ownerDocument: document, \
+			assignedSlot: null, parentElement: null, getRootNode: function () { return { host: scroller }; } }; \
+			var cell = element({ tagName: 'TD', style: { overflowY: 'visible' }, scrollHeight: 20, clientHeight: 20, parentElement: wide }); \
+			document.querySelector = function () { return cell; };";
+		let Some(out) = run_on_page(setup, &scroll_script("td", "down", Some(50))) else {
+			return;
+		};
+		let position = payload(out.unwrap());
+		assert_eq!(
+			(position["top"].as_i64(), position["at_bottom"].as_bool()),
+			(Some(50), Some(false)),
+			"{position}"
+		);
 	}
 
 	#[test]

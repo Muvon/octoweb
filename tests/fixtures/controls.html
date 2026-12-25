@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>OW Fixture: Controls</title>
+</head>
+<body>
+  <!-- Controls that hold no typed text, and two selects with no visible effect of their own. -->
+  <form onsubmit="window.__submits++; return false">
+    <input type="checkbox" id="check" value="yes">
+    <input type="radio" id="radio" value="one">
+    <input type="button" id="button" value="Press">
+    <input type="file" id="file">
+    <button id="go" type="submit">Send</button>
+  </form>
+  <select id="plain">
+    <option value="a">A</option>
+    <option value="b">B</option>
+  </select>
+  <select id="restore">
+    <option value="a">A</option>
+    <option value="b">B</option>
+  </select>
+  <script>
+    window.__submits = 0;
+    document.getElementById('restore').addEventListener('change', function (e) { e.target.value = 'a'; });
+  </script>
+</body>
+</html>

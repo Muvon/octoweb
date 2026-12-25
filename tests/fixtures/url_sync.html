@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>OW Fixture: URL Sync</title>
+</head>
+<body>
+  <!-- A search form that writes what is typed into the address, key by key. -->
+  <input type="text" id="q">
+  <input type="text" id="r">
+  <button id="go" type="button">Search</button>
+  <div id="result"></div>
+  <script>
+    function sync() {
+      history.replaceState({}, '', '?q=' + encodeURIComponent(document.getElementById('q').value) +
+        '&r=' + encodeURIComponent(document.getElementById('r').value));
+    }
+    document.getElementById('q').addEventListener('input', sync);
+    document.getElementById('r').addEventListener('input', sync);
+    document.getElementById('go').addEventListener('click', function () {
+      document.getElementById('result').textContent = 'Results';
+    });
+  </script>
+</body>
+</html>

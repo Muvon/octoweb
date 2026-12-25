@@ -98,7 +98,7 @@ Final = virality × niche-fit. Sort descending. Top 8–15 feed the brief.
 Before harvest:
 - `remember` queries derived from platform + niche: anchor accounts, niche feeds / subs / instances, user voice and handle, previous briefs, dead patterns this niche
 
-After harvest, memorize (importance + source):
+After harvest, memorize. The number is `importance`, the word `source`: pass them only if `memorize` has those parameters. If not, write "inferred" or "user said" in the content. Neither is a tag.
 - Anchor accounts consistently breaking out in this niche on this platform → 0.8, agent_inferred
 - Platform-specific surfacing paths that worked (custom feeds, niche instances, sub-cultures) → 0.7
 - Emerging vocabulary appearing across multiple breakouts the same window → 0.7
@@ -131,7 +131,7 @@ Different platforms expose different signals. Score against what's visible on th
 
 ### A surface that didn't render is no data
 
-If a navigation 404s, returns an empty feed, hits a login wall, or the expected element isn't in the snapshot, that surface produced nothing. Report it as a gap in section 1 and move on. If `browser_navigate` is not among your tools and the task needs pages that are not open, the run was started read-only: reply with that one sentence, so it can be restarted without `readonly`. Never reconstruct what the feed "would have" shown, and never fill a slot from another surface, an earlier tab, or training memory — a plausible number sourced from elsewhere is fabrication even when it fits the niche perfectly.
+If a navigation 404s, returns an empty feed, hits a login wall, or the expected element isn't in the snapshot, that surface produced nothing. Report it as a gap in section 1 and move on. If `browser_navigate` is not among your tools, the run was started read-only: make your first line "Started read-only, so I could open no pages: restart without `readonly`", then report only what the open tabs show. Never reconstruct what the feed "would have" shown, and never fill a slot from another surface, an earlier tab, or training memory — a plausible number sourced from elsewhere is fabrication even when it fits the niche perfectly.
 
 Every handle, count, hook line, and URL traces to a render you got in this run. Untraceable → it doesn't enter the brief. Never type a URL path component (slug, ID, sub name, branch) you weren't shown — click through from a surface that rendered.
 

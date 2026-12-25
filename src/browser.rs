@@ -254,6 +254,15 @@ impl TabManager {
 		}
 	}
 
+	/// Points the tab back at the page it still shows, after a load that brought
+	/// no other. It never left, so this is no visit.
+	pub fn keep_page(&mut self, id: usize, url: String, title: String) {
+		if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+			tab.url = url;
+			tab.title = title;
+		}
+	}
+
 	/// Bump `last_active_at` to now — keeps the tab alive during hibernation scoring.
 	/// Call when MCP tools operate on a background tab.
 	pub fn touch(&mut self, id: usize) {

@@ -256,6 +256,61 @@ pub fn sanitize_text(text: &str) -> String {
 	result
 }
 
+/// [`sanitize_text`] for a response body. JSON has its strings and numbers redacted one
+/// by one and stays JSON; every other byte of it is left as it was.
+pub fn sanitize_body(body: &str) -> String {
+	if serde_json::from_str::<serde::de::IgnoredAny>(body).is_err() {
+		return sanitize_text(body);
+	}
+	let bytes = body.as_bytes();
+	let mut result = String::with_capacity(body.len());
+	let (mut copied, mut i) = (0, 0);
+	// The body parsed, so a quote opens a string and, outside one, a digit is in a number.
+	while i < bytes.len() {
+		let end = match bytes[i] {
+			b'"' => {
+				let mut j = i + 1;
+				while bytes[j] != b'"' {
+					j += if bytes[j] == b'\\' { 2 } else { 1 };
+				}
+				j + 1
+			}
+			b'-' | b'0'..=b'9' => bytes[i..]
+				.iter()
+				.position(|b| !matches!(b, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9'))
+				.map_or(bytes.len(), |len| i + len),
+			_ => {
+				i += 1;
+				continue;
+			}
+		};
+		if let Some(redacted) = redacted_token(&body[i..end]) {
+			result.push_str(&body[copied..i]);
+			result.push_str(&redacted);
+			copied = end;
+		}
+		i = end;
+	}
+	result.push_str(&body[copied..]);
+	result
+}
+
+/// What replaces a JSON string or number that holds something to redact.
+fn redacted_token(token: &str) -> Option<String> {
+	if !token.starts_with('"') {
+		let clean = sanitize_text(token);
+		// A redacted number is no longer a number.
+		return (clean != token).then(|| format!("\"{clean}\""));
+	}
+	let Ok(text) = serde_json::from_str::<String>(token) else {
+		// Half a surrogate pair parses as JSON but not as a Rust string.
+		let clean = sanitize_text(token);
+		return (clean != token).then_some(clean);
+	};
+	let clean = sanitize_text(&text);
+	(clean != text).then(|| serde_json::Value::from(clean).to_string())
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -403,6 +458,27 @@ mod tests {
 	fn test_sanitize_text_multiple_pans() {
 		let text = "Cards: 4111111111111111 and 5500000000000004";
 		assert_eq!(sanitize_text(text), "Cards: [CARD REDACTED] and [CARD REDACTED]");
+	}
+
+	#[test]
+	fn a_redacted_json_body_stays_json() {
+		let body = r#"{"z": 4111111111111111, "a": ["pay 4111 1111 1111 1111\n", -5500000000000004, 1.5]}"#;
+		assert_eq!(
+			sanitize_body(body),
+			r#"{"z": "[CARD REDACTED]", "a": ["pay [CARD REDACTED]\n", "-[CARD REDACTED]", 1.5]}"#
+		);
+	}
+
+	#[test]
+	fn a_body_with_nothing_to_redact_is_unchanged() {
+		for body in ["{ \"b\" : 1e3,\n\t\"a\": \"\\/ \\\" 12\", \"a\": null }", "not json 12"] {
+			assert_eq!(sanitize_body(body), body);
+		}
+	}
+
+	#[test]
+	fn a_body_that_is_not_json_is_redacted_as_text() {
+		assert_eq!(sanitize_body("{\"id\":4111111111111111"), "{\"id\":[CARD REDACTED]");
 	}
 
 	#[test]

@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>OW Fixture: Typing Navigates</title>
+</head>
+<body>
+  <!-- #f leaves the page at its third character. -->
+  <input type="text" id="a">
+  <input type="text" id="f">
+  <input type="text" id="b">
+  <button id="go" type="button">Go</button>
+  <script>
+    document.getElementById('f').addEventListener('input', function (e) {
+      if (e.target.value.length === 3) location.href = '/submitted?from=typing';
+    });
+    document.getElementById('go').addEventListener('click', function () { location.href = '/submitted?from=button'; });
+  </script>
+</body>
+</html>

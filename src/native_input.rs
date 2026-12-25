@@ -166,15 +166,42 @@ fn us_key_code(ch: char) -> u16 {
 	}
 }
 
-/// NSEventModifierFlags for the MCP `modifiers` list (unknown names ignored).
-pub fn modifier_flags(modifiers: &[String]) -> usize {
+/// A key held during a `browser_press_key` press. A closed set, so that a
+/// misspelled name is refused instead of the bare key being pressed.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum Modifier {
+	// The capitalised aliases are the `KeyboardEvent.key` spellings.
+	#[serde(alias = "Shift")]
+	Shift,
+	#[serde(alias = "Control", alias = "control")]
+	Ctrl,
+	#[serde(alias = "Alt")]
+	Alt,
+	#[serde(alias = "Meta")]
+	Meta,
+}
+
+impl Modifier {
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Shift => "shift",
+			Self::Ctrl => "ctrl",
+			Self::Alt => "alt",
+			Self::Meta => "meta",
+		}
+	}
+}
+
+/// NSEventModifierFlags for the MCP `modifiers` list.
+pub fn modifier_flags(modifiers: &[Modifier]) -> usize {
 	modifiers.iter().fold(0, |acc, m| {
-		acc | match m.as_str() {
-			"shift" => FLAG_SHIFT,
-			"ctrl" | "control" => FLAG_CONTROL,
-			"alt" | "option" => FLAG_OPTION,
-			"meta" | "cmd" | "command" => FLAG_COMMAND,
-			_ => 0,
+		acc | match m {
+			Modifier::Shift => FLAG_SHIFT,
+			Modifier::Ctrl => FLAG_CONTROL,
+			Modifier::Alt => FLAG_OPTION,
+			Modifier::Meta => FLAG_COMMAND,
 		}
 	})
 }
@@ -294,7 +321,7 @@ fn edit_action(key: &KeyInfo, flags: usize) -> Option<Sel> {
 }
 
 /// Modifier flags for a press: the requested ones plus Shift when the key implies it.
-fn key_flags(key: &KeyInfo, modifiers: &[String]) -> usize {
+fn key_flags(key: &KeyInfo, modifiers: &[Modifier]) -> usize {
 	let flags = modifier_flags(modifiers);
 	if key.shift {
 		flags | FLAG_SHIFT
@@ -305,7 +332,7 @@ fn key_flags(key: &KeyInfo, modifiers: &[String]) -> usize {
 
 /// Trusted key press (down + up) delivered to the webview's focused element;
 /// Edit-menu shortcuts run their action on the webview instead.
-pub fn press_key(wk: *mut AnyObject, key: &KeyInfo, modifiers: &[String]) {
+pub fn press_key(wk: *mut AnyObject, key: &KeyInfo, modifiers: &[Modifier]) {
 	let flags = key_flags(key, modifiers);
 	unsafe {
 		if let Some(action) = edit_action(key, flags) {
@@ -388,23 +415,46 @@ mod tests {
 
 	#[test]
 	fn modifier_flags_combine() {
-		let m = |s: &[&str]| modifier_flags(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
-		assert_eq!(m(&["shift"]), FLAG_SHIFT);
-		assert_eq!(m(&["ctrl", "meta"]), FLAG_CONTROL | FLAG_COMMAND);
-		assert_eq!(m(&["alt", "bogus"]), FLAG_OPTION);
+		assert_eq!(modifier_flags(&[Modifier::Shift]), FLAG_SHIFT);
+		assert_eq!(
+			modifier_flags(&[Modifier::Ctrl, Modifier::Meta]),
+			FLAG_CONTROL | FLAG_COMMAND
+		);
+		assert_eq!(modifier_flags(&[Modifier::Alt]), FLAG_OPTION);
+	}
+
+	fn modifiers(names: &[&str]) -> Result<Vec<Modifier>, serde_json::Error> {
+		serde_json::from_value(serde_json::json!(names))
+	}
+
+	#[test]
+	fn modifier_names_parse_and_unknown_ones_are_refused() {
+		use Modifier::{Alt, Ctrl, Meta, Shift};
+		assert_eq!(
+			modifiers(&["shift", "ctrl", "alt", "meta"]).unwrap(),
+			[Shift, Ctrl, Alt, Meta]
+		);
+		assert_eq!(
+			modifiers(&["Shift", "Control", "control", "Alt", "Meta"]).unwrap(),
+			[Shift, Ctrl, Ctrl, Alt, Meta]
+		);
+		assert!(modifiers(&["bogus"]).is_err());
+		assert!(modifiers(&["cmd"]).is_err());
+		for m in [Shift, Ctrl, Alt, Meta] {
+			assert_eq!(modifiers(&[m.name()]).unwrap(), [m]);
+		}
 	}
 
 	fn shortcut_action(key: &str, mods: &[&str]) -> Option<Sel> {
 		let info = key_info(key).unwrap();
-		let mods: Vec<String> = mods.iter().map(|x| x.to_string()).collect();
-		edit_action(&info, key_flags(&info, &mods))
+		edit_action(&info, key_flags(&info, &modifiers(mods).unwrap()))
 	}
 
 	#[test]
 	fn command_shortcuts_map_to_edit_actions() {
 		assert_eq!(shortcut_action("v", &["meta"]), Some(sel!(paste:)));
-		assert_eq!(shortcut_action("c", &["cmd"]), Some(sel!(copy:)));
-		assert_eq!(shortcut_action("x", &["command"]), Some(sel!(cut:)));
+		assert_eq!(shortcut_action("c", &["meta"]), Some(sel!(copy:)));
+		assert_eq!(shortcut_action("x", &["Meta"]), Some(sel!(cut:)));
 		assert_eq!(shortcut_action("a", &["meta"]), Some(sel!(selectAll:)));
 	}
 

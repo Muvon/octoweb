@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>OW Fixture: Slow Navigation</title>
+</head>
+<body>
+  <!-- Every way out of this page waits 900 ms for the server's first byte. -->
+  <a id="link" href="/submitted?ms=900&from=link">Slow link</a>
+  <form action="/submitted" method="get">
+    <input type="hidden" name="ms" value="900">
+    <input type="text" name="q" id="q">
+  </form>
+  <select id="sel">
+    <option value="a">A</option>
+    <option value="b">B</option>
+  </select>
+  <a id="file" href="/api/attachment?ms=900">Slow file</a>
+  <a id="empty" href="/api/204?ms=900">Slow nothing</a>
+  <script>
+    document.getElementById('sel').addEventListener('change', function (e) {
+      location.href = '/submitted?ms=900&from=' + e.target.value;
+    });
+  </script>
+</body>
+</html>

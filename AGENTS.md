@@ -14,6 +14,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
    ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
    ├── mcp/output.rs         ← What each tool returns: the typed results, their readable text, the schema clean-up
+   ├── tab_nav.rs            ← Per-tab navigation counters, and `Trip`: when a call that waits for a page is answered
    ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation; tabs hidden for 30 s leave the window
    │
    ├── calendar.rs           ← Calendar engine (specs/002-calendar): store, sync thread, next meeting, availability
@@ -113,7 +114,15 @@ HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CO
 | Tasks (workspace notes; never ticks or deletes) | `tasks_list`, `tasks_add` |
 | Sidebar UI | `render_ui` (A2UI surface; blocks until the user answers) |
 
-Interactions run through an actionability harness (`dom_actions.rs`): resolve with retry, bounding-box stability, occlusion detection, then trusted native events (`native_input.rs`). Async scripts evaluate via `callAsyncJavaScript` (`async_eval.rs`) so Promises are actually awaited. End-to-end suite: `test_mcp.py` + `tests/fixtures/` (28 tests against a live instance).
+Interactions run through an actionability harness (`dom_actions.rs`): resolve with retry, bounding-box stability, occlusion detection, then trusted native events (`native_input.rs`). Async scripts evaluate via `callAsyncJavaScript` (`async_eval.rs`) so Promises are actually awaited. End-to-end suite: `test_mcp.py` + `tests/fixtures/`, against a live instance.
+
+**Waiting for a page (`tab_nav.rs`, `arrivals` in `main.rs`):** a call that leads its tab to another page is answered there. Every such
+call (navigate, reload, back, forward, and actions that turn out to load a page) is an `Arrival` with a `Trip`, and the event loop asks
+each `Trip::step` what to do. Keep it the only place that decides: WebKit reports no end for a `#hash` move, a 204, a download or a link
+for another app, and an error can arrive before or after the reply is registered.
+- A failed load is an error of the tools that open pages, and `navigated.status: "failed"` for an action
+- Every call is answered before its caller gives up (`Origin::deadline`), with status `loading` if the page is still on its way
+- Actions in one tab run one after another (`Turn` in `mcp.rs`); a stopped caller drops the rest of its work (`context.ct` in `call_tool`)
 
 **Typing (`dom_actions::TypeMode`):** the assistant uses a site the way its user does, so `browser_type` and
 `browser_fill_form` type key by key with trusted events at 500–700 characters a minute, and suggestions, input masks and
@@ -136,7 +145,7 @@ reading text. The readable text goes out beside it. The rules for a result type 
 **Architecture:**
 - `McpServer` tool handlers → `McpCommand` enum → `mpsc` channel → main event loop
 - Main loop drains commands synchronously (WebView is not thread-safe)
-- Responses via `oneshot` channels with 30s timeout
+- Responses via `oneshot` channels: 30 s, longer for typing (by text length) and page scripts, 30 minutes for a `render_ui` that waits for the user
 - `send_command<T>()` sends a command and waits; its `Err` text becomes a tool error the model reads
 - Pause: `mcp::AGENTS_PAUSED` (toggled by the address bar's agent chip, `AppEvent::ToggleAgentPause`) makes
   `call_tool` refuse every call; the chip and the palette's `Agent` pill come from `AgentTabs::awake`

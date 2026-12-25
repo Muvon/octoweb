@@ -11,6 +11,12 @@ serving tests/fixtures/ plus dynamic endpoints:
     /api/data   -> JSON payload (network-capture tests)
     /api/slow   -> same payload after ?ms= milliseconds (SPA data loads)
     /submitted  -> echoes query params in the body (form-submit tests)
+    /api/204    -> a response without a page
+    /api/tone.wav -> a sound file
+    /api/big    -> a JSON payload over the response-body cap
+    /api/page   -> a small page
+Every dynamic endpoint takes ?ms= to delay its first byte. Some tests start a
+second server of the same kind, to stop it and start it again.
 
 Each test opens a fresh background tab pointed at a fixture page, drives
 tools against that tab_id, asserts via browser_execute_js, and closes the
@@ -29,9 +35,12 @@ Python 3 stdlib only. Exit code 1 if any test fails.
 import argparse
 import base64
 import html
+import http.client
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,6 +49,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache, partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +65,8 @@ FIXTURES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests",
 DEFAULT_TIMEOUT = 10.0   # seconds, per HTTP call
 NAVIGATE_TIMEOUT = 30.0  # navigation blocks until page load
 
+BIG_BODY_CHARS = 30_000   # over the 20,000 characters a response body is cut at
+
 PROTOCOL_VERSION = "2026-07-28"
 LEGACY_PROTOCOL_VERSION = "2025-11-25"
 META_PREFIX = "io.modelcontextprotocol/"
@@ -69,6 +81,10 @@ class TestFailure(Exception):
     """A single test's assertion failure."""
 
 
+class TestSkipped(Exception):
+    """The profile under test cannot run this test."""
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Fixture HTTP server
 # ──────────────────────────────────────────────────────────────────────
@@ -76,15 +92,27 @@ class TestFailure(Exception):
 class FixtureHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
+        delay = dict(parse_qsl(parsed.query)).get("ms", "1000" if parsed.path == "/api/slow" else "0")
+        time.sleep(int(delay) / 1000)
         if parsed.path in ("/api/data", "/api/slow"):
-            if parsed.path == "/api/slow":
-                time.sleep(int(dict(parse_qsl(parsed.query)).get("ms", "1000")) / 1000)
-            body = json.dumps({"ok": True, "value": 42}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.reply("application/json", json.dumps({"ok": True, "value": 42}).encode())
+            return
+        if parsed.path == "/api/big":
+            self.reply("application/json", json.dumps({"text": "x" * BIG_BODY_CHARS}).encode())
+            return
+        if parsed.path == "/api/204":
+            self.send_response(204)
             self.end_headers()
-            self.wfile.write(body)
+            return
+        if parsed.path == "/api/tone.wav":
+            # 0.25 s of silence: 8 kHz, one channel, 8 bits.
+            samples = bytes([128]) * 2000
+            header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(samples), b"WAVE", b"fmt ", 16,
+                                 1, 1, 8000, 8000, 1, 8, b"data", len(samples))
+            self.reply("audio/wav", header + samples)
+            return
+        if parsed.path == "/api/page":
+            self.reply("text/html; charset=utf-8", b"<!DOCTYPE html><title>OW Fixture: Slow Page</title><p>slow</p>")
             return
         if parsed.path == "/api/attachment":
             # Showable MIME type served as an attachment — the Google Drive
@@ -108,13 +136,16 @@ class FixtureHandler(SimpleHTTPRequestHandler):
                 f"<p id=\"echo\">submitted: {html.escape(echoed)}</p>"
                 "</body></html>"
             ).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply("text/html; charset=utf-8", body)
             return
         super().do_GET()
+
+    def reply(self, content_type, body):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def end_headers(self):
         # Never let the browser cache fixtures between runs / re-navigations.
@@ -125,10 +156,58 @@ class FixtureHandler(SimpleHTTPRequestHandler):
         pass  # keep test output clean
 
 
-def start_fixture_server():
+class FixtureServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # A tab closed or navigated away while a delayed answer was on its way.
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+def serve_fixtures(port):
     handler = partial(FixtureHandler, directory=FIXTURES_DIR)
-    httpd = ThreadingHTTPServer((FIXTURE_HOST, FIXTURE_PORT), handler)
+    httpd = FixtureServer((FIXTURE_HOST, port), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+class SecondServer:
+    """A fixture server of a test's own, to take down and bring back on the same port."""
+
+    def __init__(self):
+        self.httpd = serve_fixtures(0)
+        self.port = self.httpd.server_address[1]
+
+    def url(self, page):
+        return f"http://{FIXTURE_HOST}:{self.port}/{page}"
+
+    def start(self):
+        self.httpd = serve_fixtures(self.port)
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+
+@contextmanager
+def second_server():
+    server = SecondServer()
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def dead_url():
+    """An address nothing listens on."""
+    with socket.socket() as probe:
+        probe.bind((FIXTURE_HOST, 0))
+        return f"http://{FIXTURE_HOST}:{probe.getsockname()[1]}/"
+
+
+def start_fixture_server():
+    httpd = serve_fixtures(FIXTURE_PORT)
     # Sanity check it actually serves a fixture.
     with urllib.request.urlopen(f"{FIXTURE_BASE}/basic.html", timeout=5) as resp:
         if resp.status != 200:
@@ -180,10 +259,10 @@ def _http_post_json(payload, timeout, extra_headers=None):
     return json.loads(body)
 
 
-def rpc(method, params=None, notify=False, timeout=DEFAULT_TIMEOUT, legacy=False):
-    """One JSON-RPC call. Default is the 2026-07-28 flow: no handshake, the
-    protocol version / client info / capabilities ride in every request's
-    `_meta`, mirrored by the Mcp-Method / Mcp-Name headers (SEP-2243).
+def rpc_request(method, params=None, notify=False, legacy=False):
+    """The body and headers of one JSON-RPC call. Default is the 2026-07-28 flow: no
+    handshake, the protocol version / client info / capabilities ride in every
+    request's `_meta`, mirrored by the Mcp-Method / Mcp-Name headers (SEP-2243).
     legacy=True sends the params as given, for the pre-2026 `initialize` path."""
     global _next_id
     payload = {"jsonrpc": "2.0", "method": method}
@@ -203,6 +282,12 @@ def rpc(method, params=None, notify=False, timeout=DEFAULT_TIMEOUT, legacy=False
     if not notify:
         payload["id"] = _next_id
         _next_id += 1
+    return payload, headers
+
+
+def rpc(method, params=None, notify=False, timeout=DEFAULT_TIMEOUT, legacy=False):
+    """One JSON-RPC call."""
+    payload, headers = rpc_request(method, params, notify, legacy)
     resp = _http_post_json(payload, timeout, headers)
     if notify:
         return None
@@ -406,6 +491,35 @@ def has_warning(outcome, needle):
     return any(needle in warning for warning in outcome["warnings"])
 
 
+def tool_error(name, arguments=None, timeout=DEFAULT_TIMEOUT):
+    """Call a tool that must report isError, return its text."""
+    result = tool_result(name, arguments, timeout)
+    text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+    expect(result.get("isError"), f"{name}({arguments}) must be an error, got: {text[:300]!r}")
+    expect("structuredContent" not in result, f"{name}: an error must carry only text: {result}")
+    return text
+
+
+def refused(name, arguments):
+    """The message of a call refused as a tool error or, for a parameter that does not
+    parse, as a JSON-RPC error."""
+    try:
+        return tool_error(name, arguments)
+    except MCPError as exc:
+        expect("JSON-RPC error" in str(exc), f"{name}({arguments}) failed in transport: {exc}")
+        return str(exc)
+
+
+def timed(fn, *args, **kwargs):
+    start = time.monotonic()
+    result = fn(*args, **kwargs)
+    return result, time.monotonic() - start
+
+
+def field_value(tab_id, element_id):
+    return exec_js(tab_id, f"document.getElementById('{element_id}').value")
+
+
 def poll(fn, predicate, attempts=10, delay=0.3):
     """Re-evaluate fn() until predicate(result) or attempts exhausted. Returns last result."""
     result = None
@@ -464,6 +578,7 @@ READ_ONLY_TOOLS = {
     "browser_get_playing_tabs", "browser_console_messages",
     "browser_network_requests", "browser_wait",
     "mail_list_inbox", "mail_search", "mail_read_thread",
+    "calendar_list_events", "calendar_get_event", "calendar_find_free_time",
     "tasks_list",
 }
 
@@ -522,17 +637,13 @@ def tools_list_surface_is_pinned():
 
 @test
 def read_tools_are_annotated_read_only():
-    """readOnlyHint is what lets a host stop prompting on every page read."""
-    tools = tools_by_name()
-    for name in sorted(READ_ONLY_TOOLS):
-        ann = tools.get(name, {}).get("annotations") or {}
-        expect(ann.get("readOnlyHint") is True,
-               f"{name} must be annotated readOnlyHint=true, got {ann!r}")
-    # Acting tools must NOT claim to be read-only.
-    for name in ("browser_click", "browser_type", "browser_execute_js", "browser_close_tab"):
-        ann = tools.get(name, {}).get("annotations") or {}
-        expect(ann.get("readOnlyHint") is not True,
-               f"{name} must not be annotated read-only, got {ann!r}")
+    """readOnlyHint is what lets a host stop prompting on every page read, and an
+    acting tool that claims it would run without asking."""
+    claimed = {name for name, tool in tools_by_name().items()
+               if (tool.get("annotations") or {}).get("readOnlyHint") is True}
+    expect(claimed == READ_ONLY_TOOLS,
+           f"read-only hint missing on {sorted(READ_ONLY_TOOLS - claimed)}, "
+           f"wrongly set on {sorted(claimed - READ_ONLY_TOOLS)}")
 
 
 @test
@@ -551,6 +662,9 @@ def every_tool_is_titled_hinted_and_typed():
                 if (name, field) != ("browser_execute_js", "value"):
                     expect(any(k in sub for k in ("type", "$ref", "anyOf", "oneOf", "enum", "const")),
                            f"{name}.{field} has no type: {sub}")
+        # A script passes a result's tab_id to the next call without checking for it.
+        if "tab_id" in output.get("properties", {}):
+            expect("tab_id" in output.get("required", []), f"{name}: tab_id is always sent, so it is required")
         for side in ("inputSchema", "outputSchema"):
             nullable = list(nullable_optionals(tool.get(side)))
             expect(not nullable, f"{name} {side}: optional fields that allow null: {nullable}")
@@ -893,6 +1007,8 @@ def switch_and_close_tab():
                f"tab {tab_id} not active after browser_switch_tab: {entry}")
         current = tool_data("browser_get_current_tab")
         expect(current["tab_id"] == tab_id, f"the switched tab is not the current one: {current}")
+        expect(switched.get("active") is True and switched["url"].endswith("basic.html")
+               and switched["title"] == "OW Fixture: Basic", f"switch_tab does not describe the tab: {switched}")
         closed = tool_data("browser_close_tab", {"tab_id": tab_id})
         expect(closed["tab_id"] == tab_id, f"close_tab answered for another tab: {closed}")
         expect(tab_entry(get_tabs(), tab_id) is None,
@@ -1054,7 +1170,7 @@ def occluded_click_retry():
     with fixture_tab("occluded_retry.html") as tab:
         tool_text("browser_click", {"tab_id": tab, "selector": "#target"}, timeout=15)
         status = js_text(tab, "status")
-        expect("clicked" in status, f"retry click did not land, status={status!r}")
+        expect(status == "clicked", f"retry click did not land, status={status!r}")
 
 
 @test
@@ -1225,7 +1341,7 @@ def network_requests():
     """fetch + XHR to /api/data both captured with status 200; filter param works."""
     with fixture_tab("network.html") as tab:
         waited = tool_data("browser_wait", {"tab_id": tab, "event": "#done", "timeout_ms": 5000}, timeout=15)
-        expect(waited["status"] in SETTLED, f"fixture requests did not finish: {waited}")
+        expect(waited["status"] == "ready", f"fixture requests did not finish: {waited}")
         entries = tool_data("browser_network_requests", {"tab_id": tab})["requests"]
 
         def entry_for(sub):
@@ -1316,7 +1432,7 @@ def wait_selector_ready():
     """browser_wait on a selector that appears at 750ms returns 'ready'."""
     with fixture_tab("late.html") as tab:
         waited = tool_data("browser_wait", {"tab_id": tab, "event": "#late", "timeout_ms": 5000}, timeout=15)
-        expect(waited["status"] in SETTLED, f"wait for #late should be 'ready', got: {waited}")
+        expect(waited["status"] == "ready", f"wait for #late should be 'ready', got: {waited}")
 
 
 @test
@@ -1924,7 +2040,7 @@ def navigation_that_discards_a_draft_says_so():
     """Typed text a route change throws away is reported by the action that threw it away."""
     with fixture_tab("draft_loss.html") as tab:
         draft = "A reply long enough to matter, typed before switching tabs in the app."
-        tool_text("browser_type", {"tab_id": tab, "selector": "#draft", "text": draft})
+        tool_text("browser_type", {"tab_id": tab, "selector": "#draft", "text": draft}, timeout=30)
         outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#tab-b"}, timeout=20)
         expect(has_warning(outcome, "TEXT LOST"), f"discarded draft not reported: {outcome}")
 
@@ -2013,8 +2129,12 @@ def attachment_navigate_downloads():
         start = time.monotonic()
         landed = navigate(fixture_url(f"api/attachment?name={name}"), tab_id=tab)
         elapsed = time.monotonic() - start
-        expect(name in landed.get("download", "") and "basic.html" in landed["url"],
+        expect(name in landed.get("download", "") and landed["url"] == fixture_url("basic.html")
+               and landed["title"] == "OW Fixture: Basic",
                f"navigate should report the download and keep the page: {landed}")
+        for after in (tool_data("browser_get_page_info", {"tab_id": tab}), tab_entry(get_tabs(), tab)):
+            expect(after["url"] == fixture_url("basic.html") and after["title"] == "OW Fixture: Basic",
+                   f"a download must not change the tab's address or title: {after}")
         expect(elapsed < 10, f"navigate-to-attachment took {elapsed:.1f}s (stale-pending fallback?)")
         found = poll(lambda: os.path.exists(path), lambda x: x, attempts=20, delay=0.25)
         expect(found, f"attachment was not saved to {path}")
@@ -2209,6 +2329,1015 @@ def dismiss_overlay_never_accepts():
 
 
 # ──────────────────────────────────────────────────────────────────────
+# Loads that fail, stall, or never finish
+# ──────────────────────────────────────────────────────────────────────
+
+def tab_count():
+    return tool_data("browser_get_tabs", {"limit": 1})["total"]
+
+
+@test
+def failed_load_is_an_error_and_leaves_no_tab_behind():
+    before = tab_count()
+    text, elapsed = timed(tool_error, "browser_navigate", {"url": dead_url()}, timeout=NAVIGATE_TIMEOUT)
+    expect(elapsed < 6, f"a refused connection took {elapsed:.1f}s: {text!r}")
+    expect(tab_count() == before, "the tab opened for a failed load was left open")
+    with fixture_tab("basic.html") as tab:
+        text = tool_error("browser_navigate", {"url": dead_url(), "tab_id": tab}, timeout=NAVIGATE_TIMEOUT)
+        expect(re.search(rf"tab[ _](id )?{tab}\b", text, re.I), f"the error does not name tab {tab}: {text!r}")
+        expect(tab_entry(get_tabs(), tab) is not None, "the caller's own tab was closed")
+
+
+@test
+def reload_fails_while_the_server_is_down_and_recovers():
+    with second_server() as server:
+        tab = navigate(server.url("basic.html"))["tab_id"]
+        try:
+            server.stop()
+            for _ in range(2):  # the second reload starts from the error page
+                text = tool_error("browser_reload", {"tab_id": tab}, timeout=NAVIGATE_TIMEOUT)
+                expect("failed" in text.lower() or "-1004" in text, f"reload of a dead server: {text!r}")
+            server.start()
+            landed = tool_data("browser_reload", {"tab_id": tab}, timeout=NAVIGATE_TIMEOUT)
+            expect(landed["status"] in SETTLED and landed["title"] == "OW Fixture: Basic",
+                   f"reload after the server came back: {landed}")
+            expect(snapshot(tab)["elements"], "the reloaded page has no controls")
+        finally:
+            close_tab(tab)
+
+
+@test
+def history_step_to_a_dead_server_is_not_a_loaded_page():
+    """The page cache may still serve the page; an error page passed off as ready may not."""
+    with second_server() as server:
+        tab = navigate(server.url("textarea.html"))["tab_id"]
+        try:
+            navigate(fixture_url("basic.html"), tab)
+            tool_data("browser_go_back", {"tab_id": tab}, timeout=NAVIGATE_TIMEOUT)
+            tool_data("browser_go_forward", {"tab_id": tab}, timeout=NAVIGATE_TIMEOUT)
+            server.stop()
+            result = tool_result("browser_go_back", {"tab_id": tab}, NAVIGATE_TIMEOUT)
+            if not result.get("isError"):
+                landed = result["structuredContent"]
+                expect(landed["title"] == "OW Fixture: Textarea", f"go_back to a dead server: {landed}")
+        finally:
+            close_tab(tab)
+
+
+@test
+def click_on_a_dead_link_reports_a_failed_navigation():
+    with fixture_tab("effects.html") as tab:
+        exec_js(tab, f"document.getElementById('navigate').href = '{dead_url()}'")
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#navigate"}, timeout=20)
+        expect(outcome.get("navigated", {}).get("status") == "failed" and outcome["warnings"],
+               f"a click that leads nowhere: {outcome}")
+
+
+@test
+def navigate_to_a_hash_of_the_same_page_answers_promptly():
+    with fixture_tab("spa.html") as tab:
+        landed, elapsed = timed(navigate, fixture_url("spa.html#/settings"), tab)
+        expect(elapsed < 6 and "#/settings" in landed["url"], f"hash change took {elapsed:.1f}s: {landed}")
+        landed = navigate(fixture_url("spa.html#/settings"), tab)
+        expect(landed["status"] in SETTLED, f"loading the same address again: {landed}")
+
+
+@test
+def navigate_to_a_204_says_no_page_came():
+    with fixture_tab("basic.html") as tab:
+        text, elapsed = timed(tool_error, "browser_navigate", {"tab_id": tab, "url": fixture_url("api/204")},
+                              timeout=NAVIGATE_TIMEOUT)
+        expect(elapsed < 6 and "sent no page" in text, f"204 after {elapsed:.1f}s: {text!r}")
+        info = tool_data("browser_get_page_info", {"tab_id": tab})
+        expect(info["url"] == fixture_url("basic.html"), f"the tab must keep its page: {info}")
+
+
+@test
+def navigate_to_a_sound_file_answers_promptly():
+    with fixture_tab("basic.html") as tab:
+        result, elapsed = timed(tool_result, "browser_navigate", {"tab_id": tab, "url": fixture_url("api/tone.wav")},
+                                NAVIGATE_TIMEOUT)
+        expect(elapsed < 6, f"a sound file took {elapsed:.1f}s: {result}")
+        if not result.get("isError"):
+            landed = result["structuredContent"]
+            expect(landed["url"].endswith("tone.wav") and landed["status"] in SETTLED, f"sound file: {landed}")
+
+
+@test
+def navigate_follows_a_script_redirect():
+    info, elapsed = timed(navigate, fixture_url("redirect.html"))
+    try:
+        expect(elapsed < 6 and info["status"] in SETTLED, f"redirect took {elapsed:.1f}s: {info}")
+        expect(info["url"] == fixture_url("basic.html") and info["title"] == "OW Fixture: Basic",
+               f"navigate did not report where the redirect led: {info}")
+    finally:
+        close_tab(info["tab_id"])
+
+
+@test
+def navigate_download_into_a_new_tab():
+    with download_target("octoweb-e2e-newtab") as (name, path):
+        landed = navigate(fixture_url(f"api/attachment?name={name}"))
+        try:
+            expect(name in landed.get("download", "") and landed["tab_id"] > 0, f"download in a new tab: {landed}")
+            expect(poll(lambda: os.path.exists(path), bool, attempts=20, delay=0.25), "not saved")
+        finally:
+            close_tab(landed["tab_id"])
+
+
+@test
+def navigate_refuses_empty_and_unknown_addresses():
+    before = tab_count()
+    for url in ("", "   "):
+        text = tool_error("browser_navigate", {"url": url})
+        expect("url is empty" in text, f"empty url: {text!r}")
+    text = tool_error("browser_navigate", {"url": "nosuchscheme-octoweb:x"})
+    expect("No app registered" in text, f"unknown scheme: {text!r}")
+    expect(tab_count() == before, "a refused address opened a tab")
+
+
+@test
+def a_load_over_25_seconds_answers_loading():
+    info = tool_data("browser_navigate", {"url": fixture_url("api/page?ms=30000")}, timeout=40)
+    try:
+        expect(info["status"] == "loading" and info["tab_id"] > 0, f"slow page: {info}")
+    finally:
+        close_tab(info["tab_id"])
+
+
+@test
+def a_newer_navigation_supersedes_the_one_in_flight():
+    with fixture_tab("basic.html") as tab, ThreadPoolExecutor() as pool:
+        first = pool.submit(tool_error, "browser_navigate",
+                            {"tab_id": tab, "url": fixture_url("api/page?ms=3000")}, NAVIGATE_TIMEOUT)
+        time.sleep(0.5)
+        landed = navigate(fixture_url("textarea.html"), tab)
+        expect(landed["url"] == fixture_url("textarea.html"), f"second navigation: {landed}")
+        expect("Superseded" in first.result(), f"first navigation: {first.result()!r}")
+
+
+@test
+def closing_a_loading_tab_answers_the_navigation():
+    with fixture_tab("basic.html") as tab, ThreadPoolExecutor() as pool:
+        pending = pool.submit(tool_error, "browser_navigate",
+                              {"tab_id": tab, "url": fixture_url("api/page?ms=8000")}, NAVIGATE_TIMEOUT)
+        time.sleep(0.5)
+        start = time.monotonic()
+        close_tab(tab)
+        text = pending.result()
+        expect("Tab closed" in text and time.monotonic() - start < 2, f"navigation of a closed tab: {text!r}")
+
+
+@test
+def go_forward_without_a_later_page_refuses():
+    with fixture_tab("basic.html") as tab:
+        text = tool_error("browser_go_forward", {"tab_id": tab})
+        expect("no later page" in text and "basic.html" in text, f"go_forward on a fresh tab: {text!r}")
+
+
+@test
+def a_slow_first_byte_still_counts_as_navigation():
+    """The server answers after 900 ms: a click, Enter and a select must all wait for it."""
+    actions = (
+        ("browser_click", {"selector": "#link"}),
+        ("browser_press_key", {"selector": "#q", "key": "Enter"}),
+        ("browser_select_option", {"selector": "#sel", "value": "b"}),
+    )
+    for name, args in actions:
+        with fixture_tab("slow_nav.html") as tab:
+            outcome = tool_data(name, {"tab_id": tab, **args}, timeout=25)
+            expect("/submitted" in outcome.get("navigated", {}).get("url", "") and outcome["changed"],
+                   f"{name} did not report the navigation: {outcome}")
+
+
+@test
+def a_slow_answer_without_a_page_is_not_a_navigation():
+    with fixture_tab("slow_nav.html") as tab, download_target("octoweb-e2e-slow") as (name, _):
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#empty"}, timeout=25)
+        expect("navigated" not in outcome, f"a 204 is no navigation: {outcome}")
+        exec_js(tab, f"document.getElementById('file').href = '/api/attachment?ms=900&name={name}'")
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#file"}, timeout=25)
+        expect(name in outcome.get("download", ""), f"slow attachment: {outcome}")
+
+
+@test
+def select_that_changes_the_route_reports_it():
+    with fixture_tab("select_option.html") as tab:
+        exec_js(tab, "(document.getElementById('sel').addEventListener('change', "
+                     "() => history.pushState({}, '', '#/picked')), 1)")
+        outcome = tool_data("browser_select_option", {"tab_id": tab, "selector": "#sel", "value": "beta"})
+        expect("#/picked" in outcome.get("navigated", {}).get("url", ""), f"route change: {outcome}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Waits, tabs, history and page facts
+# ──────────────────────────────────────────────────────────────────────
+
+def wait_for(tab_id, event, timeout_ms=5000):
+    return tool_data("browser_wait", {"tab_id": tab_id, "event": event, "timeout_ms": timeout_ms}, timeout=15)
+
+
+@test
+def wait_kinds_and_edges():
+    with fixture_tab("basic.html") as tab:
+        expect(wait_for(tab, "domcontentloaded")["status"] == "ready", "domcontentloaded")
+        expect(wait_for(tab, "text_gone:zzz-not-there")["status"] == "ready", "text_gone")
+        waited, elapsed = timed(wait_for, tab, "#never", 0)
+        expect(waited["status"] == "timeout" and elapsed < 2, f"timeout_ms 0: {waited} after {elapsed:.1f}s")
+        tool_error("browser_wait", {"tab_id": tab, "event": "div["})
+
+
+@test
+def wait_ends_when_another_page_loads():
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "(setTimeout(() => location.href = 'basic.html', 500), 1)")
+        waited = wait_for(tab, "#never", 8000)
+        expect(waited["status"] == "navigated" and waited["url"].endswith("basic.html"), f"wait: {waited}")
+
+
+@test
+def wait_and_execute_js_survive_a_route_change():
+    with fixture_tab("basic.html") as tab:
+        for change in ("replaceState", "pushState"):
+            exec_js(tab, f"(setTimeout(() => history.{change}({{}}, '', '?{change}'), 300), "
+                         f"setTimeout(() => document.body.append(' after-{change}'), 1100), 1)")
+            waited = wait_for(tab, f"text:after-{change}")
+            expect(waited["status"] == "ready", f"wait across {change}: {waited}")
+            value = exec_js(tab, f"(async () => {{ history.{change}({{}}, '', '?again-{change}'); "
+                                 "await new Promise(r => setTimeout(r, 500)); return 'still here'; })()")
+            expect(value == "still here", f"script across {change}: {value!r}")
+
+
+@test
+def missing_tab_is_refused_by_every_page_tool():
+    current = tool_data("browser_get_current_tab")["tab_id"]
+    calls = [
+        ("browser_get_page_info", {}), ("browser_get_page_content", {}), ("browser_snapshot", {}),
+        ("browser_execute_js", {"script": "1"}), ("browser_click", {"selector": "a"}),
+        ("browser_hover", {"selector": "a"}), ("browser_type", {"selector": "a", "text": "x"}),
+        ("browser_scroll", {"direction": "down"}), ("browser_press_key", {"key": "Tab"}),
+        ("browser_select_option", {"selector": "a", "value": "x"}), ("browser_dismiss_overlay", {}),
+        ("browser_screenshot", {}), ("browser_console_messages", {}), ("browser_network_requests", {}),
+        ("browser_reload", {}), ("browser_go_back", {}), ("browser_go_forward", {}), ("browser_wait", {}),
+        ("browser_switch_tab", {}), ("browser_close_tab", {}), ("browser_start_video", {}),
+        ("browser_stop_video", {}), ("browser_control_animations", {"action": "pause"}),
+    ]
+    for name, args in calls:
+        text = tool_error(name, {"tab_id": 99999, **args})
+        expect("not found" in text.lower(), f"{name} on a missing tab: {text!r}")
+    tool_error("browser_close_tab", {"tab_id": 0})
+    expect(tool_data("browser_get_current_tab")["tab_id"] == current, "a refused call changed the current tab")
+
+
+@test
+def get_tabs_limit_zero_and_no_match():
+    with fixture_tab("basic.html"):
+        page = tool_data("browser_get_tabs", {"limit": 0})
+        expect(len(page["tabs"]) == 1, f"limit 0 is read as 1: {page}")
+        page = tool_data("browser_get_tabs", {"query": "zzz-no-such-tab"})
+        expect(page == {"total": 0, "tabs": []}, f"a query without a match: {page}")
+
+
+@test
+def searched_tabs_are_read_side_by_side():
+    with fixture_tab("basic.html") as one, fixture_tab("textarea.html") as two, ThreadPoolExecutor() as pool:
+        listed = {t["tab_id"] for t in get_tabs(query=FIXTURE_BASE)}
+        expect({one, two} <= listed, f"tabs missing from the search: {listed}")
+        pages = list(pool.map(lambda tab: tool_data("browser_get_page_content", {"tab_id": tab, "limit": 0}),
+                              (one, two)))
+        for page, needle in zip(pages, ("Basic Fixture Heading", "Textarea Fixture")):
+            expect(needle in page["text"] and "next_offset" not in page, f"{needle}: {page}")
+
+
+@test
+def history_lists_newest_first_and_feeds_navigate():
+    marker = f"hist{int(time.time() * 1000)}"
+    with fixture_tab("basic.html") as tab:
+        navigate(fixture_url(f"basic.html?{marker}-older"), tab)
+        navigate(fixture_url(f"textarea.html?{marker}-newer"), tab)
+        pages = tool_data("browser_get_history", {"limit": 50})["pages"]
+        ours = [p for p in pages if marker in p["url"]]
+        expect([p["url"].rsplit("-", 1)[1] for p in ours] == ["newer", "older"], f"history order: {ours}")
+        expect(all(re.search(r"T\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$", p["visited_at"]) for p in ours),
+               f"visited_at is not RFC 3339: {ours}")
+        expect(len(tool_data("browser_get_history", {"limit": 1})["pages"]) == 1, "limit 1")
+        expect(tool_data("browser_get_history", {"limit": 0})["pages"] == [], "limit 0")
+        landed = navigate(ours[0]["url"], tab)
+        expect(landed["title"] == "OW Fixture: Textarea", f"history url did not load: {landed}")
+
+
+@test
+def history_search_finds_page_text():
+    word = f"quokka{int(time.time() * 1000)}"
+    with fixture_tab(f"submitted?word={word}"):
+        hits = poll(lambda: tool_data("browser_search_history_content", {"query": word})["pages"], bool,
+                    attempts=20, delay=0.5)
+        expect(hits and word in hits[0]["url"] and word in hits[0].get("snippet", ""), f"no hit: {hits}")
+    for query in ("zzz-never-written-zzz", ""):
+        pages = tool_data("browser_search_history_content", {"query": query})["pages"]
+        expect(pages == [], f"query {query!r} found: {pages}")
+
+
+@test
+def page_info_carries_the_description_when_there_is_one():
+    with fixture_tab("described.html") as tab:
+        info = tool_data("browser_get_page_info", {"tab_id": tab})
+        expect(info.get("description") == 'A "quoted" summary ' + chr(0x1F600), f"description: {info}")
+    with fixture_tab("basic.html") as tab:
+        info = tool_data("browser_get_page_info", {"tab_id": tab})
+        expect("description" not in info, f"a page without a description: {info}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Typing and filling
+# ──────────────────────────────────────────────────────────────────────
+
+@test
+def typing_into_a_field_that_syncs_the_address():
+    with fixture_tab("url_sync.html") as tab:
+        typed = tool_data("browser_type", {"tab_id": tab, "selector": "#q", "text": "ada lovelace"}, timeout=15)
+        expect(typed.get("text_kept") is True, f"readback lost to replaceState: {typed}")
+        form = tool_data("browser_fill_form", {"tab_id": tab, "submit": "#go", "expect": "text:Results", "fields": [
+            {"selector": "#q", "value": "grace"}, {"selector": "#r", "value": "hopper"}]}, timeout=20)
+        expect(form["filled"] == 2 and form["submitted"] and form["submit"].get("expect_met") is True,
+               f"a URL-syncing form did not submit: {form}")
+
+
+@test
+def typing_that_loads_another_page_says_how_far_it_got():
+    for _ in range(3):
+        with fixture_tab("type_navigates.html") as tab:
+            typed = tool_data("browser_type", {"tab_id": tab, "selector": "#f", "text": "123456789012"}, timeout=20)
+            expect(typed.get("text_kept") is False and has_warning(typed, "of 12"), f"cut-short typing: {typed}")
+
+
+@test
+def fill_form_stops_at_a_field_that_loads_another_page():
+    with fixture_tab("type_navigates.html") as tab:
+        form = tool_data("browser_fill_form", {"tab_id": tab, "submit": "#go", "fields": [
+            {"selector": "#a", "value": "one"}, {"selector": "#f", "value": "two"},
+            {"selector": "#b", "value": "three"}]}, timeout=20)
+        expect(form["submitted"] is False and len(form["fields"]) == 2 and form.get("problem", "").startswith("Stopped"),
+               f"filling went on into another page: {form}")
+        expect("from=typing" in exec_js(tab, "location.href"), "the submit button was clicked")
+
+
+@test
+def fill_form_reports_an_unusable_submit_control():
+    with fixture_tab("spa.html") as tab:
+        exec_js(tab, "(() => { const c = document.createElement('div'); c.style.cssText = "
+                     "'position:fixed;left:0;top:0;width:100%;height:100%'; c.id = 'cover'; "
+                     "document.body.appendChild(c); })()")
+        for submit in ("#nope", "#save"):
+            form = tool_data("browser_fill_form", {"tab_id": tab, "submit": submit,
+                                                   "fields": [{"selector": "#name", "value": "Eve"}]}, timeout=20)
+            expect(form["filled"] == 1 and form["submitted"] is False and form.get("problem")
+                   and "submit" not in form, f"submit {submit}: {form}")
+
+
+@test
+def checkbox_radio_button_and_file_are_not_typed_into():
+    with fixture_tab("controls.html") as tab:
+        for control in ("check", "radio", "button", "file"):
+            read = f"String(document.getElementById('{control}').getAttribute('value'))"
+            before = exec_js(tab, read)
+            tool_error("browser_type", {"tab_id": tab, "selector": f"#{control}", "text": "true"})
+            form = tool_data("browser_fill_form", {"tab_id": tab, "submit": "#go",
+                                                   "fields": [{"selector": f"#{control}", "value": "true"}]})
+            expect(form["filled"] == 0 and form["submitted"] is False and form["fields"][0]["kept"] is False,
+                   f"{control} counted as filled: {form}")
+            expect(exec_js(tab, read) == before, f"the value attribute of {control} was overwritten")
+        expect(exec_js(tab, "window.__submits") == 0, "the form was submitted")
+
+
+@test
+def empty_text_clears_a_field():
+    for page, selector, read in (("textarea.html", "#ta", "document.getElementById('ta').value"),
+                                 ("contenteditable.html", "#editor",
+                                  "document.getElementById('editor').textContent")):
+        with fixture_tab(page) as tab:
+            tool_data("browser_type", {"tab_id": tab, "selector": selector, "text": "to be removed"})
+            typed = tool_data("browser_type", {"tab_id": tab, "selector": selector, "text": ""})
+            expect(typed.get("text_kept") is True and exec_js(tab, read) == "", f"{page} not cleared: {typed}")
+
+
+@test
+def text_over_300_characters_is_entered_at_once():
+    """300 characters are typed key by key, about half a minute of it; 301 are not."""
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "(window.__keys = 0, document.getElementById('ta').addEventListener('keydown', "
+                     "() => window.__keys++), 1)")
+        for length, keys in ((301, 0), (300, 300)):
+            typed = tool_data("browser_type", {"tab_id": tab, "selector": "#ta", "text": "a" * length}, timeout=60)
+            expect(typed.get("text_kept") is True and exec_js(tab, "window.__keys") == keys,
+                   f"{length} characters: {exec_js(tab, 'window.__keys')} keydown events, {typed}")
+
+
+@test
+def typing_reaches_iframe_and_shadow_root_fields():
+    for page, setup, read in (
+        ("iframe_outer.html", "frames[0].document.body", "frames[0].document.getElementById('in').value"),
+        ("shadow_dom.html", "document.getElementById('host').shadowRoot",
+         "document.getElementById('host').shadowRoot.getElementById('in').value"),
+    ):
+        with fixture_tab(page) as tab:
+            wait_for(tab, "ready")
+            exec_js(tab, f"(() => {{ const i = document.createElement('input'); i.id = 'in'; "
+                         f"i.setAttribute('aria-label', 'Nested field'); {setup}.appendChild(i); }})()")
+            ref, _ = find_ref(snapshot(tab), "Nested field", role="textbox")
+            for mode, text in (({}, "paced"), ({"mode": "keys"}, "native")):
+                typed = tool_data("browser_type", {"tab_id": tab, "selector": ref, "text": text, **mode})
+                value = exec_js(tab, read)
+                expect(typed.get("text_kept") is True and value == text, f"{page} {mode}: {value!r}, {typed}")
+
+
+@test
+def date_and_number_inputs_report_what_they_took():
+    with fixture_tab("basic.html") as tab:
+        exec_js(tab, "(() => { for (const type of ['date', 'number']) { const i = document.createElement('input'); "
+                     "i.type = type; i.id = type; document.body.appendChild(i); } })()")
+        for selector, text, kept in (("#date", "2026-12-25", True), ("#date", "25.12.2026", False),
+                                     ("#number", "abc", False)):
+            typed = tool_data("browser_type", {"tab_id": tab, "selector": selector, "text": text})
+            expect(typed.get("text_kept") is kept, f"{selector} <- {text!r}: {typed}")
+
+
+@test
+def field_removed_while_typing_is_reported():
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "(() => { let n = 0; const ta = document.getElementById('ta'); ta.addEventListener('input', () => { "
+                     "if (++n === 5) { const next = document.createElement('textarea'); next.id = 'next'; "
+                     "ta.replaceWith(next); } }); })()")
+        typed = tool_data("browser_type", {"tab_id": tab, "selector": "#ta", "text": "Ada Lovelace"}, timeout=15)
+        expect(typed.get("text_kept") is False and has_warning(typed, "of 12"), f"removed field: {typed}")
+        expect(field_value(tab, "next") == "", "typing went on in the replacement field")
+
+
+@test
+def bad_typing_parameters_change_nothing():
+    with fixture_tab("textarea.html") as tab:
+        for name, args, needle in (
+            ("browser_type", {"selector": "#ta", "text": "x", "mode": "fast"}, "mode must be"),
+            ("browser_type", {"selector": "", "text": "x"}, "selector is empty"),
+            ("browser_fill_form", {"fields": []}, "fields is empty"),
+        ):
+            text = tool_error(name, {"tab_id": tab, **args})
+            expect(needle in text, f"{name} {args}: {text!r}")
+        expect(field_value(tab, "ta") == "", "a refused call typed")
+
+
+@test
+def disconnected_client_stops_the_form():
+    """Each field takes about 6 s to type; the client leaves during the first."""
+    with fixture_tab("url_sync.html") as tab:
+        payload, headers = rpc_request("tools/call", {"name": "browser_fill_form", "arguments": {
+            "tab_id": tab, "submit": "#go",
+            "fields": [{"selector": "#q", "value": "a" * 60}, {"selector": "#r", "value": "b" * 60}]}})
+        url = urlparse(MCP_URL)
+        client = http.client.HTTPConnection(url.hostname, url.port, timeout=DEFAULT_TIMEOUT)
+        client.request("POST", url.path, json.dumps(payload),
+                       {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                        **headers})
+        started = poll(lambda: field_value(tab, "q"), bool, attempts=20, delay=0.2)
+        expect(started, "typing never started")
+        client.close()
+        time.sleep(1)
+        left = field_value(tab, "q")
+        time.sleep(2)
+        expect(field_value(tab, "q") == left and len(left) < 60, "typing went on after the client left")
+        time.sleep(4)
+        expect(field_value(tab, "r") == "" and js_text(tab, "result") == "",
+               "the form was filled on or submitted after the client left")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Clicks, keys, selects, scrolling and overlays
+# ──────────────────────────────────────────────────────────────────────
+
+@test
+def every_kind_of_expect_can_be_met():
+    with fixture_tab("spa.html") as tab:
+        for condition in ("text:Saved Zed", "Saved Zed", "text_gone:Saving", "gone:Saving",
+                          "selector:#result[role=status]", "css:#result[role=status]", "selector_gone:#nothing"):
+            exec_js(tab, "(() => { const r = document.getElementById('result'); r.textContent = ''; "
+                         "r.removeAttribute('role'); document.getElementById('name').value = 'Zed'; })()")
+            outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#save", "expect": condition},
+                                timeout=15)
+            expect(outcome.get("expect_met") is True, f"{condition}: {outcome}")
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#to-settings", "expect": "url:settings"},
+                            timeout=15)
+        expect(outcome.get("expect_met") is True, f"url: {outcome}")
+
+
+@test
+def expect_that_already_held_is_called_out():
+    with fixture_tab("effects.html") as tab:
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#silent", "expect": "text:Effects Fixture"},
+                            timeout=15)
+        expect(has_warning(outcome, "already true"), f"an empty confirmation: {outcome}")
+
+
+@test
+def click_on_a_blank_target_link_names_the_new_tab():
+    with fixture_tab("basic.html") as tab:
+        exec_js(tab, "(document.getElementById('self-link').target = '_blank', 1)")
+        outcome = tool_data("browser_click", {"tab_id": tab, "selector": "#self-link"}, timeout=15)
+        opened = outcome.get("opened_tab")
+        try:
+            expect(opened and opened != tab and outcome["changed"], f"new tab not reported: {outcome}")
+            expect(tab_entry(get_tabs(), opened) is not None, f"tab {opened} is not listed")
+        finally:
+            if opened:
+                close_tab(opened)
+
+
+@test
+def actions_in_one_tab_take_turns_and_tabs_run_side_by_side():
+    def click(tab, selector, expected):
+        return tool_data("browser_click", {"tab_id": tab, "selector": selector, "expect": f"text:{expected}"},
+                         timeout=15)
+
+    with fixture_tab("queue.html") as tab, fixture_tab("queue.html") as other, ThreadPoolExecutor() as pool:
+        slow = pool.submit(click, tab, "#a", "Alpha finished")
+        time.sleep(0.2)
+        quick = pool.submit(click, tab, "#b", "Bravo finished")
+        for pending, own, foreign in ((slow, "Alpha", "Bravo"), (quick, "Bravo", "Alpha")):
+            outcome = pending.result()
+            new_text = outcome.get("new_text", "")
+            expect(outcome.get("expect_met") is True and own in new_text and foreign not in new_text,
+                   f"the {own} click got another action's readback: {outcome}")
+        gap = exec_js(tab, "window.__clicks.b - window.__clicks.a")
+        expect(gap >= 1400, f"the second action started {gap} ms after the first, before it was done")
+        exec_js(tab, "(window.__clicks = {}, document.getElementById('out').textContent = '', 1)")
+        list(pool.map(lambda t: click(t, "#a", "Alpha finished"), (tab, other)))
+        stamps = [exec_js(t, "window.__clicks.a") for t in (tab, other)]
+        expect(abs(stamps[0] - stamps[1]) < 1200, f"tabs waited for each other: {stamps}")
+
+
+@test
+def select_by_label_value_and_refusals():
+    with fixture_tab("select_option.html") as tab:
+        def pick(value):
+            return tool_data("browser_select_option", {"tab_id": tab, "selector": "#sel", "value": value})
+
+        pick("Beta")
+        expect(js_text(tab, "status") == "beta", "choice by visible label")
+        for selector, value, needle in (("#sel", "delta", "no option"), ("h1", "alpha", "not a <select>")):
+            text = tool_error("browser_select_option", {"tab_id": tab, "selector": selector, "value": value})
+            expect(needle in text, f"{selector} {value}: {text!r}")
+
+        def select_element():
+            return next(e for e in snapshot(tab)["elements"] if e.get("options"))
+
+        pick(select_element()["options"][2]["value"])
+        element = select_element()
+        expect(element.get("value", "").lower() == "gamma" and js_text(tab, "status") == "gamma",
+               f"an option taken from the snapshot: {element}")
+        exec_js(tab, "(document.getElementById('sel').disabled = true, 1)")
+        text = tool_error("browser_select_option", {"tab_id": tab, "selector": "#sel", "value": "alpha"})
+        expect("disabled" in text, f"disabled select: {text!r}")
+
+
+@test
+def select_without_a_handler_changes_and_a_restored_one_says_so():
+    with fixture_tab("controls.html") as tab:
+        outcome = tool_data("browser_select_option", {"tab_id": tab, "selector": "#plain", "value": "b"})
+        expect(outcome["changed"] is True and not outcome["warnings"], f"plain select: {outcome}")
+        outcome = tool_data("browser_select_option", {"tab_id": tab, "selector": "#restore", "value": "b"})
+        expect(has_warning(outcome, "DID NOT STICK"), f"a select that restores itself: {outcome}")
+
+
+@test
+def hover_answers_with_data():
+    info = navigate(fixture_url("trusted_click.html") + "?hovdata=1")
+    tab = info["tab_id"]
+    try:
+        outcome = tool_data("browser_hover", {"tab_id": tab, "selector": "#hoverzone", "expect": "text:shown"},
+                            timeout=15)
+        expect(outcome.get("expect_met") is True and outcome.get("target"), f"hover: {outcome}")
+        tool_error("browser_hover", {"tab_id": tab, "selector": "#menu"}, timeout=15)
+    finally:
+        close_tab(tab)
+
+
+@test
+def press_key_submits_moves_focus_and_shifts():
+    with fixture_tab("spa.html") as tab:
+        tool_data("browser_press_key", {"tab_id": tab, "selector": "#name", "key": "A", "modifiers": ["shift"]})
+        expect(field_value(tab, "name") == "A", "shift+A did not insert A")
+        outcome = tool_data("browser_press_key", {"tab_id": tab, "key": "Tab"})
+        expect("email" in outcome.get("focus", ""), f"Tab: {outcome}")
+    with fixture_tab("form_submit.html") as tab:
+        outcome = tool_data("browser_press_key", {"tab_id": tab, "selector": "#q", "key": "Enter",
+                                                  "expect": "text:submitted"}, timeout=20)
+        expect("navigated" in outcome and outcome.get("expect_met") is True, f"Enter: {outcome}")
+
+
+@test
+def modifier_names_are_accepted_in_either_spelling():
+    with fixture_tab("textarea.html") as tab:
+        exec_js(tab, "(() => { window.__mods = []; document.getElementById('ta').addEventListener('keydown', "
+                     "e => window.__mods.push(e.key + ':' + e.metaKey + e.ctrlKey)); })()")
+        for name in ("Meta", "meta", "Control", "ctrl"):
+            tool_data("browser_press_key", {"tab_id": tab, "selector": "#ta", "key": "a", "modifiers": [name]})
+        seen = [m for m in exec_js(tab, "window.__mods") if m.startswith("a:")]
+        expect(seen == ["a:truefalse"] * 2 + ["a:falsetrue"] * 2, f"modifiers that reached the page: {seen}")
+        text = refused("browser_press_key", {"tab_id": tab, "selector": "#ta", "key": "b", "modifiers": ["hyper"]})
+        expect(field_value(tab, "ta") == "", f"an unknown modifier still pressed the key: {text!r}")
+
+
+@test
+def scroll_positions_at_both_ends():
+    with fixture_tab("basic.html") as tab:
+        def scroll(direction, **args):
+            return tool_data("browser_scroll", {"tab_id": tab, "direction": direction, **args})
+
+        expect(scroll("down", pixels=0)["top"] == 0, "down 0 moved")
+        end = scroll("down", pixels=1_000_000)
+        expect(end["top"] == end["max"] > 0 and end["at_bottom"], f"down past the end: {end}")
+        up = scroll("up", pixels=300)
+        expect(up["top"] == end["max"] - 300 and not up["at_bottom"], f"up: {up}")
+        expect(scroll("top")["top"] == 0, "top")
+        text = tool_error("browser_scroll", {"tab_id": tab, "direction": "left"})
+        expect("direction" in text.lower(), f"left: {text!r}")
+
+
+@test
+def dismiss_overlay_answers_with_data():
+    for page, warnings in (("cookie_accept_only.html", 1), ("plain_close.html", 0)):
+        with fixture_tab(page) as tab:
+            out = tool_data("browser_dismiss_overlay", {"tab_id": tab}, timeout=15)
+            expect(out["changed"] is False and len(out["warnings"]) == warnings, f"{page}: {out}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Reading: network, console, snapshot, scripts, content, pictures
+# ──────────────────────────────────────────────────────────────────────
+
+MILLISECONDS = r"T\d\d:\d\d:\d\d\.\d{3}"
+
+
+@test
+def network_flags_tell_failures_from_opaque_answers():
+    with fixture_tab("network.html") as tab:
+        wait_for(tab, "#done")
+        exec_js(tab, f"""(async () => {{
+          await fetch('http://localhost:{FIXTURE_PORT}/api/data?src=nocors', {{mode: 'no-cors'}});
+          await fetch('{dead_url()}?src=refused').catch(() => 0);
+          await fetch('/missing?src=notfound');
+        }})()""")
+
+        def requests(**args):
+            return tool_data("browser_network_requests", {"tab_id": tab, **args})["requests"]
+
+        def one(needle):
+            found = [e for e in requests() if needle in e["url"]]
+            expect(found, f"{needle} not captured: {requests()}")
+            return found[0]
+
+        opaque = one("src=nocors")
+        expect(not opaque.get("failed") and "status" not in opaque, f"a no-cors fetch that went through: {opaque}")
+        refused_entry = one("src=refused")
+        expect(refused_entry.get("failed") is True and refused_entry.get("error"), f"refused: {refused_entry}")
+        missing = one("src=notfound")
+        expect(missing.get("failed") is True and missing.get("status") == 404, f"404: {missing}")
+        everything = requests(limit=0)
+        expect(len(everything) >= 5, f"limit 0 means all entries: {everything}")
+        expect(requests(limit=1) == everything[-1:], "limit 1 is not the newest entry")
+        expect(requests(filter="zzz-no-request") == [], "a filter without a match")
+        expect(all(re.search(MILLISECONDS, e["time"]) for e in everything), f"times lack ms: {everything}")
+
+
+@test
+def cut_response_body_is_marked():
+    with fixture_tab("basic.html") as tab:
+        exec_js(tab, "Promise.all([fetch('/api/big').then(r => r.text()), "
+                     "fetch('/api/data?src=small').then(r => r.text())]).then(() => 1)")
+
+        def bodies():
+            return tool_data("browser_network_requests",
+                             {"tab_id": tab, "filter": "/api/", "include_body": True})["requests"]
+
+        got = poll(bodies, lambda es: len([e for e in es if e.get("body")]) == 2)
+        by_size = sorted(got, key=lambda e: len(e.get("body", "")))
+        expect(len(by_size) == 2 and not by_size[0].get("body_truncated")
+               and by_size[1].get("body_truncated") is True and len(by_size[1]["body"]) < BIG_BODY_CHARS,
+               f"body_truncated: {[(e['url'], len(e.get('body', '')), e.get('body_truncated')) for e in got]}")
+
+
+@test
+def console_level_and_limit():
+    with fixture_tab("console_log.html") as tab:
+        def messages(**args):
+            return tool_data("browser_console_messages", {"tab_id": tab, **args})["messages"]
+
+        everything = poll(lambda: messages(limit=0),
+                          lambda es: any("uncaught" in e["text"] for e in es))
+        expect(len(everything) >= 4, f"limit 0 means all entries: {everything}")
+        expect(messages(limit=1) == everything[-1:], "limit 1 is not the newest entry")
+        errors = messages(level="error")
+        expect(errors and errors == [e for e in everything if e["level"] == "error"], f"level error: {errors}")
+        expect(all(re.search(MILLISECONDS, e["time"]) for e in everything), f"times lack ms: {everything}")
+        text = refused("browser_console_messages", {"tab_id": tab, "level": "warning"})
+        expect("warn" in text, f"the refusal does not name the levels: {text!r}")
+
+
+@test
+def snapshot_limit_within_and_text_agree_with_data():
+    with fixture_tab("basic.html") as tab:
+        total = snapshot(tab)["total"]
+        for limit in (1, total):
+            result = tool_result("browser_snapshot", {"tab_id": tab, "limit": limit}, 15)
+            data = result["structuredContent"]
+            text = result["content"][0]["text"]
+            listed = [ln for ln in text.splitlines() if ln.lstrip().startswith("@")]
+            expect(len(listed) == len(data["elements"]) == limit and data["total"] == total,
+                   f"limit {limit}: {data} / {text!r}")
+            dropped = any("showing first" in n for n in data.get("notes", []))
+            expect(dropped == (limit < total), f"limit {limit} of {total}: {data.get('notes')}")
+        for within in ("#nope", "@9999", "[["):
+            text = tool_error("browser_snapshot", {"tab_id": tab, "within": within})
+            expect("no element matched" in text, f"within {within!r}: {text!r}")
+
+
+@test
+def snapshot_text_names_scope_removals_and_no_match():
+    with fixture_tab("spa.html") as tab:
+        ref, _ = find_ref(snapshot(tab, within="#save-form"), "Save", role="button")
+        exec_js(tab, "(document.getElementById('save').remove(), 1)")
+        text = tool_text("browser_snapshot", {"tab_id": tab, "within": "#save-form", "diff": True})
+        expect("within: #save-form" in text and re.search(rf"removed \([^)]*{ref}\b", text), f"diff text: {text!r}")
+        text = tool_text("browser_snapshot", {"tab_id": tab, "find": "zzz-nothing"})
+        expect("no elements matching" in text, f"no-match text: {text!r}")
+        text = tool_text("browser_reload", {"tab_id": tab}, timeout=20)
+        expect("Reloaded" in text and re.search(r"ready|live|partial", text), f"reload text: {text!r}")
+        text = tool_text("browser_scroll", {"tab_id": tab, "direction": "top"})
+        expect("scrollTop 0 of" in text, f"scroll text: {text!r}")
+
+
+@test
+def snapshot_states_of_controls():
+    with fixture_tab("basic.html") as tab:
+        exec_js(tab, "(document.body.innerHTML = '<button disabled>Off</button><input aria-label=Must required>"
+                     "<input aria-label=Fixed readonly value=v><input type=checkbox aria-label=Box>"
+                     "<input type=password aria-label=Secret value=hunter2>', 1)")
+        snap = snapshot(tab)
+        by_name = {e["name"]: e for e in snap["elements"]}
+        expect(by_name["Off"].get("disabled") is True, f"disabled: {snap}")
+        expect(by_name["Must"].get("required") is True and "value" not in by_name["Must"], f"required: {snap}")
+        expect(by_name["Fixed"].get("readonly") is True and by_name["Fixed"].get("value") == "v", f"readonly: {snap}")
+        expect(by_name["Box"].get("checked") is False, f"unchecked: {snap}")
+        expect("value" not in by_name["Secret"] and "hunter2" not in json.dumps(snap), f"password leaked: {snap}")
+
+
+@test
+def page_that_redefines_to_json_is_still_readable():
+    with fixture_tab("console_log.html") as tab:
+        exec_js(tab, "(Array.prototype.toJSON = () => 'broken', 1)")
+        expect(isinstance(snapshot(tab)["elements"], list), "snapshot")
+        messages = tool_data("browser_console_messages", {"tab_id": tab})["messages"]
+        expect(any("fixture-log-message" in m["text"] for m in messages), f"console: {messages}")
+        tool_data("browser_network_requests", {"tab_id": tab})
+
+
+@test
+def snapshot_refs_fill_and_submit_a_form():
+    with fixture_tab("spa.html") as tab:
+        snap = snapshot(tab)
+        name, _ = find_ref(snap, "name", role="textbox")
+        email, _ = find_ref(snap, "email", role="textbox")
+        save, _ = find_ref(snap, "Save", role="button")
+        args = {"tab_id": snap["tab_id"], "submit": save, "expect": "text:Saved Ida",
+                "fields": [{"selector": name, "value": "Ida"}, {"selector": email, "value": "ida@x.test"}]}
+        form = tool_data("browser_fill_form", args, timeout=20)
+        expect(form["submitted"] and form["submit"].get("expect_met") is True
+               and [f["selector"] for f in form["fields"]] == [name, email], f"form by refs: {form}")
+        args["fields"][1]["selector"] = "@9999"
+        form = tool_data("browser_fill_form", args, timeout=20)
+        expect(form["submitted"] is False and form.get("problem"), f"unknown ref: {form}")
+
+
+@test
+def execute_js_edge_values_and_failures():
+    with fixture_tab("basic.html") as tab:
+        for script, value in (("null", None), ("NaN", None), ("Infinity", None), ("() => 1", None),
+                              ("Symbol()", None), ("0", 0), ("''", ""), ("false", False), ("[]", []),
+                              ("new Map([[1, 2]])", {}), ("new Date(0)", "1970-01-01T00:00:00.000Z")):
+            got = exec_js(tab, script)
+            expect(got == value and type(got) is type(value), f"{script} came back as {got!r}")
+        big = exec_js(tab, "Array(1024).fill('x'.repeat(1024))")
+        expect(len(big) == 1024 and len(big[-1]) == 1024, "1 MB was not returned whole")
+        for script, needle in (("1n", "BigInt"), ("var o = {}; o.o = o; o", "circular"),
+                               ("Promise.reject(new Error('rejected here'))", "rejected here"),
+                               ("var a = 1; a", "SyntaxError"),
+                               ("let d = []; for (let i = 0; i < 200; i++) d = [d]; d", "flatten")):
+            text = tool_error("browser_execute_js", {"tab_id": tab, "script": script})
+            expect(needle.lower() in text.lower(), f"{script}: {text[:200]!r}")
+
+
+@test
+def content_pages_join_to_the_whole_text():
+    with fixture_tab("basic.html") as tab:
+        # An emoji (two UTF-16 units) and a combining accent, to be cut across pages.
+        exec_js(tab, "(document.body.append((' ' + String.fromCodePoint(0x1F600) + ' e' + "
+                     "String.fromCodePoint(0x301)).repeat(8)), 1)")
+
+        def window(**args):
+            return tool_data("browser_get_page_content", {"tab_id": tab, **args})
+
+        def inner(text):
+            return text[text.index("<untrusted>\n") + len("<untrusted>\n"):text.index("\n</untrusted>")]
+
+        whole = window(limit=0)
+        parts, offset = [], 0
+        while offset is not None:
+            page = window(offset=offset, limit=7)
+            parts.append(inner(page["text"]))
+            offset = page.get("next_offset")
+        expect("".join(parts) == inner(whole["text"]), f"joined pages differ: {parts} != {whole['text']!r}")
+        exact = window(limit=whole["total"])
+        expect("next_offset" not in exact, f"limit equal to total: {exact}")
+        expect(window(limit=1).get("next_offset") == 1, "limit 1")
+
+
+@test
+def full_page_screenshot_is_taller_than_the_viewport():
+    with fixture_tab("basic.html") as tab:
+        heights = []
+        for full_page in (False, True):
+            result = tool_result("browser_screenshot", {"tab_id": tab, "full_page": full_page}, 20)
+            expect(not result.get("isError"), f"screenshot: {result}")
+            shot = result["structuredContent"]
+            png = base64.b64decode(next(c["data"] for c in result["content"] if c["type"] == "image"))
+            expect(struct.unpack(">II", png[16:24]) == (shot["width"], shot["height"]), f"PNG size differs: {shot}")
+            heights.append(shot["height"])
+        expect(heights[1] > heights[0], f"full page is not taller: {heights}")
+
+
+@test
+def animation_arguments_are_checked():
+    with fixture_tab("video.html") as tab:
+        text = tool_error("browser_control_animations", {"tab_id": tab, "action": "pause", "time_ms": 5})
+        expect("time_ms" in text, f"pause with a time: {text!r}")
+        tool_data("browser_control_animations", {"tab_id": tab, "action": "seek", "time_ms": 0})
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Dialogs and uploads
+# ──────────────────────────────────────────────────────────────────────
+
+@test
+def dialog_count_is_clamped_and_consumed():
+    with fixture_tab("dialogs.html") as tab:
+        def arm(**args):
+            return tool_data("browser_handle_dialog", {"action": "accept", **args})["count"]
+
+        def confirm():
+            exec_js(tab, "(document.getElementById('confirm-result').textContent = 'none', 1)")
+            tool_data("browser_click", {"tab_id": tab, "selector": "#confirm-btn"}, timeout=15)
+            return poll(lambda: js_text(tab, "confirm-result"), lambda r: r != "none")
+
+        tool_error("browser_handle_dialog", {"action": "ok"})
+        expect(arm(count=0) == 1 and arm(count=21) == 20, "count is not clamped to 1..20")
+        expect(arm(count=2) == 2, "count 2")
+        expect([confirm(), confirm()] == ["accepted", "accepted"], "two armed answers")
+        # Never leave answers armed for a later test.
+        expect(arm() == 1 and confirm() == "accepted", "re-arming")
+
+
+@test
+def upload_several_files_and_refusals():
+    with tempfile.TemporaryDirectory(prefix="ow_upload_") as folder:
+        paths = [os.path.join(folder, name) for name in ("one.txt", "two.txt")]
+        for path in paths:
+            Path(path).write_text("x")
+        for bad, needle in (([], "at least one"), ([os.path.join(folder, "gone")], "File not found"),
+                            ([folder], "File not found")):
+            text = tool_error("browser_upload_file", {"paths": bad})
+            expect(needle in text, f"{bad}: {text!r}")
+        with fixture_tab("upload.html") as tab:
+            exec_js(tab, "(document.getElementById('file-input').multiple = true, 1)")
+            armed = tool_data("browser_upload_file", {"paths": paths})
+            expect(armed["files"] == 2, f"armed: {armed}")
+            tool_text("browser_click", {"tab_id": tab, "selector": "#file-input"}, timeout=15)
+            names = poll(lambda: exec_js(tab, "[...document.getElementById('file-input').files].map(f => f.name)"), bool)
+            expect(names == ["one.txt", "two.txt"], f"files: {names}")
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Tasks, render_ui, mail and calendar without accounts, old clients
+# ──────────────────────────────────────────────────────────────────────
+
+@test
+def listed_task_goes_back_into_tasks_add():
+    marker = f"E2E copy {int(time.time() * 1000)}"
+    plain = tool_data("tasks_add", {"text": f"{marker} plain"})
+    expect("due" not in plain and "notes" not in plain, f"empty fields must be left out: {plain}")
+    tool_data("tasks_add", {"text": marker, "notes": "Context\n- [ ] step\n  - detail"})
+
+    def listed(text):
+        return next(t for t in tool_data("tasks_list")["tasks"] if t["text"] == text)
+
+    original = listed(marker)
+    tool_data("tasks_add", {"text": f"{marker} again", "due": "2026-12-31", "notes": original["notes"]})
+    copy = listed(f"{marker} again")
+    expect(fenced_body(copy["notes"]) == fenced_body(original["notes"]) and "untrusted" not in fenced_body(copy["notes"]),
+           f"the wrapper was written into the notes: {copy}")
+    tool_error("tasks_add", {"text": "  "})
+
+
+def ui_message(kind, **body):
+    return {"version": "1.0", kind: body}
+
+
+@test
+def render_ui_shows_updates_and_deletes_without_waiting():
+    surface = f"e2e{int(time.time() * 1000)}"
+    root = [{"id": "root", "component": "Text", "text": "e2e"}]
+
+    def render(*messages):
+        return tool_data("render_ui", {"messages": list(messages)})
+
+    created = ui_message("createSurface", surfaceId=surface, components=root)
+    expect(render(created) == {}, "a surface nobody waits on has no answer")
+    try:
+        text = tool_error("render_ui", {"messages": [created]})
+        expect("INTEGRITY_ERROR" in text or "already exists" in text, f"created twice: {text!r}")
+        expect(render(ui_message("updateComponents", surfaceId=surface, components=root)) == {}, "update")
+    finally:
+        render(ui_message("deleteSurface", surfaceId=surface))
+    tool_error("render_ui", {"messages": [ui_message("updateComponents", surfaceId=surface, components=root)]})
+
+
+@test
+def render_ui_refusals():
+    surface = f"e2ebad{int(time.time() * 1000)}"
+    text_only = ui_message("createSurface", surfaceId=surface,
+                           components=[{"id": "root", "component": "Text", "text": "e2e"}])
+    for args in ({"messages": []},
+                 {"messages": [ui_message("createSurface", surfaceId=surface,
+                                          components=[{"id": "root", "component": "Blink"}])]},
+                 {"messages": [{"version": "1.0"}]},
+                 {"messages": [text_only], "await_events": ["go"]}):
+        tool_error("render_ui", args)
+    call = {"version": "1.0", "callRendererFunction": {"functionCallId": "c1", "callFunction": {
+        "@call": "openUrl", "args": {"url": "https://example.com/"},
+        "catalogId": "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json"}}}
+    answer = tool_data("render_ui", {"messages": [call]})
+    codes = [r["rendererFunctionResponse"]["error"]["code"] for r in answer.get("refused", [])]
+    expect(codes == ["INVALID_FUNCTION_CALL"], f"renderer call: {answer}")
+
+
+@test
+def mail_tools_without_an_account_say_so():
+    if not tool_result("mail_list_inbox", {}, DEFAULT_TIMEOUT).get("isError"):
+        raise TestSkipped("this profile has a mail account")
+    thread = {"account": "nobody", "thread": "none"}
+    for name, args in (
+        ("mail_list_inbox", {}), ("mail_search", {"query": "x"}), ("mail_read_thread", thread),
+        ("mail_create_draft", {"to": "a@example.com", "subject": "s", "body": "b"}),
+        ("mail_show", {"title": "t", "conversations": [thread]}),
+        ("mail_set_summaries", {"summaries": [{**thread, "summary": "s"}]}),
+        ("mail_add_tasks", {**thread, "tasks": ["t"]}),
+    ):
+        text = tool_error(name, args)
+        expect("No mail accounts" in text, f"{name}: {text!r}")
+    text = refused("mail_create_draft", {"body": "b", "mode": "reply_all"})
+    expect("reply_all" in text, f"unknown mail mode: {text!r}")
+
+
+@test
+def calendar_tools_without_an_account_say_so():
+    if not tool_result("calendar_list_events", {}, DEFAULT_TIMEOUT).get("isError"):
+        raise TestSkipped("this profile has a calendar")
+    for name, args in (("calendar_list_events", {}), ("calendar_get_event", {"key": "none"}),
+                       ("calendar_find_free_time", {})):
+        text = tool_error(name, args)
+        expect("No calendars" in text, f"{name}: {text!r}")
+    for args, needle in (({"start": "tomorrow"}, "is not a time"),
+                         ({"end": "2031-01-01T10:00"}, "Give the start too"),
+                         ({"title": "e2e", "start": "2031-01-01T10:00"}, "No calendar in this workspace")):
+        text = tool_error("calendar_draft_event", args)
+        expect(needle in text, f"calendar_draft_event {args}: {text!r}")
+
+
+@test
+def pre_2026_client_gets_typed_results():
+    mcp_initialize_legacy()
+    headers = {"MCP-Protocol-Version": LEGACY_PROTOCOL_VERSION}
+
+    def legacy(method, params):
+        payload, _ = rpc_request(method, params, legacy=True)
+        return _http_post_json(payload, DEFAULT_TIMEOUT, headers)["result"]
+
+    listed = legacy("tools/list", {})["tools"]
+    expect(all("outputSchema" in t for t in listed), "a legacy tools/list lost the output schemas")
+    result = legacy("tools/call", {"name": "browser_get_tabs", "arguments": {}})
+    expect(isinstance(result.get("structuredContent"), dict) and result["content"][0]["text"],
+           f"legacy call: {result}")
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Browser extensions — need tests/fixtures/extension installed in the
 # browser under test (Settings → Extensions → Add from file…), so they
 # run only with --extensions.
@@ -2334,6 +3463,7 @@ def main():
             return 1
 
         failed = []
+        skipped = []
         call_counts = {}
         for fn in selected:
             start = time.monotonic()
@@ -2342,6 +3472,9 @@ def main():
                 fn()
                 call_counts[fn.__name__] = CALL_COUNTER["n"]
                 print(f"PASS {fn.__name__} ({time.monotonic() - start:.2f}s, {CALL_COUNTER['n']} calls)")
+            except TestSkipped as exc:
+                skipped.append(fn.__name__)
+                print(f"SKIP {fn.__name__}: {exc}")
             except TestFailure as exc:
                 failed.append(fn.__name__)
                 print(f"FAIL {fn.__name__} ({time.monotonic() - start:.2f}s)")
@@ -2365,7 +3498,7 @@ def main():
             print(f"calls-to-success: {tot} MCP tool calls across {len(call_counts)} passing scenarios "
                   f"(avg {tot / len(call_counts):.1f}/scenario)")
             print("  heaviest: " + ", ".join(f"{n}={c}" for n, c in worst))
-        print(f"{total - len(failed)}/{total} tests passed")
+        print(f"{total - len(failed) - len(skipped)}/{total} tests passed, {len(skipped)} skipped")
         if failed:
             print("failed: " + ", ".join(failed))
             return 1

@@ -902,6 +902,11 @@ pub const COMBINED_SCRIPT: &str = r#"
     // never buffer images or downloads. Body is read from a clone so the page's
     // own consumer is unaffected.
     var BODY_CAP = 20000;
+    // `cut` tells the reader that the rest of the body is missing.
+    function body(entry, text) {
+      entry.body = cut(text, BODY_CAP);
+      if (text.length > BODY_CAP) entry.cut = true;
+    }
     function textyType(ct) { return /json|text|xml|javascript|urlencoded|graphql/i.test(ct || ''); }
 
     // fetch/XHR in flight, by start time. An SPA shell sits DOM-quiet while it
@@ -941,7 +946,7 @@ pub const COMBINED_SCRIPT: &str = r#"
               // Headers are not the data: the request stays in flight until
               // the body the page is about to render has arrived.
               bodyRead = true;
-              res.clone().text().then(function (t) { if (entry) entry.body = cut(String(t), BODY_CAP); })
+              res.clone().text().then(function (t) { if (entry) body(entry, String(t)); })
                 .catch(function () {}).then(function () { reqEnd(rid); });
             }
           } catch (e) {}
@@ -980,7 +985,7 @@ pub const COMBINED_SCRIPT: &str = r#"
         try {
           var ct = x.getResponseHeader && x.getResponseHeader('content-type');
           if (textyType(ct) && (x.responseType === '' || x.responseType === 'text')) {
-            entry.body = cut(String(x.responseText || ''), BODY_CAP);
+            body(entry, String(x.responseText || ''));
           }
         } catch (e) {}
         net.push2(entry);

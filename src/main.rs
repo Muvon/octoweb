@@ -89,7 +89,7 @@ mod workspace_switcher_html;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
-	atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+	atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 	Arc, Mutex,
 };
 use tao::{
@@ -110,6 +110,7 @@ use browser::TabManager;
 use config::Config;
 use mcp::output::{ActionOutcome, PageContent, PageInfo, PageStatus, TabInfo, Visit, WaitOutcome, WaitStatus};
 use mcp::{interpret_dom_result, McpCommand, Reply};
+use tab_nav::{Step, Trip};
 use workspace::{PaneTab, WorkspaceManager, DEFAULT_WORKSPACE_ID};
 
 #[derive(Debug)]
@@ -192,9 +193,14 @@ enum AppEvent {
 	PageLoadStarted(usize),                 // (tab_id) — show progress bar
 	PageLoadFinished(usize, String),        // (tab_id, url) — hide progress bar
 	NavigationError(usize, String, String), // (tab_id, url, error) — show error page
-	// An MCP action navigated its tab: answer `.0` with `.1` once the
-	// destination has settled.
-	McpSettleNav(McpReply, Box<ActionOutcome>),
+	// An MCP call led its tab to another page: answer it there.
+	McpArrival(Box<Arrival>),
+	// Tasks for an agent, once the notes panel has saved what it holds.
+	ListTasks {
+		ws: String,
+		done: bool,
+		response: Reply<Vec<mcp::output::Task>>,
+	},
 	Reload(bool),                               // (hard) ⌘R / ⌘⇧R — hard skips the HTTP cache
 	Back,                                       // ⌘[ — history back in the focused tab
 	Forward,                                    // ⌘] — history forward in the focused tab
@@ -1434,6 +1440,7 @@ fn main() {
 					if url::is_external_scheme(&nav_url) {
 						// The main loop opens it: a magnet link asks first, and a
 						// modal must not run inside WebKit's navigation callback.
+						tab_nav::note_app_link(tab_id);
 						let _ = p8.send_event(AppEvent::OpenAppLink(nav_url));
 						return false; // prevent WebView from navigating
 					}
@@ -1837,10 +1844,10 @@ fn main() {
 	// BrowserUrlChanged events carrying "about:blank" are suppressed so the
 	// real URL in TabManager is not clobbered by the transient snapshot load.
 	let mut restoring_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
-	// Tabs currently displaying our load_html error document. Their TabManager
-	// URL may still be the failed external URL, so URL alone cannot authorize
-	// the error page's retry/copy IPC.
-	let mut error_page_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+	// Tabs currently displaying our load_html error document, with the error's
+	// code. Their TabManager URL may still be the failed external URL, so URL
+	// alone cannot authorize the error page's retry/copy IPC.
+	let mut error_page_tabs: HashMap<usize, String> = HashMap::new();
 	// Tabs whose ⌘⇧F hints are sticky (Config::link_hints_sticky): the overlay
 	// dies with each document, so every page load in these tabs restores it.
 	let mut sticky_hint_tabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1853,15 +1860,10 @@ fn main() {
 	// Consecutive WebContent crashes per tab, cleared once a load completes.
 	// Bounds the reload-on-crash loop; see AppEvent::WebContentTerminated.
 	let mut webcontent_crashes: HashMap<usize, (u8, std::time::Instant)> = HashMap::new();
-	// MCP commands, each with its workspace, that wait for their tab to load.
-	let mut waiting_calls: agent_tabs::WaitingCalls<(Option<String>, mcp::McpCommand)> = Default::default();
-	// MCP navigate: tab_id → (inserted_at, pending oneshot response).
-	// Stored when browser_navigate is called; resolved when PageLoadFinished fires
-	// and the DOM stabilises (SPA hydration complete).
-	let mut mcp_nav_pending: HashMap<usize, (std::time::Instant, Reply<ActionOutcome>)> = HashMap::new();
-	// MCP actions whose navigation is still loading: tab_id → (queued_at, reply,
-	// what is known so far). Answered by `settle_after_nav` on PageLoadFinished.
-	let mut mcp_settle_pending: HashMap<usize, Vec<(std::time::Instant, McpReply, ActionOutcome)>> = HashMap::new();
+	// MCP commands that wait for their tab to load.
+	let mut waiting_calls: agent_tabs::WaitingCalls<mcp::Call> = Default::default();
+	// MCP calls answered on the page their tab is on its way to, by tab.
+	let mut arrivals: HashMap<usize, Vec<Arrival>> = HashMap::new();
 	let mut all_quick_slots = quickslots::load_all();
 	let mut all_later = later::load_all();
 
@@ -4160,6 +4162,10 @@ fn main() {
 	/// that is the *result* — `$on_nav(url)` builds the reply), or the script
 	/// simply never finished (`$timeout_msg`, an error).
 	///
+	/// Only a full page load counts. A route change (pushState, replaceState)
+	/// leaves the document and the script in it alive, and pages change their
+	/// address while they load results.
+	///
 	/// It POLLS rather than sleeps the whole ceiling: a full navigation tears
 	/// down the WKWebView JS context and WebKit silently drops the completion
 	/// handler (it never fires), so the only signal is the nav-generation bump.
@@ -4182,7 +4188,7 @@ fn main() {
 					if guard.is_none() {
 						return; // the JS callback already answered (no navigation)
 					}
-					if tab_nav::get(tab_wd) != gen_wd {
+					if tab_nav::hard_get(tab_wd) != gen_wd {
 						if let Some(tx) = guard.take() {
 							let open = tabs_wd.lock().unwrap().tabs().iter().any(|t| t.id == tab_wd);
 							let _ = tx.send(if open {
@@ -4204,18 +4210,12 @@ fn main() {
 		}};
 	}
 
-	/// Like [`mcp_nav_watchdog`] but only a HARD navigation (full page load)
-	/// short-circuits to "navigated". SPA pushState routes bump the soft
-	/// counter but leave the JS context alive, so the action's own effect probe
-	/// answers them — and can evaluate an `expect: url:#/route`. Used by the
-	/// page actions; a navigation is answered with `$outcome` and the new page
-	/// once that settles.
-	macro_rules! mcp_nav_watchdog_hard {
-		($arc:expr, $delay_ms:expr, $hgen0:expr, $outcome:expr, $timeout_msg:expr) => {{
-			let arc_wd = $arc.clone();
-			let proxy_wd = proxy.clone();
-			let outcome: ActionOutcome = $outcome;
-			let (tab_wd, hgen_wd) = (outcome.tab_id, $hgen0);
+	/// [`mcp_nav_watchdog`] for the page actions: a full page load is answered with
+	/// `$outcome`, built when the load is seen, and the new page once that settles.
+	macro_rules! mcp_action_watchdog {
+		($ctx:expr, $delay_ms:expr, $outcome:expr, $timeout_msg:expr) => {{
+			let ctx_wd: ActionCtx = $ctx;
+			let arc_wd = ctx_wd.response.clone();
 			let msg: String = $timeout_msg;
 			let ceiling = std::time::Duration::from_millis($delay_ms);
 			std::thread::spawn(move || {
@@ -4226,9 +4226,9 @@ fn main() {
 					if guard.is_none() {
 						return; // the effect probe already answered
 					}
-					if tab_nav::hard_get(tab_wd) != hgen_wd {
+					if ctx_wd.left_the_document() {
 						drop(guard);
-						let _ = proxy_wd.send_event(AppEvent::McpSettleNav(arc_wd, Box::new(outcome)));
+						ctx_wd.answer_on_arrival($outcome, None);
 						return;
 					}
 					if start.elapsed() >= ceiling {
@@ -4267,18 +4267,16 @@ fn main() {
 
 	/// Answer a history step or reload with `$outcome` and the page it led to once
 	/// that settles. Gives the navigation 1.5 s to register, then hands
-	/// over to `McpSettleNav`, which also waits out a load still in flight.
+	/// over to `arrivals`, which also waits out a load still in flight.
 	macro_rules! mcp_await_nav {
-		($response:expr, $gen0:expr, $outcome:expr) => {{
-			let reply: McpReply = Arc::new(Mutex::new(Some($response)));
-			let (gen0, outcome): (u64, ActionOutcome) = ($gen0, $outcome);
-			let proxy_wd = proxy.clone();
+		($ctx:expr, $outcome:expr) => {{
+			let (ctx, outcome): (ActionCtx, ActionOutcome) = ($ctx, $outcome);
 			std::thread::spawn(move || {
 				let start = std::time::Instant::now();
-				while tab_nav::get(outcome.tab_id) == gen0 && start.elapsed() < std::time::Duration::from_millis(1500) {
+				while !ctx.moved() && start.elapsed() < std::time::Duration::from_millis(1500) {
 					std::thread::sleep(std::time::Duration::from_millis(50));
 				}
-				let _ = proxy_wd.send_event(AppEvent::McpSettleNav(reply, Box::new(outcome)));
+				ctx.answer_on_arrival(outcome, None);
 			});
 		}};
 	}
@@ -4287,7 +4285,7 @@ fn main() {
 	/// step to — `history.back()` on a fresh tab used to answer "Navigated
 	/// back" while nothing moved — and otherwise answers once the page settles.
 	macro_rules! mcp_history_step {
-		($ws:expr, $tab_id:expr, $response:expr, $back:expr) => {{
+		($ws:expr, $tab_id:expr, $response:expr, $deadline:expr, $back:expr) => {{
 			let (ws_i, id, response, back) = ($ws, $tab_id, $response, $back);
 			let _ = mcp_ensure_tab!(ws_i, id);
 			match workspace_manager.at(ws_i).webviews.get(&id) {
@@ -4310,7 +4308,7 @@ fn main() {
 							tab_url(&workspace_manager.at(ws_i).tabs, id)
 						)));
 					} else {
-						let gen0 = tab_nav::get(id);
+						let ctx = ActionCtx::new(id, wv, response, &proxy, $deadline);
 						let _: *mut objc2::runtime::AnyObject = unsafe {
 							if back {
 								objc2::msg_send![&*wk, goBack]
@@ -4319,7 +4317,7 @@ fn main() {
 							}
 						};
 						let verb = if back { "Went back" } else { "Went forward" };
-						mcp_await_nav!(response, gen0, ActionOutcome::new(id, verb));
+						mcp_await_nav!(ctx, ActionOutcome::new(id, verb));
 					}
 				}
 			}
@@ -4959,13 +4957,11 @@ fn main() {
 			webcontent_crashes.remove(&id);
 			sticky_hint_tabs.remove(&id);
 			waiting_calls.release(id);
-			if let Some((_, response)) = mcp_nav_pending.remove(&id) {
-				let _ = response.send(Err($why.into()));
-			}
-			for (_, reply, outcome) in mcp_settle_pending.remove(&id).unwrap_or_default() {
-				if let Some(tx) = reply.lock().unwrap().take() {
-					let _ = tx.send(Ok(outcome.changed().warn($why)));
-				}
+			for arrival in arrivals.remove(&id).unwrap_or_default() {
+				arrival.ctx.answer(match arrival.navigate {
+					Some(_) => Err($why.into()),
+					None => Ok(arrival.outcome.changed().warn($why)),
+				});
 			}
 		}};
 	}
@@ -5923,7 +5919,13 @@ fn main() {
         if extensions_sync_due {
             next_wake = next_wake.min(extensions_sync_next_at);
         }
-        let longest_wait = if mcp_settle_pending.is_empty() { LOOP_HEARTBEAT } else { SETTLE_POLL };
+        let mut longest_wait = LOOP_HEARTBEAT;
+        for arrival in arrivals.values().flatten() {
+            if arrival.trip.is_under_way() {
+                longest_wait = SETTLE_POLL;
+            }
+            next_wake = next_wake.min(arrival.trip.deadline);
+        }
         *control_flow = ControlFlow::WaitUntil(next_wake.min(std::time::Instant::now() + longest_wait));
 
         // Hide progress bar after CSS fade completes
@@ -6046,79 +6048,84 @@ fn main() {
             }
         }
 
-        // ── Safety net: resolve MCP navigations that never confirmed ─────
-        //
-        // Comfortably past a slow load plus the readiness probe's own 8 s
-        // ceiling, and still inside send_command's 30 s reply window. The
-        // reply is an error: this navigation did NOT confirm, and reporting
-        // success here made a page that never loaded indistinguishable from
-        // one that did.
-        {
-            const NAV_STALE_SECS: u64 = 25;
-            let stale_cutoff = now - std::time::Duration::from_secs(NAV_STALE_SECS);
-            let stale_ids: Vec<usize> = mcp_nav_pending.iter()
-                .filter(|(_, (t, _))| *t < stale_cutoff)
-                .map(|(id, _)| *id)
-                .collect();
-            for id in stale_ids {
-                if let Some((_, tx)) = mcp_nav_pending.remove(&id) {
-                    tracing::warn!(tab_id = id, "MCP navigate: pending never confirmed (>{NAV_STALE_SECS}s)");
-                    // Deliberately not "failed": the tab exists and may still be
-                    // loading. Say so, or an agent reads a bare error and
-                    // re-navigates, throwing away the load already in flight.
-                    let _ = tx.send(Err(format!(
-                        "Navigation did not confirm within {NAV_STALE_SECS}s. Tab {id} exists and may \
-                         still be loading — call browser_snapshot or browser_get_page_info on it \
-                         rather than navigating again."
-                    )));
+        // ── MCP calls answered on the page their tab is on its way to ────
+        for id in arrivals.keys().copied().collect::<Vec<usize>>() {
+            let Some(ws_idx) = workspace_manager.index_of_tab(id) else {
+                arrivals.remove(&id);
+                continue;
+            };
+            let mut waiting = Vec::new();
+            let mut unwanted = false;
+            for mut arrival in arrivals.remove(&id).unwrap_or_default() {
+                if !arrival.ctx.is_waited_for() {
+                    continue;
                 }
-            }
-        }
-        // A navigation that never finishes as a load — a same-document back or
-        // forward, a page-cache restore — fires no PageLoadFinished; a briefly
-        // "loading" view left go_back on X waiting out the stale timer. Settle
-        // as soon as the view is no longer loading.
-        {
-            let idle: Vec<usize> = mcp_settle_pending
-                .keys()
-                .copied()
-                .filter(|&id| {
-                    workspace_manager.webview_of_tab(id).is_some_and(|wv| {
-                        let loading: bool = unsafe { objc2::msg_send![&*wv.webview(), isLoading] };
-                        !loading
-                    })
-                })
-                .collect();
-            for id in idle {
-                for (_, reply, outcome) in mcp_settle_pending.remove(&id).unwrap_or_default() {
-                    if let (Some(wv), Some(i)) =
-                        (workspace_manager.webview_of_tab(id), workspace_manager.index_of_tab(id))
-                    {
-                        settle_after_nav(wv, workspace_manager.at(i).tabs.clone(), reply, outcome);
+                let tabs = workspace_manager.at(ws_idx).tabs.clone();
+                let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) else {
+                    let outcome = arrival.outcome.changed();
+                    arrival.ctx.answer(Ok(outcome.warn(format!("The page navigated, and tab {id} no longer has a live page."))));
+                    continue;
+                };
+                let error = error_page_tabs.get(&id);
+                match arrival.trip.step(now, is_loading(&*wv.webview()), tab_nav::hard_get(id), error.is_some()) {
+                    Step::Wait => waiting.push(arrival),
+                    Step::Settle => {
+                        ask_when_settled(wv, tabs, &arrival);
+                        waiting.push(arrival);
+                    }
+                    Step::Failed => {
+                        let outcome = arrival.outcome.not_loaded(tab_url(&tabs, id), &load_failure(error.map_or("", |e| e)));
+                        arrival.ctx.answer(Ok(outcome));
+                    }
+                    Step::TooLate => {
+                        tracing::warn!(tab_id = id, "MCP: the page is still on its way, answering without it");
+                        let (url, title) = tab_page(&tabs, id);
+                        arrival.ctx.answer(Ok(arrival.outcome.landed(url, title, PageStatus::Loading)));
+                    }
+                    Step::Nowhere => {
+                        let caused = arrival.ctx.caused();
+                        let Some(navigate) = &arrival.navigate else {
+                            arrival.ctx.answer(Ok(arrival.outcome.with_caused(caused)));
+                            continue;
+                        };
+                        if navigate.stayed_in_document(&view_address(&*wv.webview())) {
+                            arrival.trip.arrived();
+                            waiting.push(arrival);
+                            continue;
+                        }
+                        // The tab shows what it showed before, so its record says that again.
+                        if let Some((url, title)) = &navigate.page {
+                            tabs.lock().unwrap().keep_page(id, url.clone(), title.clone());
+                        }
+                        let (url, title) = tab_page(&tabs, id);
+                        let own_tab = navigate.page.is_none() && id != active_wv_id;
+                        let answer = if caused.download.is_some() {
+                            Ok(arrival.outcome.landed(url, title, PageStatus::Ready).with_caused(caused))
+                        } else if caused.app_link {
+                            unwanted = own_tab;
+                            Ok(if own_tab {
+                                sent_to_app(&navigate.asked)
+                            } else {
+                                arrival.outcome.in_other_app(url, title)
+                            })
+                        } else {
+                            unwanted = own_tab;
+                            Err(format!(
+                                "The server sent no page for {}: its answer has no content (status 204 or the like). {}",
+                                sanitize::sanitize_url(&navigate.asked),
+                                if own_tab { "No tab was left open.".to_string() } else { format!("Tab {id} stays on {url}.") }
+                            ))
+                        };
+                        arrival.ctx.answer(answer);
                     }
                 }
             }
-        }
-        // Same for actions waiting on the page they navigated to — but the action
-        // itself happened, so it is answered as one that did, with where the tab
-        // is. Inside send_command's 30 s window even after a slow action.
-        {
-            const SETTLE_STALE: std::time::Duration = std::time::Duration::from_secs(15);
-            let stale: Vec<usize> = mcp_settle_pending
-                .iter()
-                .filter(|(_, waiting)| waiting.iter().any(|(t, _, _)| now.duration_since(*t) >= SETTLE_STALE))
-                .map(|(id, _)| *id)
-                .collect();
-            for id in stale {
-                let (url, title) = workspace_manager
-                    .index_of_tab(id)
-                    .map(|i| tab_page(&workspace_manager.at(i).tabs, id))
-                    .unwrap_or_default();
-                for (_, reply, outcome) in mcp_settle_pending.remove(&id).unwrap_or_default() {
-                    if let Some(tx) = reply.lock().unwrap().take() {
-                        let _ = tx.send(Ok(outcome.landed(url.clone(), title.clone(), PageStatus::Loading)));
-                    }
-                }
+            if !waiting.is_empty() {
+                arrivals.insert(id, waiting);
+            }
+            if unwanted {
+                drop_tab!(ws_idx, id, "Tab closed");
+                refresh_overlay!();
             }
         }
 
@@ -7329,12 +7336,17 @@ fn main() {
             }
         }
         if let Some(ref mut handle) = mcp_handle {
-            while let Some((held_tab, mcp_ws_id, cmd)) = waiting_calls
+            while let Some((held_tab, mcp::Call { origin, command: cmd })) = waiting_calls
                 .next_ready()
-                .map(|(id, (ws, cmd))| (Some(id), ws, cmd))
-                .or_else(|| handle.poll().map(|(ws, cmd)| (None, ws, cmd)))
+                .map(|(id, call)| (Some(id), call))
+                .or_else(|| handle.poll().map(|call| (None, call)))
             {
-                tracing::info!(tool = cmd.name(), workspace = ?mcp_ws_id, "MCP call");
+                if origin.is_abandoned() {
+                    tracing::info!(tool = cmd.name(), "MCP call dropped: its caller is gone");
+                    continue;
+                }
+                let deadline = origin.deadline;
+                tracing::info!(tool = cmd.name(), workspace = ?origin.workspace_id, "MCP call");
 
                 // Commands act on the workspace whose token they carried, never
                 // on whatever is on screen. No token — the generic `browser`
@@ -7343,7 +7355,7 @@ fn main() {
                 // deleted. If the workspace was deleted while the call was in
                 // flight, dropping `cmd` drops its response sender and the
                 // caller gets an immediate channel error.
-                let ws_idx = match &mcp_ws_id {
+                let ws_idx = match &origin.workspace_id {
                     None => workspace_manager.index_of(DEFAULT_WORKSPACE_ID).unwrap_or(0),
                     Some(id) => match workspace_manager.index_of(id) {
                         Some(idx) => idx,
@@ -7449,7 +7461,7 @@ fn main() {
                 }
 
                 if let Some(id) = hold {
-                    waiting_calls.hold(id, (mcp_ws_id, cmd), std::time::Instant::now());
+                    waiting_calls.hold(id, mcp::Call { origin, command: cmd }, std::time::Instant::now());
                     continue;
                 }
 
@@ -7475,15 +7487,28 @@ fn main() {
                             continue;
                         }
 
+                        if let Some(id) = tab_id {
+                            let exists = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == id);
+                            if !exists {
+                                let _ = response.send(Err(format!(
+                                    "Tab {id} not found — omit tab_id to open a new background tab"
+                                )));
+                                continue;
+                            }
+                        }
+
                         // External scheme → hand off to macOS, not loadable in WebView.
                         // Resolves immediately (no page-load wait) since macOS handles it.
                         if url::is_external_scheme(&url) {
                             let _ = response.send(match macos::open_app_link(&url) {
-                                macos::AppLink::Opened => {
-                                    let (page, title) = tab_page(&workspace_manager.at(ws_idx).tabs, mcp_default_tab);
-                                    Ok(ActionOutcome::new(mcp_default_tab, format!("macOS opened {url} in its app"))
-                                        .in_other_app(page, title))
-                                }
+                                macos::AppLink::Opened => Ok(match tab_id {
+                                    Some(id) => {
+                                        let (page, title) = tab_page(&workspace_manager.at(ws_idx).tabs, id);
+                                        ActionOutcome::new(id, format!("macOS opened {url} in its app"))
+                                            .in_other_app(page, title)
+                                    }
+                                    None => sent_to_app(&url),
+                                }),
                                 macos::AppLink::Declined => Err(format!("The user declined to open {url}")),
                                 macos::AppLink::NoApp => Err(format!("No app registered for URL: {url}")),
                             });
@@ -7501,22 +7526,7 @@ fn main() {
                         //
                         // MCP navigation NEVER moves focus — the AI must call
                         // browser_switch_tab to show a tab to the user.
-                        let in_place = match tab_id {
-                            Some(id) => {
-                                let exists = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == id);
-                                if !exists {
-                                    let _ = response.send(Err(format!(
-                                        "Tab {id} not found — omit tab_id to open a new background tab"
-                                    )));
-                                    continue;
-                                }
-                                Some(id)
-                            }
-                            None => None,
-                        };
-
-                        // ── Execute ───────────────────────────────────────────────
-                        match in_place {
+                        match tab_id {
                             Some(target_id) => {
                                 // Auto-restore if the tab was hibernated.
                                 let _ = mcp_ensure_tab!(ws_idx, target_id);
@@ -7524,18 +7534,26 @@ fn main() {
                                 deferred_nav.remove(&target_id);
                                 restoring_tabs.remove(&target_id);
                                 if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
+                                    let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
+                                    let was_at = view_address(&*wv.webview());
                                     let _ = wv.load_url(&resolved);
-                                    if workspace_manager.at(ws_idx).tabs.lock().unwrap().update_url(target_id, resolved) {
+                                    let mut tabs = workspace_manager.at(ws_idx).tabs.lock().unwrap();
+                                    let page = tabs.tabs().iter().find(|t| t.id == target_id).map(|t| (t.url.clone(), t.title.clone()));
+                                    if tabs.update_url(target_id, resolved.clone()) {
                                         history_save_at.get_or_insert(
                                             std::time::Instant::now() + std::time::Duration::from_secs(60),
                                         );
                                     }
-                                    // Replace any prior pending nav for this tab so
-                                    // only the latest navigate gets to resolve.
-                                    if let Some((_, old)) = mcp_nav_pending.remove(&target_id) {
-                                        let _ = old.send(Err("Superseded by new navigation".into()));
-                                    }
-                                    mcp_nav_pending.insert(target_id, (std::time::Instant::now(), response));
+                                    drop(tabs);
+                                    // Only the latest navigate gets to resolve.
+                                    let waiting = arrivals.entry(target_id).or_default();
+                                    waiting.retain(|arrival| {
+                                        if arrival.navigate.is_some() {
+                                            arrival.ctx.answer(Err("Superseded by new navigation".into()));
+                                        }
+                                        arrival.navigate.is_none()
+                                    });
+                                    waiting.push(Arrival::of_navigate(ctx, Navigate { asked: resolved, was_at, page }));
                                 } else {
                                     // mcp_ensure_tab! returned false (tab id is in
                                     // TabManager but WebView creation failed) — rare,
@@ -7555,10 +7573,11 @@ fn main() {
                                 if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&new_id) {
                                     park_tab!(wv);
                                 }
-                                if let Some((_, old)) = mcp_nav_pending.remove(&new_id) {
-                                    let _ = old.send(Err("Superseded by new navigation".into()));
+                                let navigate = Navigate { asked: resolved, was_at: String::new(), page: None };
+                                if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&new_id) {
+                                    let ctx = ActionCtx::new(new_id, wv, response, &proxy, deadline);
+                                    arrivals.entry(new_id).or_default().push(Arrival::of_navigate(ctx, navigate));
                                 }
-                                mcp_nav_pending.insert(new_id, (std::time::Instant::now(), response));
                             }
                         }
                     }
@@ -7680,11 +7699,11 @@ fn main() {
                                                 // Idempotent read — auto-retry once on watchdog.
                                                 let arc_wd = response.clone();
                                                 let tx_for_retry = mcp_cmd_tx.clone();
-                                                let retry_ws = mcp_ws_id.clone();
+                                                let retry = origin.clone();
                                                 std::thread::spawn(move || {
                                                     std::thread::sleep(std::time::Duration::from_millis(3000));
                                                     if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                        let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::GetPageInfo {
+                                                        let _ = tx_for_retry.resend(retry, mcp::McpCommand::GetPageInfo {
                                                             tab_id: Some(id),
                                                             response: tx,
                                                             is_retry: true,
@@ -7736,12 +7755,12 @@ fn main() {
                                 // (fetch chains, waits) resolve to their settled value.
                                 let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
                                 let response_cb = response.clone();
-                                let gen0 = tab_nav::get(id);
+                                let gen0 = tab_nav::hard_get(id);
                                 let tabs_cb = workspace_manager.at(ws_idx).tabs.clone();
                                 async_eval::eval_async_expr(wv, &script, move |res| {
                                     if let Some(tx) = response_cb.lock().unwrap().take() {
                                         let _ = tx.send(res.map_err(|e| {
-                                            if tab_nav::get(id) != gen0 {
+                                            if tab_nav::hard_get(id) != gen0 {
                                                 format!(
                                                     "JS context torn down by a navigation (tab now at {}) — the script \
                                                      may have partially run; re-run once the page settles if it is idempotent",
@@ -7786,53 +7805,34 @@ fn main() {
                                 // Phase 2 (native): trusted mouse events at that point.
                                 // Phase 3 (JS): effect probe → one-line "what changed" summary.
                                 let script = dom_actions::click_locate_script(&selector);
-                                let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                                let response_cb = response.clone();
+                                let ctx = ActionCtx::new(id, wv, response, &proxy, deadline);
+                                let ctx_wd = ctx.clone();
                                 let expect_wd = expect.clone();
-                                let gen0 = tab_nav::get(id);
                                 let wk = wv.webview();
-                                let proxy_cb = proxy.clone();
                                 let sel = selector.clone();
                                 let zoom = zoom_level;
                                 async_eval::eval_async_expr(wv, &script, move |res| {
                                     let val = match res {
                                         Ok(v) => v,
-                                        Err(e) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Err(format!("Click failed: {e}")));
-                                            }
-                                            return;
-                                        }
+                                        Err(e) => return ctx.answer(Err(format!("Click failed: {e}"))),
                                     };
                                     match dom_actions::parse_target(&val) {
                                         Ok(Some(t)) => finish_native_action(
                                             wk.clone(),
-                                            &NativeActionCtx {
-                                                gen0,
-                                                response: response_cb.clone(),
-                                                proxy: proxy_cb.clone(),
-                                            },
+                                            &ctx,
                                             ActionOutcome::new(id, format!("Clicked {} ({sel})", t.desc)).on(t.desc),
                                             expect.clone(),
                                             |ptr| native_input::click(ptr, t.x, t.y, zoom),
                                         ),
-                                        Ok(None) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Ok(ActionOutcome::new(
-                                                    id,
-                                                    format!("Clicked file input ({sel}) — the armed files were handed to its chooser"),
-                                                )
-                                                .changed()));
-                                            }
-                                        }
-                                        Err(status) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Err(mcp::dom_status_error(&status, &sel)));
-                                            }
-                                        }
+                                        Ok(None) => ctx.answer(Ok(ActionOutcome::new(
+                                            id,
+                                            format!("Clicked file input ({sel}) — the armed files were handed to its chooser"),
+                                        )
+                                        .changed())),
+                                        Err(status) => ctx.answer(Err(mcp::dom_status_error(&status, &sel))),
                                     }
                                 });
-                                mcp_nav_watchdog_hard!(response, dom_actions::WATCHDOG_MS, tab_nav::hard_get(id),
+                                mcp_action_watchdog!(ctx_wd, dom_actions::WATCHDOG_MS,
                                     ActionOutcome::new(id, format!("Clicked '{selector}'")).expecting(expect_wd),
                                     format!(
                                         "Click on '{selector}' got no answer from the page within {}s and the tab did \
@@ -7859,49 +7859,30 @@ fn main() {
                                 // Same three phases as Click; the native event is a mouse move,
                                 // which is what real CSS :hover and JS hover menus react to.
                                 let script = dom_actions::hover_locate_script(&selector);
-                                let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                                let response_cb = response.clone();
+                                let ctx = ActionCtx::new(id, wv, response, &proxy, deadline);
+                                let ctx_wd = ctx.clone();
                                 let expect_wd = expect.clone();
-                                let gen0 = tab_nav::get(id);
                                 let wk = wv.webview();
-                                let proxy_cb = proxy.clone();
                                 let sel = selector.clone();
                                 let zoom = zoom_level;
                                 async_eval::eval_async_expr(wv, &script, move |res| {
                                     let val = match res {
                                         Ok(v) => v,
-                                        Err(e) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Err(format!("Hover failed: {e}")));
-                                            }
-                                            return;
-                                        }
+                                        Err(e) => return ctx.answer(Err(format!("Hover failed: {e}"))),
                                     };
                                     match dom_actions::parse_target(&val) {
                                         Ok(Some(t)) => finish_native_action(
                                             wk.clone(),
-                                            &NativeActionCtx {
-                                                gen0,
-                                                response: response_cb.clone(),
-                                                proxy: proxy_cb.clone(),
-                                            },
+                                            &ctx,
                                             ActionOutcome::new(id, format!("Hovered {} ({sel})", t.desc)).on(t.desc),
                                             expect.clone(),
                                             |ptr| native_input::hover(ptr, t.x, t.y, zoom),
                                         ),
-                                        Ok(None) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Ok(ActionOutcome::new(id, format!("Hovered {sel}"))));
-                                            }
-                                        }
-                                        Err(status) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Err(mcp::dom_status_error(&status, &sel)));
-                                            }
-                                        }
+                                        Ok(None) => ctx.answer(Ok(ActionOutcome::new(id, format!("Hovered {sel}")))),
+                                        Err(status) => ctx.answer(Err(mcp::dom_status_error(&status, &sel))),
                                     }
                                 });
-                                mcp_nav_watchdog_hard!(response, dom_actions::WATCHDOG_MS, tab_nav::hard_get(id),
+                                mcp_action_watchdog!(ctx_wd, dom_actions::WATCHDOG_MS,
                                     ActionOutcome::new(id, format!("Hovered '{selector}'")).expecting(expect_wd),
                                     format!(
                                         "Hover on '{selector}' got no answer from the page within {}s and the tab did \
@@ -7926,25 +7907,20 @@ fn main() {
                             if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
                                 let script = dom_actions::type_script(&selector, &text, expect.as_deref(), mode);
                                 let watchdog_ms = dom_actions::type_watchdog_ms(text.chars().count(), mode);
-                                let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                                let response_cb = response.clone();
+                                let ctx = ActionCtx { typing: true, ..ActionCtx::new(id, wv, response, &proxy, deadline) };
+                                let ctx_wd = ctx.clone();
                                 let expect_wd = expect.clone();
                                 let sel_for_err = selector.clone();
-                                let gen0 = tab_nav::get(id);
-                                let hard0 = tab_nav::hard_get(id);
                                 let wk = wv.webview();
-                                let proxy_cb = proxy.clone();
+                                let total = text.chars().count();
+                                let unsent = Arc::new(AtomicUsize::new(0));
+                                let unsent_wd = unsent.clone();
                                 async_eval::eval_async_expr(wv, &script, move |res| {
                                     let val = match res {
                                         Ok(v) => v,
                                         // Typing loaded another page: the watchdog reports where it led.
-                                        Err(_) if tab_nav::hard_get(id) != hard0 => return,
-                                        Err(e) => {
-                                            if let Some(tx) = response_cb.lock().unwrap().take() {
-                                                let _ = tx.send(Err(format!("Type failed: {e}")));
-                                            }
-                                            return;
-                                        }
+                                        Err(_) if ctx.left_the_document() => return,
+                                        Err(e) => return ctx.answer(Err(format!("Type failed: {e}"))),
                                     };
                                     // 'keys': the field is focused and cleared but neither the
                                     // synthetic paste nor the editing commands landed (or keys
@@ -7954,11 +7930,7 @@ fn main() {
                                     if inner.trim() == "keys" {
                                         finish_native_action(
                                             wk.clone(),
-                                            &NativeActionCtx {
-                                                gen0,
-                                                response: response_cb.clone(),
-                                                proxy: proxy_cb.clone(),
-                                            },
+                                            &ctx,
                                             ActionOutcome::new(id, format!("Typed into {sel_for_err} with native keystrokes")),
                                             expect.clone(),
                                             |ptr| native_input::type_text(ptr, &text),
@@ -7970,33 +7942,40 @@ fn main() {
                                         let keys: Vec<char> = text.chars().collect();
                                         type_paced(
                                             std::rc::Rc::new(PacedTyping {
-                                                tab_id: id,
                                                 wk: wk.clone(),
-                                                ctx: NativeActionCtx {
-                                                    gen0,
-                                                    response: response_cb.clone(),
-                                                    proxy: proxy_cb.clone(),
-                                                },
+                                                ctx: ctx.clone(),
                                                 run,
                                                 target: sel_for_err.clone(),
                                                 expect: expect.clone(),
                                                 due: dom_actions::typing_schedule(keys.len()),
                                                 keys,
+                                                unsent: unsent.clone(),
                                                 start: std::time::Instant::now(),
                                             }),
                                             0,
                                         );
                                         return;
                                     }
-                                    if let Some(tx) = response_cb.lock().unwrap().take() {
-                                        let _ = tx.send(interpret_dom_result(&val, &sel_for_err)
-                                            .map(|effect| ActionOutcome::new(id, format!("Typed into {sel_for_err}")).with_effect(&effect)));
+                                    match interpret_dom_result(&val, &sel_for_err) {
+                                        Ok(effect) => ctx.report(
+                                            is_loading(&*wk),
+                                            ActionOutcome::new(id, format!("Typed into {sel_for_err}")).expecting(expect.clone()),
+                                            Ok(effect),
+                                        ),
+                                        Err(status) => ctx.answer(Err(status)),
                                     }
                                 });
-                                mcp_nav_watchdog_hard!(response, watchdog_ms, hard0,
-                                    ActionOutcome::new(id, format!("Typed into '{selector}'"))
-                                        .expecting(expect_wd)
-                                        .warn("The page navigated before the field could be read back."),
+                                mcp_action_watchdog!(ctx_wd, watchdog_ms,
+                                    {
+                                        let typed = ActionOutcome::new(id, format!("Typed into '{selector}'")).expecting(expect_wd);
+                                        match unsent_wd.load(Ordering::Relaxed) {
+                                            0 => typed.warn("The page navigated before the field could be read back."),
+                                            left => typed.text_cut_short(format!(
+                                                "Typed {} of {total} characters, then stopped: the page changed",
+                                                total - left
+                                            )),
+                                        }
+                                    },
                                     format!(
                                         "Type into '{selector}' got no answer from the page within {}s and the tab did \
                                          not navigate. Whether the text was set is unknown — re-snapshot, verify the \
@@ -8018,10 +7997,10 @@ fn main() {
                         let _ = response.send(result);
                     }
                     McpCommand::GoBack { tab_id, response } => {
-                        mcp_history_step!(ws_idx, tab_id.unwrap_or(mcp_default_tab), response, true);
+                        mcp_history_step!(ws_idx, tab_id.unwrap_or(mcp_default_tab), response, deadline, true);
                     }
                     McpCommand::GoForward { tab_id, response } => {
-                        mcp_history_step!(ws_idx, tab_id.unwrap_or(mcp_default_tab), response, false);
+                        mcp_history_step!(ws_idx, tab_id.unwrap_or(mcp_default_tab), response, deadline, false);
                     }
                     McpCommand::GetHistory { limit, response } => {
                         let mut tm = workspace_manager.at(ws_idx).tabs.lock().unwrap();
@@ -8061,6 +8040,7 @@ fn main() {
                                     from.as_deref(),
                                     days,
                                     query.as_deref(),
+                                    calendar::not_covered(&cfg, &keys, &calendar_status),
                                 ));
                             }
                             calendar::McpRequest::Get { key, response } => {
@@ -8075,54 +8055,32 @@ fn main() {
                                     from.as_deref(),
                                     days,
                                     minutes,
+                                    calendar::not_covered(&cfg, &keys, &calendar_status),
                                 ));
                             }
                             calendar::McpRequest::Draft { text, draft, start, end, response } => {
-                                let (today, minute) = calendar_time::local(calendar_time::now());
-                                let calendars: Vec<calendar::Calendar> = engine
-                                    .store()
-                                    .calendars(&keys)
-                                    .into_iter()
-                                    .filter(|c| c.writable && !cfg.calendar_hidden.contains(&c.key))
-                                    .collect();
-                                let target = calendars
-                                    .iter()
-                                    .find(|c| c.key == cfg.calendar_default)
-                                    .or_else(|| calendars.iter().find(|c| c.primary))
-                                    .or(calendars.first());
-                                let mut d = match text.as_deref().filter(|t| !t.trim().is_empty()) {
-                                    Some(t) => calendar_quick::parse(t, today, minute).draft(""),
-                                    None => calendar::Draft::default(),
-                                };
-                                if !draft.title.trim().is_empty() {
-                                    d.title = draft.title.clone();
-                                }
-                                if !draft.location.is_empty() {
-                                    d.location = draft.location.clone();
-                                }
-                                if !draft.description.is_empty() {
-                                    d.description = draft.description.clone();
-                                }
-                                if !draft.attendees.is_empty() {
-                                    d.attendees = draft.attendees.clone();
-                                }
-                                d.video |= draft.video;
-                                let times = d.set_times(start.as_deref(), end.as_deref(), draft.all_day);
-                                let _ = response.send(match (times, target) {
-                                    (Err(e), _) => Err(e),
-                                    (_, None) => Err("No calendar in this workspace can take new events.".into()),
-                                    _ if ws != workspace_manager.active().id => {
+                                let built = calendar::agent_draft(
+                                    &engine.store().calendars(&keys),
+                                    &cfg.calendar_default,
+                                    &cfg.calendar_hidden,
+                                    text.as_deref(),
+                                    &draft,
+                                    start.as_deref(),
+                                    end.as_deref(),
+                                );
+                                let _ = response.send(match built {
+                                    Err(e) => Err(e),
+                                    Ok(_) if ws != workspace_manager.active().id => {
                                         Err("The user is in another workspace; draft it when theirs is on screen.".into())
                                     }
-                                    (_, Some(cal)) => {
-                                        d.calendar = cal.key.clone();
+                                    Ok((d, name)) => {
                                         show_calendar!();
                                         let _ = calendar_wv.evaluate_script(&calendar::script(
                                             "draft",
                                             &[serde_json::to_value(&d).unwrap_or_default()],
                                         ));
                                         Ok(mcp::output::Json::with_text(
-                                            calendar::draft_record(&d, &cal.name),
+                                            calendar::draft_record(&d, &name),
                                             format!(
                                                 "The event \"{}\" is open in the calendar pane for the user to review and add. Nothing is created and no invitation is sent until they save it.",
                                                 d.title
@@ -8136,17 +8094,19 @@ fn main() {
                     // 003-tasks AGT-1: list and add; nothing ticks or deletes (AGT-3).
                     McpCommand::Tasks(mcp::TasksRequest::List { done, response }) => {
                         let ws = workspace_manager.at(ws_idx).id.clone();
-                        let _ = response.send(
-                            notes::load(&ws)
-                                .map_err(|e| format!("Could not read the notes: {e}"))
-                                .map(|text| {
-                                    notes::tasks(&text)
-                                        .iter()
-                                        .filter(|t| done || !t.done)
-                                        .map(mcp::output::Task::from_note)
-                                        .collect()
-                                }),
-                        );
+                        // The panel holds the newest text, a task just added included: what it
+                        // holds goes to the file first.
+                        if notes_visible && workspace_manager.active().id == ws {
+                            let p = proxy.clone();
+                            let list = Mutex::new(Some(AppEvent::ListTasks { ws, done, response }));
+                            let _ = notes_wv.evaluate_script_with_callback("window.__notesFlush()", move |_| {
+                                if let Some(list) = list.lock().unwrap().take() {
+                                    let _ = p.send_event(list);
+                                }
+                            });
+                        } else {
+                            let _ = response.send(list_tasks(&ws, done));
+                        }
                     }
                     McpCommand::Tasks(mcp::TasksRequest::Add { text, due, notes: details, response }) => {
                         let ws = workspace_manager.at(ws_idx).id.clone();
@@ -8195,14 +8155,21 @@ fn main() {
                         let target_id = tab_id.unwrap_or(mcp_default_tab);
                         let _ = mcp_ensure_tab!(ws_idx, target_id);
                         if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
-                            let gen0 = tab_nav::get(target_id);
-                            if hard {
+                            let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
+                            if error_page_tabs.contains_key(&target_id) {
+                                // Reloading the error page itself would show an empty one.
+                                let failed = workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter()
+                                    .find(|t| t.id == target_id)
+                                    .map(|t| t.url.clone())
+                                    .unwrap_or_default();
+                                let _ = wv.load_url(&failed);
+                            } else if hard {
                                 reload_from_origin(wv);
                             } else {
                                 let _ = wv.reload();
                             }
                             let verb = if hard { "Hard-reloaded" } else { "Reloaded" };
-                            mcp_await_nav!(response, gen0, ActionOutcome::new(target_id, verb));
+                            mcp_await_nav!(ctx, ActionOutcome::new(target_id, verb));
                         } else {
                             let _ = response.send(Err("Tab not found".to_string()));
                         }
@@ -8358,11 +8325,11 @@ fn main() {
                                     if !is_retry {
                                         let arc_wd = response.clone();
                                         let tx_for_retry = mcp_cmd_tx.clone();
-                                                let retry_ws = mcp_ws_id.clone();
+                                                let retry = origin.clone();
                                         std::thread::spawn(move || {
                                             std::thread::sleep(std::time::Duration::from_millis(3000));
                                             if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::GetPageContent {
+                                                let _ = tx_for_retry.resend(retry, mcp::McpCommand::GetPageContent {
                                                     tab_id: Some(target_id),
                                                     offset,
                                                     limit,
@@ -8455,54 +8422,31 @@ fn main() {
                             // default actions apply (Enter submits, Space activates, Tab moves
                             // focus, characters insert). Phase 3 (JS): effect probe.
                             let script = dom_actions::key_focus_script(selector.as_deref());
-                            let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                            let response_cb = response.clone();
+                            let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
+                            let ctx_wd = ctx.clone();
                             let expect_wd = expect.clone();
                             let sel_for_err = selector.clone().unwrap_or_else(|| "(focused element)".into());
                             let sel_for_msg = sel_for_err.clone();
-                            let gen0 = tab_nav::get(target_id);
                             let wk = wv.webview();
-                            let proxy_cb = proxy.clone();
-                            let key_label = if modifiers.is_empty() {
-                                key.clone()
-                            } else {
-                                format!("{}+{key}", modifiers.join("+"))
-                            };
+                            let key_label = modifiers.iter().map(|m| m.name()).chain([key.as_str()]).collect::<Vec<_>>().join("+");
                             async_eval::eval_async_expr(wv, &script, move |res| {
                                 let val = match res {
                                     Ok(v) => v,
-                                    Err(e) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Err(format!("PressKey failed: {e}")));
-                                        }
-                                        return;
-                                    }
+                                    Err(e) => return ctx.answer(Err(format!("PressKey failed: {e}"))),
                                 };
                                 match dom_actions::parse_target(&val) {
                                     Ok(Some(t)) => finish_native_action(
                                         wk.clone(),
-                                        &NativeActionCtx {
-                                            gen0,
-                                            response: response_cb.clone(),
-                                            proxy: proxy_cb.clone(),
-                                        },
+                                        &ctx,
                                         ActionOutcome::new(target_id, format!("Pressed {key_label} on {}", t.desc)).on(t.desc),
                                         expect.clone(),
                                         |ptr| native_input::press_key(ptr, &key_info, &modifiers),
                                     ),
-                                    Ok(None) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Ok(ActionOutcome::new(target_id, format!("Pressed {key_label}"))));
-                                        }
-                                    }
-                                    Err(status) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Err(mcp::dom_status_error(&status, &sel_for_err)));
-                                        }
-                                    }
+                                    Ok(None) => ctx.answer(Ok(ActionOutcome::new(target_id, format!("Pressed {key_label}")))),
+                                    Err(status) => ctx.answer(Err(mcp::dom_status_error(&status, &sel_for_err))),
                                 }
                             });
-                            mcp_nav_watchdog_hard!(response, dom_actions::WATCHDOG_MS, tab_nav::hard_get(target_id),
+                            mcp_action_watchdog!(ctx_wd, dom_actions::WATCHDOG_MS,
                                 ActionOutcome::new(target_id, format!("Pressed {key}")).expecting(expect_wd),
                                 format!(
                                     "PressKey on '{sel_for_msg}' got no answer from the page within {}s and the tab \
@@ -8562,7 +8506,7 @@ fn main() {
                             // before resolving with 'timeout'. The watchdog only fires if
                             // the callback was discarded — give the script timeout_ms + 5s.
                             let wd_ms = timeout_ms.saturating_add(5000);
-                            let gen0 = tab_nav::get(target_id);
+                            let gen0 = tab_nav::hard_get(target_id);
                             let tabs_cb = workspace_manager.at(ws_idx).tabs.clone();
                             async_eval::eval_async_expr(wv, &script, move |res| {
                                 if let Some(tx) = response_cb.lock().unwrap().take() {
@@ -8571,7 +8515,7 @@ fn main() {
                                     // and the AI needs to see it, not a phantom navigation.
                                     let status = match res {
                                         Ok(val) => serde_json::from_str(&val).map_err(|e| e.to_string()),
-                                        Err(_) if tab_nav::get(target_id) != gen0 => Ok(WaitStatus::Navigated),
+                                        Err(_) if tab_nav::hard_get(target_id) != gen0 => Ok(WaitStatus::Navigated),
                                         Err(e) => Err(e),
                                     };
                                     let _ = tx.send(status
@@ -8599,33 +8543,39 @@ fn main() {
                         if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
                             // Returns: "true" | "stale" | "missing" | "detached" | "not-select" | "no-such-option"
                             let script = dom_actions::select_option_script(&selector, &value, expect.as_deref());
-                            let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                            let response_cb = response.clone();
+                            let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
+                            let ctx_wd = ctx.clone();
+                            let expect_wd = expect.clone();
                             let sel_for_err = selector.clone();
                             let sel_for_msg = sel_for_err.clone();
                             let val_for_err = value.clone();
-                            let hard0 = tab_nav::hard_get(target_id);
+                            let wk = wv.webview();
                             async_eval::eval_async_expr(wv, &script, move |res| {
                                 // The choice loaded another page: the watchdog reports where it led.
-                                if res.is_err() && tab_nav::hard_get(target_id) != hard0 {
+                                if res.is_err() && ctx.left_the_document() {
                                     return;
                                 }
-                                if let Some(tx) = response_cb.lock().unwrap().take() {
-                                    let result = res
-                                        .map_err(|e| format!("SelectOption failed: {e}"))
-                                        .and_then(|val| {
-                                            match val.trim().trim_matches('"') {
-                                                "not-select" => Err(format!("Element matched by '{sel_for_err}' is not a <select>")),
-                                                "no-such-option" => Err(format!("<select> '{sel_for_err}' has no option with the value or label '{val_for_err}'")),
-                                                _ => interpret_dom_result(&val, &sel_for_err),
-                                            }
-                                        })
-                                        .map(|effect| ActionOutcome::new(target_id, format!("Selected '{val_for_err}' in {sel_for_err}")).with_effect(&effect));
-                                    let _ = tx.send(result);
+                                let effect = res
+                                    .map_err(|e| format!("SelectOption failed: {e}"))
+                                    .and_then(|val| {
+                                        match val.trim().trim_matches('"') {
+                                            "not-select" => Err(format!("Element matched by '{sel_for_err}' is not a <select>")),
+                                            "no-such-option" => Err(format!("<select> '{sel_for_err}' has no option with the value or label '{val_for_err}'")),
+                                            _ => interpret_dom_result(&val, &sel_for_err),
+                                        }
+                                    });
+                                match effect {
+                                    Ok(effect) => ctx.report(
+                                        is_loading(&*wk),
+                                        ActionOutcome::new(target_id, format!("Selected '{val_for_err}' in {sel_for_err}"))
+                                            .expecting(expect.clone()),
+                                        Ok(effect),
+                                    ),
+                                    Err(status) => ctx.answer(Err(status)),
                                 }
                             });
-                            mcp_nav_watchdog_hard!(response, dom_actions::WATCHDOG_MS, hard0,
-                                ActionOutcome::new(target_id, format!("Selected '{value}' in {sel_for_msg}")).expecting(expect),
+                            mcp_action_watchdog!(ctx_wd, dom_actions::WATCHDOG_MS,
+                                ActionOutcome::new(target_id, format!("Selected '{value}' in {sel_for_msg}")).expecting(expect_wd),
                                 format!(
                                     "SelectOption on '{sel_for_msg}' got no answer from the page within {}s and the \
                                      tab did not navigate. Re-snapshot and retry.",
@@ -8640,63 +8590,40 @@ fn main() {
                         let _ = mcp_ensure_tab!(ws_idx, target_id);
                         if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&target_id) {
                             let script = dom_actions::dismiss_overlay_script();
-                            let response = std::sync::Arc::new(std::sync::Mutex::new(Some(response)));
-                            let response_cb = response.clone();
-                            let gen0 = tab_nav::get(target_id);
+                            let ctx = ActionCtx::new(target_id, wv, response, &proxy, deadline);
+                            let ctx_wd = ctx.clone();
                             let wk = wv.webview();
-                            let proxy_cb = proxy.clone();
                             let zoom = zoom_level;
                             async_eval::eval_async_expr(wv, &script, move |res| {
                                 let val = match res {
                                     Ok(v) => v,
-                                    Err(e) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Err(format!("DismissOverlay scan failed: {e}")));
-                                        }
-                                        return;
-                                    }
+                                    Err(e) => return ctx.answer(Err(format!("DismissOverlay scan failed: {e}"))),
                                 };
                                 match dom_actions::parse_dismiss(&val) {
                                     Ok(t) if t.x.is_some() && t.y.is_some() => finish_native_action(
                                         wk.clone(),
-                                        &NativeActionCtx {
-                                            gen0,
-                                            response: response_cb.clone(),
-                                            proxy: proxy_cb.clone(),
-                                        },
+                                        &ctx,
                                         ActionOutcome::new(target_id, format!("Dismissed overlay via {} control \"{}\"", t.kind, t.desc))
                                             .on(t.desc),
                                         None,
                                         |ptr| native_input::click(ptr, t.x.unwrap(), t.y.unwrap(), zoom),
                                     ),
-                                    Ok(t) if t.kind == "accept-only" => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Ok(ActionOutcome::new(target_id, "Clicked nothing")
-                                                .warn(format!(
-                                                    "Found an overlay but its only control is an accept/agree button (\"{}\"). \
-                                                     Not clicking it — granting consent is the user's call. browser_click it to accept, \
-                                                     or browser_snapshot to see other options.",
-                                                    t.desc
-                                                ))
-                                                .on(t.desc)));
-                                        }
-                                    }
-                                    Ok(_) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Ok(ActionOutcome::new(
-                                                target_id,
-                                                "No dismissible overlay detected (no cookie/consent/modal banner with a reject or close control)",
-                                            )));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Some(tx) = response_cb.lock().unwrap().take() {
-                                            let _ = tx.send(Err(e));
-                                        }
-                                    }
+                                    Ok(t) if t.kind == "accept-only" => ctx.answer(Ok(ActionOutcome::new(target_id, "Clicked nothing")
+                                        .warn(format!(
+                                            "Found an overlay but its only control is an accept/agree button (\"{}\"). \
+                                             Not clicking it — granting consent is the user's call. browser_click it to accept, \
+                                             or browser_snapshot to see other options.",
+                                            t.desc
+                                        ))
+                                        .on(t.desc))),
+                                    Ok(_) => ctx.answer(Ok(ActionOutcome::new(
+                                        target_id,
+                                        "No dismissible overlay detected (no cookie/consent/modal banner with a reject or close control)",
+                                    ))),
+                                    Err(e) => ctx.answer(Err(e)),
                                 }
                             });
-                            mcp_nav_watchdog_hard!(response, dom_actions::WATCHDOG_MS, tab_nav::hard_get(target_id),
+                            mcp_action_watchdog!(ctx_wd, dom_actions::WATCHDOG_MS,
                                 ActionOutcome::new(target_id, "Dismissed overlay"),
                                 format!(
                                     "browser_dismiss_overlay got no answer within {}s and the tab did not navigate.",
@@ -8817,11 +8744,11 @@ fn main() {
                                         // error instead of looping.
                                         let arc_wd = response.clone();
                                         let tx_for_retry = mcp_cmd_tx.clone();
-                                                let retry_ws = mcp_ws_id.clone();
+                                                let retry = origin.clone();
                                         std::thread::spawn(move || {
                                             std::thread::sleep(std::time::Duration::from_millis(3000));
                                             if let Some(tx) = arc_wd.lock().unwrap().take() {
-                                                let _ = tx_for_retry.send(retry_ws, mcp::McpCommand::Snapshot {
+                                                let _ = tx_for_retry.resend(retry, mcp::McpCommand::Snapshot {
                                                     tab_id: Some(target_id),
                                                     within: within.clone(),
                                                     diff,
@@ -9886,7 +9813,7 @@ fn main() {
                 }
                 if matches!(status, ssh_tunnel::Status::Connected) {
                     tunnel_retry.retain(|&tab_id, url| {
-                        if !error_page_tabs.contains(&tab_id) {
+                        if !error_page_tabs.contains_key(&tab_id) {
                             return false;
                         }
                         if site_proxy::rule_for(url).is_none_or(|rule| rule.id != id) {
@@ -10233,6 +10160,9 @@ fn main() {
                     active_wv_id
                 };
                 dialog_patch::opened_from(tab_id, source);
+                if let Some(source) = source {
+                    tab_nav::note_opened_tab(source, tab_id);
+                }
                 spawn_tab_webview!(tab_id, &url);
                 active_wv_id = tab_id;
                 pending_swap = Some((visible_id, tab_id));
@@ -10262,6 +10192,9 @@ fn main() {
                     tabs.open_background(url.clone(), isolated, quiet)
                 };
                 dialog_patch::opened_from(new_id, source);
+                if let Some(source) = source {
+                    tab_nav::note_opened_tab(source, new_id);
+                }
                 spawn_tab_webview_at!(ws_idx, new_id, &url);
                 tracing::debug!(new_id, ?source, "opened tab in background");
             }
@@ -11466,7 +11399,7 @@ fn main() {
 
             // ── Full-text history index ──────────────────────────────────
             Event::UserEvent(AppEvent::PageText(tab_id, text)) => {
-                if error_page_tabs.contains(&tab_id) || is_isolated_tab(&workspace_manager, tab_id) {
+                if error_page_tabs.contains_key(&tab_id) || is_isolated_tab(&workspace_manager, tab_id) {
                     return;
                 }
                 let (title, url) = tab_title_url(&workspace_manager, tab_id);
@@ -11522,7 +11455,7 @@ fn main() {
                         .map(|tab| tab.url.clone())
                 });
                 let is_internal = tab_url.as_deref() == Some("about:blank")
-                    || error_page_tabs.contains(&tab_id);
+                    || error_page_tabs.contains_key(&tab_id);
                 if !is_internal {
                     tracing::warn!(
                         tab_id,
@@ -13410,16 +13343,10 @@ fn main() {
             // ── Download started — show toast, keep the tab open ────────────
             Event::UserEvent(AppEvent::DownloadStarted(tab_id, filename)) => {
                 tracing::debug!(tab_id, %filename, "Download started");
-                // A navigate whose response became a download never reaches
-                // PageLoadFinished — answer it now, naming the file.
-                if let Some((_, response)) = mcp_nav_pending.remove(&tab_id) {
-                    let (url, title) = workspace_manager
-                        .index_of_tab(tab_id)
-                        .map(|i| tab_page(&workspace_manager.at(i).tabs, tab_id))
-                        .unwrap_or_default();
-                    let _ = response.send(Ok(ActionOutcome::new(tab_id, format!("Tab {tab_id}"))
-                        .landed(url, title, PageStatus::Ready)
-                        .with_download(Some(filename.clone()))));
+                // No page comes after a download: an MCP call waiting for one is
+                // answered in the next loop pass, naming the file.
+                for arrival in arrivals.get_mut(&tab_id).into_iter().flatten() {
+                    arrival.trip.ended(std::time::Instant::now());
                 }
                 *downloads.entry(tab_id).or_insert(0) += 1;
                 // A link that opens a new tab and turns out to be a file has no
@@ -13579,7 +13506,7 @@ fn main() {
                 tab_nav::bump(tab_id);
                 // The error page commits as about:blank (loadHTMLString); the tab
                 // keeps the URL that failed, set by the NavigationError handler.
-                if url == "about:blank" && error_page_tabs.contains(&tab_id) {
+                if url == "about:blank" && error_page_tabs.contains_key(&tab_id) {
                     return;
                 }
                 error_page_tabs.remove(&tab_id);
@@ -13721,33 +13648,12 @@ fn main() {
                 }
             }
 
-            Event::UserEvent(AppEvent::McpSettleNav(reply, outcome)) => {
-                let tab_id = outcome.tab_id;
-                let tabs = workspace_manager
-                    .index_of_tab(tab_id)
-                    .map(|i| workspace_manager.at(i).tabs.clone());
-                match (workspace_manager.webview_of_tab(tab_id), tabs) {
-                    (Some(wv), Some(tabs)) => {
-                        // A full navigation is still loading: answer on PageLoadFinished.
-                        let loading: bool = unsafe { objc2::msg_send![&*wv.webview(), isLoading] };
-                        if loading {
-                            mcp_settle_pending.entry(tab_id).or_default().push((
-                                std::time::Instant::now(),
-                                reply,
-                                *outcome,
-                            ));
-                        } else {
-                            settle_after_nav(wv, tabs, reply, *outcome);
-                        }
-                    }
-                    _ => {
-                        if let Some(tx) = reply.lock().unwrap().take() {
-                            let _ = tx.send(Ok(outcome
-                                .changed()
-                                .warn(format!("The page navigated, and tab {tab_id} no longer has a live page."))));
-                        }
-                    }
-                }
+            // Answered in the loop pass that follows, once the page is there.
+            Event::UserEvent(AppEvent::McpArrival(arrival)) => {
+                arrivals.entry(arrival.ctx.tab_id).or_default().push(*arrival);
+            }
+            Event::UserEvent(AppEvent::ListTasks { ws, done, response }) => {
+                let _ = response.send(list_tasks(&ws, done));
             }
             Event::UserEvent(AppEvent::PageLoadFinished(tab_id, url)) => {
                 tracing::debug!(tab_id, active_wv_id, ?pending_swap, "PageLoadFinished");
@@ -13761,7 +13667,7 @@ fn main() {
                     return;
                 }
                 waiting_calls.release(tab_id);
-                if !error_page_tabs.contains(&tab_id)
+                if !error_page_tabs.contains_key(&tab_id)
                     && workspace_manager.index_of_tab(tab_id).is_some_and(|i| {
                         workspace_manager.at(i).tabs.lock().unwrap().finish_terminal_link(tab_id, &url)
                     })
@@ -13770,7 +13676,7 @@ fn main() {
                 }
                 // Full-text history: ask the page for its visible text. Private
                 // tabs and error pages leave no trace.
-                if !error_page_tabs.contains(&tab_id) && !is_isolated_tab(&workspace_manager, tab_id) {
+                if !error_page_tabs.contains_key(&tab_id) && !is_isolated_tab(&workspace_manager, tab_id) {
                     if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
                         let _ = wv.evaluate_script(PAGE_TEXT_JS);
                     }
@@ -13782,26 +13688,10 @@ fn main() {
                     // Hide after CSS fade completes (width 0.2s + opacity 0.3s delay 0.1s = 600ms, +50ms buffer)
                     progress_hide_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(650));
                 }
-                // MCP navigate, and MCP actions that navigated this tab: the page
-                // finished loading, now wait until it has *actually* rendered (SPA
-                // frameworks render after load), see readiness_js.rs. Where the tab
-                // landed goes back to the caller: a redirect into a login wall is
-                // otherwise identical to a successful load.
-                let opened = mcp_nav_pending.remove(&tab_id).map(|(asked, response)| {
-                    (
-                        asked,
-                        Arc::new(Mutex::new(Some(response))),
-                        ActionOutcome::new(tab_id, format!("Tab {tab_id}")),
-                    )
-                });
-                let acted = mcp_settle_pending.remove(&tab_id).unwrap_or_default();
-                for (_, reply, outcome) in opened.into_iter().chain(acted) {
-                    if let (Some(wv), Some(i)) = (
-                        workspace_manager.webview_of_tab(tab_id),
-                        workspace_manager.index_of_tab(tab_id),
-                    ) {
-                        settle_after_nav(wv, workspace_manager.at(i).tabs.clone(), reply, outcome);
-                    }
+                // MCP calls that wait for this page are answered in the next loop
+                // pass: a page that sent the tab on took its answer down with it.
+                for arrival in arrivals.get_mut(&tab_id).into_iter().flatten() {
+                    arrival.trip.page_finished();
                 }
             }
 
@@ -13868,17 +13758,29 @@ fn main() {
                     }
                     return;
                 }
-                // Fail pending MCP navigate
-                if let Some((_, response)) = mcp_nav_pending.remove(&tab_id) {
-                    let _ = response.send(Err(format!("Navigation error: {error}")));
+                let mut unwanted = false;
+                for arrival in arrivals.remove(&tab_id).unwrap_or_default() {
+                    let address = sanitize::sanitize_url(&url);
+                    let why = load_failure(&error);
+                    let answer = match &arrival.navigate {
+                        // The action happened; the page it led to did not load.
+                        None => Ok(arrival.outcome.clone().not_loaded(address, &why)),
+                        Some(navigate) if navigate.page.is_none() && tab_id != active_wv_id => {
+                            unwanted = true;
+                            Err(format!("{address} did not load: {why} No tab was left open."))
+                        }
+                        Some(_) => Err(format!(
+                            "Tab {tab_id} could not load {address}: {why} The tab stays open: pass tab_id {tab_id} \
+                             to try another address."
+                        )),
+                    };
+                    arrival.ctx.answer(answer);
                 }
-                // The action happened; the page it led to did not load.
-                for (_, reply, outcome) in mcp_settle_pending.remove(&tab_id).unwrap_or_default() {
-                    if let Some(tx) = reply.lock().unwrap().take() {
-                        let _ = tx.send(Ok(outcome
-                            .landed(sanitize::sanitize_url(&url), String::new(), PageStatus::Failed)
-                            .warn(error.clone())));
-                    }
+                // The caller got no tab id to close it with.
+                if let Some(ws_idx) = workspace_manager.index_of_tab(tab_id).filter(|_| unwanted) {
+                    drop_tab!(ws_idx, tab_id, "Tab closed");
+                    refresh_overlay!();
+                    return;
                 }
                 // Hide progress bar immediately on error (only if active tab)
                 if tab_id == active_wv_id && progress_visible {
@@ -13896,7 +13798,7 @@ fn main() {
                 if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
                     let error_html = error_page_html::html(&url, &error);
                     if wv.load_html(&error_html).is_ok() {
-                        error_page_tabs.insert(tab_id);
+                        error_page_tabs.insert(tab_id, error.clone());
                         if let Some(i) = workspace_manager.index_of_tab(tab_id) {
                             workspace_manager.at(i).tabs.lock().unwrap().set_failed_url(tab_id, url.clone());
                         }
@@ -13918,14 +13820,8 @@ fn main() {
 
             // ── WebContent process terminated (OS killed XPC process) ────────
             Event::UserEvent(AppEvent::WebContentTerminated(tab_id)) => {
-                // Fail pending MCP navigate
-                if let Some((_, response)) = mcp_nav_pending.remove(&tab_id) {
-                    let _ = response.send(Err("WebContent process crashed".into()));
-                }
-                for (_, reply, _) in mcp_settle_pending.remove(&tab_id).unwrap_or_default() {
-                    if let Some(tx) = reply.lock().unwrap().take() {
-                        let _ = tx.send(Err("WebContent process crashed while loading the page this action opened".into()));
-                    }
+                for arrival in arrivals.remove(&tab_id).unwrap_or_default() {
+                    arrival.ctx.answer(Err("The page's process crashed while it was loading".into()));
                 }
                 // Prefer the deferred URL (mid-snapshot-restore) over TabManager
                 // since the latter may transiently hold "about:blank".
@@ -13966,9 +13862,9 @@ fn main() {
                     tracing::error!(tab_id, url = loggable_url, crashes,
                         "WebContent keeps crashing — showing error page instead of reloading");
                     if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
-                        let html = error_page_html::html(&url, "renderer-crash");
+                        let html = error_page_html::html(&url, RENDERER_CRASH);
                         if wv.load_html(&html).is_ok() {
-                            error_page_tabs.insert(tab_id);
+                            error_page_tabs.insert(tab_id, RENDERER_CRASH.to_string());
                         }
                     }
                 } else if let Some(wv) = workspace_manager.webview_of_tab(tab_id) {
@@ -16005,74 +15901,229 @@ fn tab_page(tabs: &Arc<Mutex<TabManager>>, tab_id: usize) -> (String, String) {
 
 type McpReply = Arc<Mutex<Option<Reply<ActionOutcome>>>>;
 
-/// Everything `finish_native_action` needs about the MCP action's tab: the
-/// nav-generation snapshot taken before delivery, where the reply goes, and the
-/// loop that answers a navigation once it settles.
-struct NativeActionCtx {
-	gen0: u64,
+/// `error_page_tabs` entry of a page whose process keeps crashing.
+const RENDERER_CRASH: &str = "renderer-crash";
+
+/// Why a page did not load, for an agent to read.
+fn load_failure(code: &str) -> String {
+	format!("{} ({code})", error_page_html::reason(code).0)
+}
+
+fn is_loading(view: &impl objc2::Message) -> bool {
+	unsafe { objc2::msg_send![view, isLoading] }
+}
+
+/// The address the view itself is at, empty before its first page.
+fn view_address(view: &impl objc2::Message) -> String {
+	let url: Option<objc2::rc::Retained<objc2_foundation::NSURL>> = unsafe { objc2::msg_send![view, URL] };
+	url.and_then(|url| url.absoluteString())
+		.map(|address| address.to_string())
+		.unwrap_or_default()
+}
+
+/// A link opened without a tab: macOS has it, and there is no tab to go on with.
+fn sent_to_app(url: &str) -> ActionOutcome {
+	ActionOutcome::new(
+		mcp::output::NO_TAB,
+		format!("macOS opened {url} in its app; no tab was opened"),
+	)
+	.in_other_app(String::new(), String::new())
+}
+
+/// The tasks in workspace `ws`'s notes file, open ones only unless `done`.
+fn list_tasks(ws: &str, done: bool) -> Result<Vec<mcp::output::Task>, String> {
+	let text = notes::load(ws).map_err(|e| format!("Could not read the notes: {e}"))?;
+	Ok(notes::tasks(&text)
+		.iter()
+		.filter(|t| done || !t.done)
+		.map(mcp::output::Task::from_note)
+		.collect())
+}
+
+/// An MCP call that acts in a tab: where its reply goes, and the tab as it was before, to
+/// tell what the action changed.
+#[derive(Debug, Clone)]
+struct ActionCtx {
+	tab_id: usize,
+	/// The tab's navigation counters (`tab_nav`).
+	soft0: u64,
+	hard0: u64,
+	loading0: bool,
+	outside0: tab_nav::Outside,
 	response: McpReply,
 	proxy: tao::event_loop::EventLoopProxy<AppEvent>,
+	/// When the caller has to have its answer.
+	deadline: std::time::Instant,
+	/// Only the watchdog knows how much was typed when another page loads, so it alone answers then.
+	typing: bool,
+}
+
+impl ActionCtx {
+	fn new(
+		tab_id: usize,
+		wv: &WebView,
+		response: Reply<ActionOutcome>,
+		proxy: &tao::event_loop::EventLoopProxy<AppEvent>,
+		deadline: std::time::Instant,
+	) -> Self {
+		Self {
+			tab_id,
+			soft0: tab_nav::get(tab_id),
+			hard0: tab_nav::hard_get(tab_id),
+			loading0: is_loading(&*wv.webview()),
+			outside0: tab_nav::outside(tab_id),
+			response: Arc::new(Mutex::new(Some(response))),
+			proxy: proxy.clone(),
+			deadline,
+			typing: false,
+		}
+	}
+
+	/// The tab went to another page or route.
+	fn moved(&self) -> bool {
+		tab_nav::get(self.tab_id) != self.soft0
+	}
+
+	/// The tab shows another document: scripts and probes of the old one are gone.
+	fn left_the_document(&self) -> bool {
+		tab_nav::hard_get(self.tab_id) != self.hard0
+	}
+
+	/// What the page has caused outside itself since.
+	fn caused(&self) -> tab_nav::Caused {
+		tab_nav::outside(self.tab_id).since(&self.outside0)
+	}
+
+	/// Not answered yet, and the caller still waits.
+	fn is_waited_for(&self) -> bool {
+		self.response.lock().unwrap().as_ref().is_some_and(|tx| !tx.is_closed())
+	}
+
+	/// The first answer counts.
+	fn answer(&self, answer: Result<ActionOutcome, String>) {
+		if let Some(tx) = self.response.lock().unwrap().take() {
+			let _ = tx.send(answer);
+		}
+	}
+
+	/// Answer with `outcome` and the page the tab is on its way to, once that has settled.
+	/// `from`: see `Trip::new`.
+	fn answer_on_arrival(&self, outcome: ActionOutcome, from: Option<u64>) {
+		let arrival = Arrival::new(self.clone(), outcome, from);
+		let _ = self.proxy.send_event(AppEvent::McpArrival(Box::new(arrival)));
+	}
+
+	/// Answer with what the effect probe saw the action change, or where the action leads. An
+	/// answer on the spot would show the frame between two pages: an article without its text.
+	fn report(&self, loading: bool, outcome: ActionOutcome, effect: Result<String, String>) {
+		if self.typing && self.left_the_document() {
+			return;
+		}
+		let expects = outcome.expect().is_some();
+		let caused = self.caused();
+		let load_started = loading && !self.loading0;
+		// A dropped probe means that a new document replaced the page.
+		let probe_lost = effect.is_err();
+		let outcome = match effect {
+			Ok(seen) => outcome.with_effect(&seen),
+			Err(_) if self.moved() || load_started || caused != Default::default() => outcome,
+			Err(e) => outcome.warn(format!(
+				"Delivered, but what changed is unknown: the effect probe failed: {e}"
+			)),
+		};
+		// A route in the same document with an `expect` is the probe's to judge (`url:#/x`).
+		if self.left_the_document() || (self.moved() && (!expects || probe_lost)) {
+			self.answer_on_arrival(outcome, None);
+		} else if load_started && outcome.unmet_expect().is_some() == expects {
+			// The server has not answered yet, so the page still looks as it did.
+			self.answer_on_arrival(outcome, Some(self.hard0));
+		} else {
+			self.answer(Ok(outcome.with_caused(caused)));
+		}
+	}
+}
+
+/// An MCP call that is answered on the page its tab is on its way to.
+#[derive(Debug)]
+struct Arrival {
+	ctx: ActionCtx,
+	outcome: ActionOutcome,
+	trip: Trip,
+	/// Set for browser_navigate.
+	navigate: Option<Navigate>,
+}
+
+impl Arrival {
+	fn new(ctx: ActionCtx, outcome: ActionOutcome, from: Option<u64>) -> Self {
+		let expect_time = outcome.unmet_expect().map_or(0, |_| dom_actions::ARRIVAL_EXPECT_MS);
+		let trip = Trip::new(from, std::time::Duration::from_millis(expect_time), ctx.deadline);
+		Self {
+			ctx,
+			outcome,
+			trip,
+			navigate: None,
+		}
+	}
+
+	fn of_navigate(ctx: ActionCtx, navigate: Navigate) -> Self {
+		let outcome = ActionOutcome::new(ctx.tab_id, format!("Tab {}", ctx.tab_id));
+		let from = Some(ctx.hard0);
+		Self {
+			navigate: Some(navigate),
+			..Self::new(ctx, outcome, from)
+		}
+	}
+}
+
+/// What browser_navigate falls back on when no page comes.
+#[derive(Debug)]
+struct Navigate {
+	/// The address it was sent to.
+	asked: String,
+	/// The view's own address before.
+	was_at: String,
+	/// Address and title of the page the tab had. `None`: the tab was opened for this call.
+	page: Option<(String, String)>,
+}
+
+impl Navigate {
+	/// The load ended without a new document. Whether that is the move asked for, to another
+	/// `#part` of the page, tells the view's address now.
+	fn stayed_in_document(&self, now_at: &str) -> bool {
+		let same = |a: &str, b: &str| match (browser::parse_web_url(a), browser::parse_web_url(b)) {
+			(Some(a), Some(b)) => a == b,
+			_ => a == b,
+		};
+		self.page.is_some() && (now_at != self.was_at || same(now_at, &self.asked))
+	}
 }
 
 /// Second half of a trusted pointer/key action: deliver the native event, then
-/// run the effect probe and answer `outcome` with what changed. An action that
-/// navigated is handed to the main loop (`AppEvent::McpSettleNav`) and answered
-/// once the destination has settled — answering on the spot gave the agent the
-/// frame between two routes: an article page with no article in it.
+/// run the effect probe and answer `outcome` with what changed.
 fn finish_native_action<T: objc2::Message + 'static>(
 	wk: objc2::rc::Retained<T>,
-	ctx: &NativeActionCtx,
+	ctx: &ActionCtx,
 	outcome: ActionOutcome,
 	expect: Option<String>,
 	deliver: impl FnOnce(*mut objc2::runtime::AnyObject),
 ) {
-	let tab_id = outcome.tab_id;
 	let outcome = outcome.expecting(expect.clone());
-	let gen0 = ctx.gen0;
-	let response = ctx.response.clone();
-	let proxy = ctx.proxy.clone();
+	let ctx = ctx.clone();
 	let ptr = objc2::rc::Retained::as_ptr(&wk) as *mut objc2::runtime::AnyObject;
-	let downloads_before = tab_nav::download_state(tab_id).0;
 	deliver(ptr);
 	// Keep the view retained until the probe answers; the pointer must not dangle
 	// if the tab is closed in between.
 	let keep = wk;
 	async_eval::eval_async_expr_ptr(ptr, &dom_actions::effect_script(expect.as_deref()), move |res| {
-		let _ = &keep;
-		let outcome = outcome.clone();
 		let effect = res.map(|val| serde_json::from_str::<String>(&val).unwrap_or(val));
-		// A same-document route with an `expect` stays the probe's to judge
-		// (it can check `url:#/x`); any other navigation is answered once
-		// the destination settles. A dropped probe callback means a full
-		// navigation tore the context down.
-		if tab_nav::get(tab_id) != gen0 && (expect.is_none() || effect.is_err()) {
-			// Typed text a same-document route threw away shows up only here.
-			let outcome = outcome.with_lost_text(effect.as_deref().unwrap_or_default());
-			let _ = proxy.send_event(AppEvent::McpSettleNav(response.clone(), Box::new(outcome)));
-			return;
-		}
-		let Some(tx) = response.lock().unwrap().take() else {
-			return;
-		};
-		let (downloads_after, filename) = tab_nav::download_state(tab_id);
-		let download = (downloads_after > downloads_before).then_some(filename);
-		let outcome = match effect {
-			Ok(effect) => outcome.with_effect(&effect),
-			// The probe goes down with a page that turned into a download.
-			Err(_) if download.is_some() => outcome,
-			Err(e) => outcome.warn(format!(
-				"Delivered, but what changed is unknown: the effect probe failed: {e}"
-			)),
-		};
-		let _ = tx.send(Ok(outcome.with_download(download)));
+		ctx.report(is_loading(&*keep), outcome.clone(), effect);
 	});
 }
 
 /// A `browser_type` being typed at a pace (`dom_actions::TypeMode::Paced`).
 struct PacedTyping<T> {
-	tab_id: usize,
 	wk: objc2::rc::Retained<T>,
-	ctx: NativeActionCtx,
+	ctx: ActionCtx,
 	/// Which run of the page's `__octoweb_typing` this is.
 	run: u64,
 	target: String,
@@ -16080,6 +16131,8 @@ struct PacedTyping<T> {
 	keys: Vec<char>,
 	/// When each key is due, in ms after `start`.
 	due: Vec<u64>,
+	/// How many keys are still to come, for the watchdog.
+	unsent: Arc<AtomicUsize>,
 	start: std::time::Instant,
 }
 
@@ -16088,15 +16141,16 @@ struct PacedTyping<T> {
 /// a field the user or the page moved to. Keys that fell behind (timers of a
 /// hidden page are throttled) go out together, which keeps the overall speed.
 fn type_paced<T: objc2::Message + 'static>(t: std::rc::Rc<PacedTyping<T>>, at: usize) {
-	// The watchdog answered already: the caller believes typing is over.
-	if t.ctx.response.lock().unwrap().is_none() {
+	// The watchdog answered already, or the agent was stopped.
+	if !t.ctx.is_waited_for() {
 		return;
 	}
+	t.unsent.store(t.keys.len() - at, Ordering::Relaxed);
 	let finish = |t: &PacedTyping<T>, outcome| {
 		finish_native_action(t.wk.clone(), &t.ctx, outcome, t.expect.clone(), |_| {});
 	};
 	let stopped = move |t: &PacedTyping<T>, why: &str| {
-		ActionOutcome::new(t.tab_id, format!("Typed into {}", t.target)).text_cut_short(format!(
+		ActionOutcome::new(t.ctx.tab_id, format!("Typed into {}", t.target)).text_cut_short(format!(
 			"Typed {at} of {} characters, then stopped: {why}",
 			t.keys.len()
 		))
@@ -16105,7 +16159,7 @@ fn type_paced<T: objc2::Message + 'static>(t: std::rc::Rc<PacedTyping<T>>, at: u
 		return finish(&t, stopped(&t, "the user paused agents"));
 	}
 	let Some(&due) = t.due.get(at) else {
-		return finish(&t, ActionOutcome::new(t.tab_id, format!("Typed into {}", t.target)));
+		return finish(&t, ActionOutcome::new(t.ctx.tab_id, format!("Typed into {}", t.target)));
 	};
 	let elapsed = |t: &PacedTyping<T>| t.start.elapsed().as_millis() as u64;
 	let script = dom_actions::typing_step_script(t.run, due.saturating_sub(elapsed(&t)));
@@ -16126,47 +16180,30 @@ fn type_paced<T: objc2::Message + 'static>(t: std::rc::Rc<PacedTyping<T>>, at: u
 			native_input::type_char(ptr, t.keys[next]);
 			next += 1;
 		}
+		t.unsent.store(t.keys.len() - next, Ordering::Relaxed);
 		type_paced(t.clone(), next);
 	});
 }
 
-/// Ceiling on answering a settled navigation, plus the time `expect` gets on
-/// the new page. The readiness probe stops itself at 8 s; this only fires when a
-/// further navigation dropped its callback.
-const SETTLE_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Answer an MCP action whose effect was a navigation, once the destination has
-/// settled (`readiness_js`): `outcome` with where the tab landed, the page title,
-/// how it settled and whether what the caller expected is there.
-fn settle_after_nav(wv: &WebView, tabs: Arc<Mutex<TabManager>>, reply: McpReply, outcome: ActionOutcome) {
-	let tab_id = outcome.tab_id;
-	let script = dom_actions::arrival_script(outcome.expect());
-	let watchdog = SETTLE_WATCHDOG
-		+ std::time::Duration::from_millis(outcome.expect().map_or(0, |_| dom_actions::ARRIVAL_EXPECT_MS));
-	let (reply_wd, tabs_wd, outcome_wd) = (reply.clone(), tabs.clone(), outcome.clone());
+/// Answer `arrival` when the page its tab is on now has settled (`readiness_js`): where the
+/// tab landed, the page's title, how it settled and whether what the caller expected is there.
+fn ask_when_settled(wv: &WebView, tabs: Arc<Mutex<TabManager>>, arrival: &Arrival) {
+	let (ctx, outcome) = (arrival.ctx.clone(), arrival.outcome.clone());
+	let expects = outcome.unmet_expect().is_some();
+	let script = dom_actions::arrival_script(outcome.unmet_expect());
 	async_eval::eval_async_expr(wv, &script, move |res| {
-		let Some(tx) = reply.lock().unwrap().take() else {
-			return;
-		};
-		// No answer: a further navigation tore the page down.
-		let page = res
-			.ok()
-			.and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
-			.unwrap_or_default();
+		// Another load tore the page down: the page that one leads to is asked next.
+		let Ok(page) = res else { return };
+		let page: serde_json::Value = serde_json::from_str(&page).unwrap_or_default();
 		let status = PageStatus::from_probe(page["readiness"].as_str());
-		tracing::debug!(tab_id, ?status, "MCP nav readiness");
+		tracing::debug!(tab_id = ctx.tab_id, ?status, "MCP nav readiness");
 		let title = page["title"].as_str().unwrap_or_default().to_string();
-		let _ = tx.send(Ok(outcome
-			.clone()
-			.landed(tab_url(&tabs, tab_id), title, status)
-			.expectation_met(page["met"].as_bool())));
-	});
-	std::thread::spawn(move || {
-		std::thread::sleep(watchdog);
-		if let Some(tx) = reply_wd.lock().unwrap().take() {
-			let (url, title) = tab_page(&tabs_wd, tab_id);
-			let _ = tx.send(Ok(outcome_wd.landed(url, title, PageStatus::Loading)));
-		}
+		let landed = outcome.clone().landed(tab_url(&tabs, ctx.tab_id), title, status);
+		ctx.answer(Ok(if expects {
+			landed.expectation_met(page["met"].as_bool())
+		} else {
+			landed
+		}));
 	});
 }
 

@@ -18,8 +18,18 @@ use wry::WebViewExtMacOS;
 
 /// JSON that Rust can parse. Text cut in the middle of an emoji keeps half a
 /// surrogate pair, which `JSON.stringify` writes as an escape serde refuses.
-/// Scripts run here call it too, for JSON they put inside a string.
-const TO_JSON_JS: &str = "const __octoweb_json = v => JSON.stringify(v, (k, x) => typeof x === 'string' && x.toWellFormed ? x.toWellFormed() : x);\n";
+/// Scripts run here call it too, for JSON they put inside a string. A declaration, so
+/// that it can follow the script, whose errors then keep their line and column.
+/// `this[k]` is the value before any `toJSON`: old libraries give arrays one that
+/// returns text.
+const TO_JSON_JS: &str = "function __octoweb_json(v) { return JSON.stringify(v, function (k, x) { var raw = this[k]; if (typeof raw !== 'object' || Array.isArray(raw)) x = raw; return typeof x === 'string' && x.toWellFormed ? x.toWellFormed() : x; }); }";
+
+/// The body of the async function that runs `expr`.
+fn function_body(expr: &str) -> String {
+	// Parenthesised on the same line as `await` — prevents ASI from
+	// turning `await\nnew Promise(...)` into `await;`.
+	format!("const __octoweb_v = await ({expr});\nreturn __octoweb_v === undefined ? undefined : __octoweb_json(__octoweb_v);\n{TO_JSON_JS}")
+}
 
 /// Evaluate `expr` (a JS *expression*; promises are awaited) in the tab's
 /// main frame. The callback receives the JSON-encoded result — same
@@ -38,9 +48,7 @@ pub fn eval_async_expr_ptr(wk: *mut AnyObject, expr: &str, callback: impl Fn(Res
 	// Serialised in the page: NSJSONSerialization throws an uncaught ObjC
 	// exception (app abort) on NaN/Infinity, where JSON.stringify writes null.
 	// undefined stays undefined so the callback still sees an empty result.
-	// Parenthesised on the same line as `await` — prevents ASI from
-	// turning `await\nnew Promise(...)` into `await;`.
-	let body = format!("{TO_JSON_JS}const __octoweb_v = await ({expr});\nreturn __octoweb_v === undefined ? undefined : __octoweb_json(__octoweb_v);");
+	let body = function_body(expr);
 
 	let handler = block2::RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
 		if !error.is_null() {
@@ -136,5 +144,39 @@ mod tests {
 		assert_eq!(value, "a\u{FFFD}");
 		let inner: serde_json::Value = serde_json::from_str(&inner).unwrap();
 		assert_eq!(inner["cut"], "a\u{FFFD}");
+	}
+
+	#[test]
+	fn a_page_to_json_does_not_change_what_is_read() {
+		let source = format!(
+			"Array.prototype.toJSON = function () {{ return '[array]'; }};
+			String.prototype.toJSON = function () {{ return '\"' + this + '\"'; }};
+			{}
+			process.stdout.write(__octoweb_json({{ list: ['a', new String('b')], when: new Date(0) }}));",
+			super::TO_JSON_JS
+		);
+		let Some(out) = crate::a2ui_js::run_node("to_json", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		let read: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+		assert_eq!(read["list"][0], "a");
+		assert_eq!(read["when"], "1970-01-01T00:00:00.000Z");
+	}
+
+	#[test]
+	fn a_script_starts_on_the_first_line_and_can_call_the_helper() {
+		let body = super::function_body("__octoweb_json([1])");
+		assert!(body.starts_with("const __octoweb_v = await (__octoweb_json([1]));\n"));
+		let source = format!(
+			"const run = Object.getPrototypeOf(async function () {{}}).constructor;
+			new run({})().then(function (out) {{ process.stdout.write(out); }});",
+			serde_json::to_string(&body).unwrap()
+		);
+		let Some(out) = crate::a2ui_js::run_node("function_body", &source, &[]) else {
+			return;
+		};
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		assert_eq!(String::from_utf8_lossy(&out.stdout), r#""[1]""#);
 	}
 }

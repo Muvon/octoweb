@@ -181,7 +181,7 @@ Claude Desktop / octomind / any MCP client
 
 | Tool | What it does |
 |------|--------------|
-| `browser_navigate` | Navigate to a URL — always in the background (new tab, or in-place via `tab_id`); never steals focus. Reports the URL it actually landed on and how settled the page is. `javascript:`/`data:`/`blob:`/`file:` are refused |
+| `browser_navigate` | Navigate to a URL — always in the background (new tab, or in-place via `tab_id`); never steals focus. Reports the URL it actually landed on and how settled the page is. A new tab whose page does not load is closed again. `javascript:`/`data:`/`blob:`/`file:` are refused |
 | `browser_go_back` | Go back in history |
 | `browser_go_forward` | Go forward in history |
 | `browser_reload` | Reload current page (`hard: true` bypasses the cache) |
@@ -199,16 +199,16 @@ Claude Desktop / octomind / any MCP client
 | `browser_fill_form` | Fill several fields — and optionally submit — in one call |
 | `browser_dismiss_overlay` | Dismiss cookie/consent overlays — prefers Reject/Decline, never auto-accepts |
 | `browser_hover` | Hover with full pointer + mouse event sequence |
-| `browser_scroll` | Scroll the window, or an element's scrollable container via `selector`. Returns the resulting position and whether it hit the bottom |
+| `browser_scroll` | Scroll the window, or an element's scrollable container via `selector`. Returns the resulting position and whether that is the end of what is loaded |
 | `browser_press_key` | Press a key; Enter on a form input submits like a real keypress |
 | `browser_select_option` | Select an option in a `<select>` by value or label |
-| `browser_screenshot` | Take a screenshot (`full_page: true` for entire page) |
+| `browser_screenshot` | Take a screenshot (`full_page: true` for entire page). Also replaces the clipboard, so it is not marked read-only |
 | `browser_control_animations` | Pause, seek to a reproducible frame, or resume CSS and Web Animations. |
 | `browser_start_video` / `browser_stop_video` | Record and collect a silent H.264 MP4 of one tab, including off-screen animations. [Limits, ownership and comparison](docs/video-capture.md) |
 | `browser_console_messages` | Recent console output + JS errors of the page |
 | `browser_network_requests` | Recent fetch/XHR activity with statuses and timings |
-| `browser_handle_dialog` | Arm auto-answers for upcoming `alert`/`confirm`/`prompt` dialogs |
-| `browser_upload_file` | Arm the next file chooser with local file paths |
+| `browser_handle_dialog` | Arm auto-answers for upcoming `alert`/`confirm`/`prompt` dialogs, for 60 seconds |
+| `browser_upload_file` | Arm the next file chooser with local file paths, for 60 seconds |
 | `browser_get_history` | Get browsing history entries |
 | `browser_get_later` | Pages saved for later and not yet opened |
 | `browser_search_history_content` | Full-text search over the text of visited pages — title, URL, visit time, matching snippet |
@@ -250,7 +250,7 @@ The tunnel is read-only: it exposes tabs, page text, history, saved links, mail,
 
 **Seeing and pausing agents.** While an agent works in a tab, the address bar shows a chip (`Agent in 2 tabs`) until two minutes after its last call, and those tabs carry an `Agent` pill in the command palette. Clicking the chip pauses every agent: each tool call is refused with a message telling the agent not to retry, until you click the chip again. The pause is not kept across a restart.
 
-**Safety.** The endpoint validates the `Origin` header, so a page you happen to be visiting cannot `fetch()` it and drive your logged-in browser; command-line clients, which send no `Origin`, are unaffected. Read tools carry `readOnlyHint` so a host can auto-approve them instead of prompting on every page read. Everything a page authored — `browser_get_page_content`, `browser_snapshot`, `browser_console_messages`, `browser_network_requests` — comes back inside an `<untrusted>` fence, because an agent that can click and type should know which bytes are the page's. Set `OCTOWEB_MCP_PORT` / `OCTOWEB_CONFIG_DIR` to run an isolated second instance (e.g. for the e2e suite: `python3 test_mcp.py --mcp-url http://127.0.0.1:3435/mcp`).
+**Safety.** The endpoint validates the `Origin` header, so a page you happen to be visiting cannot `fetch()` it and drive your logged-in browser; command-line clients, which send no `Origin`, are unaffected. Read tools carry `readOnlyHint` so a host can auto-approve them instead of prompting on every page read. The text answers of `browser_get_page_content`, `browser_snapshot`, `browser_console_messages` and `browser_network_requests` come back inside an `<untrusted>` fence, because an agent that can click and type should know which bytes are the page's. In the typed data (`structuredContent`) only long text is fenced: page text, mail bodies, event and task notes. Element names, console messages and response bodies are plain there, so scripts can compare and parse them; treat them as page data all the same. Set `OCTOWEB_MCP_PORT` / `OCTOWEB_CONFIG_DIR` to run an isolated second instance (e.g. for the e2e suite: `python3 test_mcp.py --mcp-url http://127.0.0.1:3435/mcp`).
 
 ### Using octomind as the MCP client
 
