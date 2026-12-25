@@ -17,7 +17,8 @@
 //!   window.__notesFocus()                      — take the caret
 //!   window.__notesFullscreen(on)               — the column fills the window, or docks
 //!   window.__notesView(view, focus)            — `notes` or `tasks`; focus a task line
-//!   window.__notesAppend(date, entry, reveal)  — add under the day's heading, and save
+//!   window.__notesAppend(ws, date, entry, reveal) — add under the day's heading, and save;
+//!                                                false when it does not show that workspace
 //!   window.__notesDue(id, iso)                 — the date a `due` request's words name
 //!   window.__notesDay()                        — the day changed: regroup the tasks
 //!   window.__paneDue(n)                        — tasks due or overdue, on the Notes tab
@@ -1017,10 +1018,11 @@ pub fn html(keybindings_json: &str) -> String {
   // Rust's appends while the panel shows the notes (a capture, mail's To
   // notes, an agent's task) go into the buffer, which may hold unsaved
   // typing, rather than into the file under it.
-  window.__notesAppend = function(date, entry, reveal) {
-    if (ws === null) return;
+  window.__notesAppend = function(wsId, date, entry, reveal) {
+    if (ws !== wsId) return false;
     appendLine(date, entry, reveal);
     if (reveal && area === 'notes') scroll.scrollTop = scroll.scrollHeight;
+    return true;
   };
 
   function flashAdd() {

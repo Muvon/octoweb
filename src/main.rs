@@ -231,6 +231,12 @@ enum AppEvent {
 		ws: String,
 		entry: String,
 	},
+	/// An entry the notes page could not take, being on its way to this workspace's notes.
+	AppendNote {
+		ws: String,
+		entry: String,
+		reveal: bool,
+	},
 	/// AI-4: put the tasks found in a meeting's notes under its heading.
 	AddMeetingTasks {
 		ws: String,
@@ -4757,7 +4763,8 @@ fn main() {
 
 	/// Add `$entry` under today's heading in workspace `$ws`'s notes. While the
 	/// panel shows them it holds the newest text, perhaps unsaved, so it adds
-	/// the entry and saves; otherwise the file takes it. `Err` is why not.
+	/// the entry and saves; otherwise the file takes it, also when the page turns out
+	/// not to show them yet. `Err` is why not.
 	macro_rules! append_notes {
 		($ws:expr, $entry:expr, $reveal:expr) => {{
 			let ws: &str = $ws;
@@ -4765,12 +4772,23 @@ fn main() {
 			let current = notes::load(ws).map_err(|e| e.to_string());
 			match current {
 				Ok(_) if notes_visible && workspace_manager.active().id == ws => {
-					let _ = notes_wv.evaluate_script(&format!(
-						"window.__notesAppend && window.__notesAppend({}, {}, {})",
+					let script = format!(
+						"!!window.__notesAppend && window.__notesAppend({}, {}, {}, {})",
+						serde_json::to_string(ws).unwrap(),
 						serde_json::to_string(&notes::today()).unwrap(),
 						serde_json::to_string(entry).unwrap(),
 						$reveal
-					));
+					);
+					let (p, ws, entry, reveal) = (proxy.clone(), ws.to_string(), entry.to_string(), $reveal);
+					let _ = notes_wv.evaluate_script_with_callback(&script, move |added| {
+						if added != "true" {
+							let _ = p.send_event(AppEvent::AppendNote {
+								ws: ws.clone(),
+								entry: entry.clone(),
+								reveal,
+							});
+						}
+					});
 					Ok(())
 				}
 				Ok(text) => match notes::save(ws, &notes::append(&text, &notes::today(), entry)) {
@@ -13406,6 +13424,16 @@ fn main() {
                             Err(e) => toast!(format!("Could not update notes: {e}"), "\u{26A0}\u{FE0F}", "Notes"),
                         }
                     }
+                }
+            }
+
+            Event::UserEvent(AppEvent::AppendNote { ws, entry, reveal }) => {
+                let saved = notes::load(&ws).and_then(|text| notes::save(&ws, &notes::append(&text, &notes::today(), &entry)));
+                match saved {
+                    Ok(()) => {
+                        notes_written!(ws.as_str(), reveal);
+                    }
+                    Err(e) => toast!(format!("Could not update notes: {e}"), "\u{26A0}\u{FE0F}", "Notes"),
                 }
             }
 

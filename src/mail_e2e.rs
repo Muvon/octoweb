@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 use crate::config::{MailAccount, MailAlias, MailProvider, SmtpSecurity};
-use crate::mail::{Account, Command, Draft, DraftFile, Event, Item, Mail, PageRequest, Verb};
+use crate::mail::{Account, Command, Draft, DraftFile, Event, Item, Mail, McpRequest, PageRequest, Verb};
+use crate::mcp::output::{InboxSection, Json};
 
 const IMAP: (&str, u16) = ("127.0.0.1", 3143);
 const SMTP_PORT: u16 = 3025;
@@ -248,6 +249,17 @@ impl Harness {
 		self.page_reply("inbox")["view"].clone()
 	}
 
+	/// What an agent's mail tool gets for `req`.
+	fn agent<T>(&self, req: impl FnOnce(crate::mcp::Reply<Json<T>>) -> McpRequest) -> Result<T, String> {
+		let (response, answer) = tokio::sync::oneshot::channel();
+		self.mail.send(Command::Mcp {
+			ws: "ws".into(),
+			accounts: vec![self.key.clone()],
+			req: req(response),
+		});
+		answer.blocking_recv().expect("an answer").map(|json| json.data)
+	}
+
 	fn act(&self, verb: Verb, thread: &str, until: Option<i64>) {
 		self.page(PageRequest::Act {
 			verb,
@@ -276,6 +288,92 @@ fn now() -> i64 {
 		.as_secs() as i64
 }
 
+/// The mail tools of an agent, on a mailbox that holds conversation `thread` from Anna.
+fn agent_tools(h: &Harness, thread: &str) {
+	let item = || Item {
+		account: h.key.clone(),
+		thread: thread.into(),
+	};
+	let search = |query: &str| {
+		let query = query.to_string();
+		h.agent(|response| McpRequest::Search { query, response }).unwrap()
+	};
+	let inbox = || h.agent(|response| McpRequest::ListInbox { response }).unwrap();
+	let listed = inbox().conversations;
+	assert_eq!(
+		(listed[0].thread.as_str(), listed[0].section),
+		(thread, Some(InboxSection::Important))
+	);
+	assert_eq!(listed[0].summary, None);
+	let found = search("news");
+	assert_eq!((found.conversations.len(), found.more), (1, false));
+	assert_eq!(found.conversations[0].section, Some(InboxSection::Important));
+	assert!(search("no-such-word").conversations.is_empty());
+
+	// The body comes from the server when it is not here yet.
+	let read = h
+		.agent(|response| McpRequest::ReadThread {
+			account: h.key.clone(),
+			thread: thread.into(),
+			response,
+		})
+		.unwrap();
+	assert_eq!(read.messages.len(), 1);
+	assert!(
+		read.messages[0].text.contains("from before octoweb"),
+		"{:?}",
+		read.messages
+	);
+	assert!(!read.messages[0].not_loaded);
+	let nobody = h.agent(|response| McpRequest::ReadThread {
+		account: h.key.clone(),
+		thread: "none".into(),
+		response,
+	});
+	assert_eq!(nobody.unwrap_err(), "No such conversation.");
+
+	let summaries = vec![(item(), "Anna says hello".to_string())];
+	assert_eq!(
+		h.agent(|response| McpRequest::SetSummaries { summaries, response })
+			.unwrap()
+			.saved,
+		1
+	);
+	assert_eq!(inbox().conversations[0].summary.as_deref(), Some("Anna says hello"));
+
+	let shown = h.agent(|response| McpRequest::Show {
+		items: vec![item()],
+		title: "News".into(),
+		response,
+	});
+	assert_eq!(shown.unwrap().shown, 1);
+	let tasks = vec!["Answer Anna".to_string()];
+	let added = h.agent(|response| McpRequest::AddTasks {
+		item: item(),
+		tasks,
+		response,
+	});
+	assert_eq!(added.unwrap().added, 1);
+
+	let sent = server("anna@local.test", "INBOX").len();
+	let draft = Draft {
+		account: h.key.clone(),
+		thread: Some(thread.into()),
+		mode: "all".into(),
+		body: "Thanks".into(),
+		..Default::default()
+	};
+	let draft = h
+		.agent(|response| McpRequest::CreateDraft {
+			draft: Box::new(draft),
+			response,
+		})
+		.unwrap();
+	assert_eq!(draft.subject, "Re: Old news");
+	assert!(draft.to.contains("anna@local.test"), "{draft:?}");
+	assert_eq!(server("anna@local.test", "INBOX").len(), sent, "a draft is not sent");
+}
+
 #[test]
 #[ignore = "needs the GreenMail container; see the module docs"]
 fn mail_e2e() {
@@ -297,6 +395,7 @@ fn mail_e2e() {
 		view["important"][0]["thread"], first,
 		"first sync brings in existing mail without notifying"
 	);
+	agent_tools(&h, &first);
 
 	// New mail arrives through IDLE and notifies (SYN-1, NTF-1).
 	let lunch = deliver(

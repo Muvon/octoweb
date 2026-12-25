@@ -2232,7 +2232,7 @@ pub fn free_time(
 		span,
 		day.0,
 		day.1,
-		minutes.unwrap_or(30).clamp(5, 480) * 60,
+		minutes.unwrap_or(30).max(5).saturating_mul(60),
 	);
 	let filled = keep_first_days(&mut slots, days);
 	let zone = t::local_zone();
@@ -2920,7 +2920,21 @@ DTSTART:20261023T080000Z\r\nDTEND:20261023T090000Z\r\nORGANIZER;CN=Anna:mailto:a
 		let at = |hour: u32| output::time(t::local_ts(monday, hour * 60));
 		let slots: Vec<(String, String)> = free.data.slots.into_iter().map(|s| (s.start, s.end)).collect();
 		assert_eq!(slots, [(at(9), at(10)), (at(11), at(17))]);
-		assert_eq!((free.data.from, free.data.to), (from.clone(), from));
+		assert_eq!((free.data.from, free.data.to), (from.clone(), from.clone()));
+		// The afternoon is 6 hours long; the next day is free for all its 8.
+		for (minutes, count) in [(0, 2), (61, 1), (360, 1), (361, 1), (480, 1), (481, 0), (i64::MAX, 0)] {
+			let free = free_time(
+				&store,
+				&["a".into()],
+				&[],
+				(540, 1020),
+				Some(&from),
+				Some(1),
+				Some(minutes),
+				Vec::new(),
+			);
+			assert_eq!(free.unwrap().data.slots.len(), count, "{minutes} minutes");
+		}
 	}
 
 	#[test]

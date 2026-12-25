@@ -3424,6 +3424,38 @@ mod tests {
 			.unwrap();
 	}
 
+	/// Pausing while a form is being filled leaves the rest of it alone, and never submits.
+	#[tokio::test]
+	async fn pausing_agents_stops_a_form_half_way() {
+		use std::sync::atomic::Ordering;
+		const TAB: usize = 987_003;
+		let (tx, mut calls) = mpsc::unbounded_channel();
+		let command_tx = CommandSender {
+			tx,
+			wake: Arc::new(|| {}),
+		};
+		let server = McpServer::new(Arc::default(), command_tx, false);
+		let field = |name: &str| serde_json::json!({ "selector": name, "value": "text" });
+		let request: FillFormRequest = serde_json::from_value(serde_json::json!({
+			"tab_id": TAB, "fields": [field("#a"), field("#b")], "submit": "#go",
+		}))
+		.unwrap();
+		let filling = tokio::spawn(async move { server.browser_fill_form(Parameters(request)).await });
+		let McpCommand::Type { response, .. } = calls.recv().await.unwrap().command else {
+			panic!("the first field is typed first");
+		};
+		AGENTS_PAUSED.store(true, Ordering::Relaxed);
+		let mut typed = ActionOutcome::new(TAB, "Typed");
+		typed.text_kept = Some(true);
+		assert!(response.send(Ok(typed)).is_ok());
+		let form = filling.await.unwrap().map(|form| form.data);
+		AGENTS_PAUSED.store(false, Ordering::Relaxed);
+		let form = form.unwrap();
+		assert_eq!((form.filled, form.submitted), (1, false));
+		assert_eq!(form.fields[1].problem.as_deref(), Some(PAUSED_MESSAGE));
+		assert!(calls.recv().await.is_none(), "nothing more reached the browser");
+	}
+
 	#[tokio::test]
 	async fn a_call_without_a_caller_is_known_as_such() {
 		let (tx, mut calls) = mpsc::unbounded_channel();
