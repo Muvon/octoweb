@@ -8339,6 +8339,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     opening: 'Waiting for sign-in…',
     finishing: 'Finishing sign-in…',
     skipping: 'Skipping sign-in…',
+    retry: 'Sign-in did not finish. You can try again.',
     connected: 'Connected. The assistant can continue.',
     failed: 'Sign-in failed.',
     cancelled: 'Sign-in skipped or cancelled.',
@@ -8352,7 +8353,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   function setOAuthCardStatus(card, status) {
     card.status = status;
     const waiting = status === 'opening';
-    const actionable = status === 'pending' || waiting;
+    const actionable = status === 'pending' || status === 'retry' || waiting;
     const working = status === 'launching' || status === 'skipping';
     const text = oauthStatusText[status];
     if (card.note.textContent !== text) card.note.textContent = text;
@@ -8395,7 +8396,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const card = {node, note, actions, open, skip};
     const act = signIn => {
       if (s !== active || s.oauthCards.get(request.id) !== card
-          || !['pending', 'opening'].includes(card.status)) return;
+          || !['pending', 'opening', 'retry'].includes(card.status)) return;
       setOAuthCardStatus(card, signIn ? 'launching' : 'skipping');
       window.ipc.postMessage(JSON.stringify({type: 'oauth_action', sid: s.sid, id: request.id, open: signIn}));
     };
@@ -8436,7 +8437,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         }, OAUTH_OUTCOME_MS);
       }
     }
-    const waiting = requests.some(r => ['pending', 'launching', 'opening', 'skipping'].includes(r.status));
+    const waiting = requests.some(r => ['pending', 'launching', 'opening', 'skipping', 'retry'].includes(r.status));
     s.tab.toggleAttribute('data-oauth', waiting);
     if (waiting) s.tab.setAttribute('aria-description', 'Sign-in requested');
     else s.tab.removeAttribute('aria-description');

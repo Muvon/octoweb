@@ -24,6 +24,7 @@ const PENDING_TTL: Duration = Duration::from_secs(300);
 // Octomind's five-minute timer only covers the callback, not token exchange.
 const RESULT_WAIT: Duration = Duration::from_secs(60);
 const RESULT_TTL: Duration = Duration::from_secs(60);
+const DECLINED: &str = "access_denied";
 
 static BROKER: LazyLock<io::Result<Broker>> = LazyLock::new(Broker::start);
 
@@ -37,6 +38,8 @@ struct Flow {
 	server: String,
 	host: String,
 	via: Option<String>,
+	/// Address of the MCP server, kept when octomind can start this sign-in again.
+	resource: Option<String>,
 	state: String,
 	phase: Phase,
 	expires: Instant,
@@ -46,6 +49,10 @@ enum Phase {
 	Pending(String),
 	Opening(String),
 	Answered(Answer),
+	/// Ended without a sign-in and without a skip: waits for the user, however long.
+	Retry,
+	/// The user asked again; octomind has not sent the new link yet.
+	Starting,
 	LocalExpired,
 	Finished(&'static str),
 }
@@ -57,19 +64,27 @@ enum Answer {
 
 impl Flow {
 	fn event(&self, id: &str) -> AgentEvent {
+		self.event_as(
+			id,
+			match self.phase {
+				Phase::Pending(_) => "pending",
+				Phase::Opening(_) => "opening",
+				Phase::Answered(_) => "finishing",
+				Phase::Retry => "retry",
+				Phase::Starting => "launching",
+				Phase::LocalExpired => "local_expired",
+				Phase::Finished(status) => status,
+			},
+		)
+	}
+
+	fn event_as(&self, id: &str, status: &str) -> AgentEvent {
 		AgentEvent::OAuth {
 			id: id.into(),
 			server: self.server.clone(),
 			host: self.host.clone(),
 			via: self.via.clone(),
-			status: match self.phase {
-				Phase::Pending(_) => "pending",
-				Phase::Opening(_) => "opening",
-				Phase::Answered(_) => "finishing",
-				Phase::LocalExpired => "local_expired",
-				Phase::Finished(status) => status,
-			}
-			.into(),
+			status: status.into(),
 		}
 	}
 
@@ -81,7 +96,7 @@ impl Flow {
 
 	/// Expire an active flow or tell the broker its terminal metadata can be dropped.
 	fn retain(&mut self, now: Instant) -> bool {
-		if self.expires > now {
+		if self.expires > now || matches!(self.phase, Phase::Retry) {
 			return true;
 		}
 		if matches!(self.phase, Phase::LocalExpired | Phase::Finished(_)) {
@@ -92,7 +107,9 @@ impl Flow {
 	}
 
 	fn complete(&mut self, phase: Phase, now: Instant) {
-		self.phase = phase;
+		let declined = matches!(&self.phase, Phase::Answered(Answer::Error(error)) if error == DECLINED);
+		let retry = self.resource.is_some() && !declined && !matches!(phase, Phase::Finished("connected"));
+		self.phase = if retry { Phase::Retry } else { phase };
 		self.state = String::new();
 		self.expires = now + RESULT_TTL;
 	}
@@ -165,13 +182,21 @@ pub(super) struct Client {
 	broker: &'static Broker,
 	session: String,
 	seen: HashMap<String, Delivery>,
+	/// The server takes `oauth_start`: a sign-in the user asks for, with no turn running.
+	pub(super) can_start: bool,
 }
 
 #[derive(PartialEq)]
 enum Delivery {
 	AwaitingReplay,
-	Waiting { finishing_shown: bool },
+	Waiting {
+		finishing_shown: bool,
+	},
 	Sent,
+	/// The card offers to sign in again.
+	Stopped,
+	/// `oauth_start` went out on this connection.
+	Starting,
 	Finished,
 }
 
@@ -184,6 +209,7 @@ impl Client {
 			broker,
 			session: session.into(),
 			seen: HashMap::new(),
+			can_start: false,
 		})
 	}
 
@@ -199,7 +225,8 @@ impl Client {
 			.get(&self.session)
 			.is_some_and(|flows| {
 				flows.values().any(|flow| {
-					flow.expires > Instant::now() && !matches!(flow.phase, Phase::LocalExpired | Phase::Finished(_))
+					flow.expires > Instant::now()
+						&& !matches!(flow.phase, Phase::Retry | Phase::LocalExpired | Phase::Finished(_))
 				})
 			})
 	}
@@ -220,7 +247,7 @@ impl Client {
 			return;
 		}
 		if frame["type"] == "error" {
-			if self.seen.get(id) == Some(&Delivery::Sent) {
+			if matches!(self.seen.get(id), Some(Delivery::Sent | Delivery::Starting)) {
 				self.finish(id, "failed", events);
 			}
 			return;
@@ -245,11 +272,10 @@ impl Client {
 	}
 
 	fn request(&mut self, id: &str, frame: &Value, events: &Events) {
-		if self
-			.seen
-			.get(id)
-			.is_some_and(|delivery| *delivery != Delivery::AwaitingReplay)
-		{
+		if !matches!(
+			self.seen.get(id),
+			None | Some(Delivery::AwaitingReplay | Delivery::Stopped | Delivery::Starting)
+		) {
 			return;
 		}
 		let Some(server) = frame["server"].as_str() else { return };
@@ -266,20 +292,39 @@ impl Client {
 		if duplicate_state {
 			return;
 		}
-		let flow = sessions
-			.entry(self.session.clone())
-			.or_default()
-			.entry(id.into())
-			.or_insert_with(|| Flow {
-				server: server.into(),
-				host,
-				via: frame["via"].as_str().map(str::to_owned),
-				state: state.clone(),
-				phase: Phase::Pending(raw.into()),
-				expires: Instant::now() + PENDING_TTL,
+		let flows = sessions.entry(self.session.clone()).or_default();
+		let mut wanted = matches!(flows.get(id), Some(flow) if matches!(flow.phase, Phase::Starting));
+		if !flows.contains_key(id) {
+			// One card per server: this request takes over from one that waits to be started again.
+			flows.retain(|other_id, flow| {
+				let replaced = flow.server == server && matches!(flow.phase, Phase::Retry | Phase::Starting);
+				if replaced {
+					wanted |= matches!(flow.phase, Phase::Starting);
+					events.send(flow.event_as(other_id, "replaced"));
+				}
+				!replaced
 			});
-		if flow.state != state {
+		}
+		let expires = Instant::now() + PENDING_TTL;
+		let flow = flows.entry(id.into()).or_insert_with(|| Flow {
+			server: server.into(),
+			host: host.clone(),
+			via: frame["via"].as_str().map(str::to_owned),
+			resource: frame["resource"].as_str().filter(|_| self.can_start).map(str::to_owned),
+			state: state.clone(),
+			phase: Phase::Pending(raw.into()),
+			expires,
+		});
+		if matches!(flow.phase, Phase::Retry | Phase::Starting) {
+			flow.host = host;
+			flow.state = state;
+			flow.phase = Phase::Pending(raw.into());
+			flow.expires = expires;
+		} else if flow.state != state {
 			return;
+		}
+		if wanted {
+			flow.phase = Phase::Opening(raw.into());
 		}
 		let event = (!matches!(flow.phase, Phase::Answered(_))).then(|| flow.event(id));
 		drop(sessions);
@@ -287,6 +332,13 @@ impl Client {
 		self.seen.insert(id.into(), Delivery::Waiting { finishing_shown });
 		if let Some(event) = event {
 			events.send(event);
+		}
+		// The user already pressed Sign in for this link.
+		if wanted {
+			events.send(AgentEvent::OAuthOpen {
+				id: id.into(),
+				url: raw.into(),
+			});
 		}
 	}
 
@@ -300,24 +352,46 @@ impl Client {
 				{
 					return None;
 				}
+				let waited = matches!(flow.phase, Phase::Retry);
 				flow.complete(Phase::Finished(status), now);
-				Some(flow.event(id))
+				let waits = matches!(flow.phase, Phase::Retry);
+				(!waited || !waits).then(|| (flow.event(id), waits))
 			})
 			.flatten();
-		if let Some(event) = event {
-			self.seen.insert(id.into(), Delivery::Finished);
+		if let Some((event, waits)) = event {
+			let delivery = if waits { Delivery::Stopped } else { Delivery::Finished };
+			self.seen.insert(id.into(), delivery);
 			events.send(event);
+			if status == "connected" {
+				self.clear_waiting(id);
+			}
+		}
+	}
+
+	/// The sign-in is stored for the server, so it also answers every other chat
+	/// that waits for the same one. Their own connections report it.
+	fn clear_waiting(&self, id: &str) {
+		let mut sessions = self.broker.sessions.lock().expect("OAuth sessions lock");
+		let Some(flow) = sessions.get(&self.session).and_then(|flows| flows.get(id)) else {
+			return;
+		};
+		let (server, resource) = (flow.server.clone(), flow.resource.clone());
+		let now = Instant::now();
+		for flow in sessions.values_mut().flat_map(|flows| flows.values_mut()) {
+			if matches!(flow.phase, Phase::Retry) && flow.server == server && flow.resource == resource {
+				flow.complete(Phase::Finished("connected"), now);
+			}
 		}
 	}
 
 	fn begin_action(&self, id: &str, open: bool) -> Option<(AgentEvent, Option<String>)> {
-		if !matches!(self.seen.get(id), Some(Delivery::Waiting { .. })) {
+		if !matches!(self.seen.get(id), Some(Delivery::Waiting { .. } | Delivery::Stopped)) {
 			return None;
 		}
 		self.broker
 			.update(&self.session, id, |flow| {
 				let now = Instant::now();
-				if flow.expires <= now {
+				if flow.expires <= now && !matches!(flow.phase, Phase::Retry) {
 					return None;
 				}
 				let url = match (&mut flow.phase, open) {
@@ -329,7 +403,17 @@ impl Client {
 					// Reopen hands out the same URL: the callback accepts its state once.
 					(Phase::Opening(url), true) => Some(url.clone()),
 					(Phase::Pending(_) | Phase::Opening(_), false) => {
-						flow.answer(Answer::Error("access_denied".into()), now);
+						flow.answer(Answer::Error(DECLINED.into()), now);
+						None
+					}
+					(Phase::Retry, true) => {
+						flow.phase = Phase::Starting;
+						flow.expires = now + RESULT_WAIT;
+						None
+					}
+					(Phase::Retry, false) => {
+						flow.resource = None;
+						flow.complete(Phase::Finished("cancelled"), now);
 						None
 					}
 					_ => return None,
@@ -369,6 +453,22 @@ impl Client {
 				(Phase::LocalExpired, delivery) if delivery != Some(&Delivery::Finished) => {
 					updates.push(flow.event(id));
 					self.seen.insert(id.clone(), Delivery::Finished);
+				}
+				(Phase::Retry, delivery) if delivery != Some(&Delivery::Stopped) => {
+					updates.push(flow.event(id));
+					self.seen.insert(id.clone(), Delivery::Stopped);
+				}
+				(Phase::Finished(_), Some(Delivery::Stopped)) => {
+					updates.push(flow.event(id));
+					self.seen.insert(id.clone(), Delivery::Finished);
+				}
+				(Phase::Starting, delivery) if delivery != Some(&Delivery::Starting) => {
+					updates.push(flow.event(id));
+					responses.push(json!({
+						"type": "oauth_start", "session_id": self.session, "id": id,
+						"server": flow.server, "resource": flow.resource,
+					}));
+					self.seen.insert(id.clone(), Delivery::Starting);
 				}
 				(Phase::Answered(_), None) => {
 					// A consumed response has no request to replay on rebind. Show
@@ -584,6 +684,116 @@ pub(super) mod tests {
 		rebound.on_frame(&result, &events);
 		assert!(rx.try_recv().is_err());
 		rebound.close();
+	}
+
+	#[test]
+	fn oauth_unfinished_sign_in_waits_and_starts_again_on_request() {
+		let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+		let events = Events {
+			tx,
+			wake: std::sync::Arc::new(|| {}),
+		};
+		let request = |client: &Client, id: &str, state: &str| {
+			json!({
+				"type": "oauth_request", "session_id": client.session, "id": id, "server": "again",
+				"resource": "https://again.example/mcp",
+				"url": format!("https://auth.example/auth?state={state}&redirect_uri={}", client.redirect()),
+			})
+		};
+		let result = |client: &Client, id: &str, status: &str| json!({"type": "oauth_result", "session_id": client.session, "id": id, "server": "again", "status": status});
+		let mut expect = |expected: &str| {
+			let AgentEvent::OAuth { status, .. } = rx.try_recv().unwrap() else {
+				panic!("expected {expected}");
+			};
+			assert_eq!(status, expected);
+			// The event after a wanted request opens its page.
+			if status == "opening" {
+				assert!(matches!(rx.try_recv().unwrap(), AgentEvent::OAuthOpen { url, .. } if url.contains("state=")));
+			}
+			assert!(rx.try_recv().is_err());
+		};
+		let mut a = Client::new("oauth-again-a").unwrap();
+		let mut b = Client::new("oauth-again-b").unwrap();
+		for (client, state) in [(&mut a, "again-a"), (&mut b, "again-b")] {
+			client.can_start = true;
+			let frame = request(client, "first", state);
+			client.on_frame(&frame, &events);
+			expect("pending");
+			let frame = result(client, "first", "expired");
+			client.on_frame(&frame, &events);
+			expect("retry");
+		}
+
+		// It outlives every timer and a reconnect, and does not count as running.
+		let later = Instant::now() + Duration::from_secs(24 * 60 * 60);
+		assert!(a.poll_at(&events, later).is_empty());
+		assert!(!a.has_pending());
+		let mut a = Client::new("oauth-again-a").unwrap();
+		a.can_start = true;
+		assert!(a.poll(&events).is_empty());
+		expect("retry");
+
+		a.action("first", true, &events);
+		assert_eq!(
+			a.poll(&events),
+			[json!({
+				"type": "oauth_start", "session_id": "oauth-again-a", "id": "first",
+				"server": "again", "resource": "https://again.example/mcp",
+			})]
+		);
+		expect("launching");
+		assert!(a.poll(&events).is_empty(), "one press sent two starts");
+		a.on_frame(
+			&json!({"type": "error", "code": "oauth_unavailable", "request_id": "first"}),
+			&events,
+		);
+		expect("retry");
+		a.action("first", true, &events);
+		assert_eq!(a.poll(&events).len(), 1);
+		expect("launching");
+		let frame = request(&a, "first", "again-a2");
+		a.on_frame(&frame, &events);
+		expect("opening");
+		assert!(a.broker.accept("again-a2", Answer::Code("code".into())));
+		assert_eq!(a.poll(&events)[0]["state"], "again-a2");
+		expect("finishing");
+		let frame = result(&a, "first", "connected");
+		a.on_frame(&frame, &events);
+		expect("connected");
+
+		// One sign-in answers the other chat that waits for the same server.
+		assert!(b.poll(&events).is_empty());
+		expect("connected");
+
+		// Octomind asks by itself while a card waits: the new request takes its place.
+		for (id, state) in [("second", "again-a3"), ("third", "again-a4")] {
+			let frame = request(&a, id, state);
+			a.on_frame(&frame, &events);
+			if id == "second" {
+				expect("pending");
+				let frame = result(&a, id, "cancelled");
+				a.on_frame(&frame, &events);
+				expect("retry");
+			}
+		}
+		let statuses: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+			.map(|event| match event {
+				AgentEvent::OAuth { id, status, .. } => format!("{id} {status}"),
+				_ => panic!("opened a page nobody asked for"),
+			})
+			.collect();
+		assert_eq!(statuses, ["second replaced", "third pending"]);
+
+		// A skip ends it for good.
+		a.action("third", false, &events);
+		assert_eq!(a.poll(&events)[0]["error"], DECLINED);
+		let frame = result(&a, "third", "cancelled");
+		a.on_frame(&frame, &events);
+		let last = std::iter::from_fn(|| rx.try_recv().ok()).last();
+		assert!(matches!(last, Some(AgentEvent::OAuth { status, .. }) if status == "cancelled"));
+		for client in [a, b] {
+			client.close();
+		}
 	}
 
 	fn test_flow(session: &str) -> (Client, Events, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) {

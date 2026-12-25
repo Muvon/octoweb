@@ -64,6 +64,15 @@ def test_sidebar_oauth():
           open.click();
           skip.click();
           assert(actions().length === 3, 'finishing state dispatched an OAuth action');
+          status(1, 'retry');
+          assert(note.textContent.includes('try again') && open.textContent === 'Sign in'
+            && !open.closest('.a2ui-row').hidden && open.getAttribute('aria-disabled') === 'false'
+            && document.querySelector('.session-tab[data-sid="1"][data-oauth]'),
+            'an unfinished sign-in did not offer to try again');
+          open.click();
+          open.click();
+          assert(actions().length === 4 && actions()[3].open && actions()[3].id === pending.id,
+                 'trying again was not routed once');
           for (const [state, text] of Object.entries({
             local_expired:'Timed out', connected:'Connected', failed:'failed', cancelled:'cancelled', expired:'expired'
           })) {
@@ -73,7 +82,7 @@ def test_sidebar_oauth():
             open.click();
             skip.click();
           }
-          assert(actions().length === 3, 'terminal cards remained actionable');
+          assert(actions().length === 4, 'terminal cards remained actionable');
           window.__setOAuthCards(1, []);
           const shown = document.querySelectorAll('.oauth-card').length;
           status(1, 'cancelled'); // A remount replays a finished request.
@@ -84,7 +93,7 @@ def test_sidebar_oauth():
           const stale = card().querySelector('button.primary');
           window.__setOAuthCards(2, []);
           stale.click();
-          assert(!card() && actions().length === 3, 'disconnected card sent an action');
+          assert(!card() && actions().length === 4, 'disconnected card sent an action');
           status(2, 'pending');
           window.__removeSession(2, true); // Workspace unmount.
           window.__addSession(2, 'Second', 'octoweb', 'ready');

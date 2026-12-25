@@ -857,6 +857,9 @@ where
 		};
 		self.run_events = has_capability("run_events_v1");
 		self.tagged_costs = has_capability("session_control_v1");
+		if let Some(oauth) = &mut self.oauth {
+			oauth.can_start = has_capability("oauth_start_v1");
+		}
 		let resumed = ack["resumed"].as_bool().unwrap_or(false);
 		if let Some(stream) = ack["stream"].as_str() {
 			// A resumed stream replays the frames after our old position, which
@@ -1140,7 +1143,7 @@ where
 
 	fn on_oauth_frame(&mut self, value: &serde_json::Value) -> bool {
 		let private = matches!(value["type"].as_str(), Some("oauth_request" | "oauth_result"))
-			|| value["type"] == "error" && value["code"] == "oauth_gone";
+			|| value["type"] == "error" && matches!(value["code"].as_str(), Some("oauth_gone" | "oauth_unavailable"));
 		if private {
 			if let Some(oauth) = &mut self.oauth {
 				oauth.on_frame(value, self.events);

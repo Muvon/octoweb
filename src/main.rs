@@ -834,6 +834,8 @@ enum OAuthStatus {
 	Opening,
 	Finishing,
 	Skipping,
+	/// Ended without a sign-in; the card offers it again.
+	Retry,
 	Suspended,
 	Connected,
 	Failed,
@@ -848,6 +850,8 @@ impl OAuthStatus {
 			"pending" => Self::Pending,
 			"opening" => Self::Opening,
 			"finishing" => Self::Finishing,
+			"launching" => Self::Launching,
+			"retry" => Self::Retry,
 			"connected" => Self::Connected,
 			"failed" => Self::Failed,
 			"cancelled" => Self::Cancelled,
@@ -865,7 +869,7 @@ impl OAuthStatus {
 	}
 
 	fn actionable(self) -> bool {
-		matches!(self, Self::Pending | Self::Opening)
+		matches!(self, Self::Pending | Self::Opening | Self::Retry)
 	}
 }
 
@@ -6869,16 +6873,21 @@ fn main() {
                         }
                     }
                     agent::AgentEvent::OAuth { id, server, host, via, status } => {
-                        let Some(status) = OAuthStatus::from_event(&status) else { continue };
                         let ws = workspace_manager.at_mut(ws_idx);
                         let Some(s) = ws.acp_sessions.iter_mut().find(|s| s.id == sid) else { continue };
+                        // A new request for the same server follows and gets its own card.
+                        if status == "replaced" {
+                            s.oauth_cards.retain(|card| card.id != id);
+                            continue;
+                        }
+                        let Some(status) = OAuthStatus::from_event(&status) else { continue };
                         let is_new = if let Some(card) = s.oauth_cards.iter_mut().find(|card| card.id == id) {
                             // Rebind can repeat pending frames. Don't roll back a queued
                             // click or revive a finished attempt, except when Octomind
                             // replaces our provisional expiry with its result.
                             let confirms_expiry = card.status == OAuthStatus::LocalExpired && status.terminal();
                             if (card.status.terminal() && !confirms_expiry) || card.status == status
-                                || (status == OAuthStatus::Pending && card.status != OAuthStatus::Suspended)
+                                || (status == OAuthStatus::Pending && !matches!(card.status, OAuthStatus::Suspended | OAuthStatus::Retry))
                                 || (status == OAuthStatus::Opening && card.status == OAuthStatus::Skipping)
                             {
                                 continue;
