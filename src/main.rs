@@ -5414,6 +5414,26 @@ fn main() {
         }};
     }
 
+	/// Toast for an A2UI surface the user cannot see: the sidebar is closed, or
+	/// another chat or workspace is in front. A click on it opens that chat.
+	macro_rules! announce_hidden_surface {
+		($ws_idx:expr, $sid:expr, $text:literal) => {{
+			let (ws_idx, sid) = ($ws_idx, $sid);
+			let sidebar_shows_workspace = sidebar_visible && ws_idx == workspace_manager.active_index();
+			if !sidebar_shows_workspace {
+				let _ = address_bar_wv.evaluate_script("window.__setBadge && window.__setBadge(true)");
+			}
+			if !sidebar_shows_workspace || workspace_manager.at(ws_idx).acp_active_session_id != sid {
+				toast_opens!(Some((workspace_manager.at(ws_idx).id.clone(), sid)));
+				if !notification_visible {
+					let _ = notification_wv.set_visible(true);
+					notification_visible = true;
+				}
+				let _ = notification_wv.evaluate_script(concat!("window.__show && window.__show(`", $text, "`)"));
+			}
+		}};
+	}
+
 	/// Replay rebuilds every A2UI surface as a ghost. Any whose `render_ui`
 	/// call is still blocked is not a ghost — re-mark it live so a click
 	/// resolves the waiting agent instead of reaching it as a synthetic
@@ -6967,15 +6987,7 @@ fn main() {
                         persist_acp_history(&workspace_manager.at(ws_idx).id, &workspace_manager.at(ws_idx).acp_sessions, workspace_manager.at(ws_idx).acp_active_session_id, cfg.max_acp_session_messages);
                         // The tool call is blocked until a person answers; say so
                         // when the surface is out of sight.
-                        if !sidebar_visible || !on_screen {
-                            toast_opens!(Some((workspace_manager.at(ws_idx).id.clone(), sid)));
-                            let _ = address_bar_wv.evaluate_script("window.__setBadge && window.__setBadge(true)");
-                            if !notification_visible {
-                                let _ = notification_wv.set_visible(true);
-                                notification_visible = true;
-                            }
-                            let _ = notification_wv.evaluate_script("window.__show && window.__show(`The AI is asking for your input`)");
-                        }
+                        announce_hidden_surface!(ws_idx, sid, "The AI is asking for your input");
                         pending_elicitations.insert(
                             call_id,
                             PendingElicitation { sid, elicitation_id: id, schema: params["requestedSchema"].clone() },
@@ -8724,23 +8736,16 @@ fn main() {
                             // screen, nothing told the user it was waiting — the one
                             // moment a run needs a person was the one moment it was
                             // silent. Same badge + toast the streaming path uses.
-                            if !sidebar_visible || ws_idx != workspace_manager.active_index() {
-                                toast_opens!(Some((ws_id.clone(), sid)));
-                                let _ = address_bar_wv
-                                    .evaluate_script("window.__setBadge && window.__setBadge(true)");
-                                if !notification_visible {
-                                    let _ = notification_wv.set_visible(true);
-                                    notification_visible = true;
-                                }
-                                let _ = notification_wv.evaluate_script(
-                                    "window.__show && window.__show(`The AI is waiting for your answer`)",
-                                );
-                            }
+                            announce_hidden_surface!(ws_idx, sid, "The AI is waiting for your answer");
                             pending_a2ui.insert(
                                 call_id,
                                 PendingA2ui { workspace_id: ws_id, sid, caller_sid: session_id, await_events, response },
                             );
                         } else {
+                            // A deleted surface leaves nothing to look at.
+                            if messages.last().is_some_and(|m| m.get("deleteSurface").is_none()) {
+                                announce_hidden_surface!(ws_idx, sid, "The AI updated a card in your chat");
+                            }
                             let _ = response.send(Ok(serde_json::json!({
                                 "ok": true,
                                 "surfaceCallId": call_id,

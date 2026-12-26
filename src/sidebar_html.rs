@@ -8307,7 +8307,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     wrap.appendChild(bubble);
     mountMsg(s, wrap);
     a2uiBubbleByFile.set(fileId, wrap);
-    if (s.sid === activeSid) { updateWelcome(); scrollToBottom(); }
+    if (s.sid === activeSid) updateWelcome();
     return block;
   }
 
@@ -8486,16 +8486,33 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (!a2uiBlocks.has(fileId) && newSurfaceId == null && !hasMessages) {
       return;
     }
+    const sess = sessions.get(sid);
+    const replaying = !!(sess && sess.replaying);
+    const logged = sess ? sess.log.findIndex(r => r.role === 'ui' && r.text === fileId) : -1;
+    // A surface is one card, at its newest record, which folds in the older
+    // ones. Drawing an older record would bring back outdated content, or a
+    // card that was deleted since.
+    if (replaying && newSurfaceId != null
+        && sess.log.slice(logged + 1).some(r => r.role === 'ui' && a2uiSniffSurfaceId(r.a2ui) === newSurfaceId)) {
+      return;
+    }
     let block = a2uiBlocks.get(fileId);
+    // A known call without a card of its own: later calls changed or deleted
+    // the surface. Its answer locks the card and leaves the content alone.
+    if (!block && !replaying && logged >= 0) {
+      sess.log[logged].a2ui = payload;
+      const newer = a2uiBlocks.get(a2uiSurfaceIndex.get(a2uiSurfaceKey(sid, newSurfaceId)));
+      if (newer && newer.pollFileId === fileId) {
+        newer.pollFileId = null;
+        newer.resolved = newer.live;
+        a2uiRerender(newer);
+      }
+      return;
+    }
     if (!block && newSurfaceId != null) {
       const key = a2uiSurfaceKey(sid, newSurfaceId);
       const existingFile = a2uiSurfaceIndex.get(key);
       if (existingFile && a2uiBlocks.has(existingFile)) {
-        const sess = sessions.get(sid);
-        // Back-filling older history (scroll-up): this record predates the
-        // mounted surface, whose state already folds it in. Rebinding would
-        // roll the card back to stale content and stale event names.
-        if (sess && sess.insertAnchor) return;
         block = a2uiBlocks.get(existingFile);
         // Rebind: same DOM bubble, new envelope identity.
         a2uiBlocks.delete(existingFile);
@@ -8512,7 +8529,6 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
             mountMsg(sess, wrap);
             const time = wrap.querySelector('.msg-time');
             if (time) time.textContent = fmtTime((typeof ts === 'number' && ts > 0) ? new Date(ts) : new Date());
-            if (sid === activeSid) scrollToBottom();
           }
         }
         block.fileId = fileId;
@@ -8575,11 +8591,16 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     a2uiRerender(block);
     // Mirror Rust's `upsert_a2ui_msg`: one log record per call id, updated in
     // place, so a surface is searchable and survives a window re-render.
-    const sess = sessions.get(sid);
-    if (sess && !sess.replaying) {
-      const at = sess.log.findIndex(r => r.role === 'ui' && r.text === fileId);
-      if (at >= 0) sess.log[at].a2ui = payload;
+    if (sess && !replaying) {
+      if (logged >= 0) sess.log[logged].a2ui = payload;
       else sess.log.push({ role: 'ui', text: fileId, ts: Date.now(), a2ui: payload });
+      // A new call brings its card to the user, also one who scrolled up; a
+      // chat in the background opens on it. After the render: a scroll before
+      // it stops above a card that was still empty.
+      if (logged < 0 && !block.deleted) {
+        if (sid === activeSid) scrollToBottom(true);
+        else sess.atBottom = true;
+      }
     }
   };
 
