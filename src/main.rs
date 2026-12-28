@@ -7347,7 +7347,10 @@ fn main() {
                     let req = mail::PageRequest::Ai {
                         kind: "brief".into(),
                         request_id: None,
+                        key: String::new(),
                         item: None,
+                        to: String::new(),
+                        subject: String::new(),
                         text: String::new(),
                         body: String::new(),
                         from_account: String::new(),
@@ -12993,11 +12996,11 @@ fn main() {
                         return;
                     };
                     let draft = match &req {
-                        mail::PageRequest::Ai { kind, item, request_id, .. } if kind == "draft" => {
-                            let (Some(item), Some(request_id)) = (item, request_id.as_ref().filter(|id| !id.is_empty())) else {
+                        mail::PageRequest::Ai { kind, key, request_id, .. } if kind == "draft" => {
+                            let Some(request_id) = request_id.as_ref().filter(|id| !id.is_empty() && !key.is_empty()) else {
                                 return;
                             };
-                            Some((item.reply_key(), request_id.clone()))
+                            Some((key.clone(), request_id.clone()))
                         }
                         _ => None,
                     };

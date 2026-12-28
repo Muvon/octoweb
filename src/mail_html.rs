@@ -16,7 +16,7 @@
 //!   open(account, thread, fromNotes), openDraft(draft), show({title, items})
 //!   files(key, files), unread(n), due(n), fullscreen(on), focus()
 //!   key({key, shift, repeat}), swipe(phase, …), mailto(href) — native input (mail_patch.rs)
-//!   draftStream({key, request_id, text, html, done}), draftFailed({key, request_id, message}) — the reply writer (AI-3)
+//!   draftStream({key, request_id, text, html, done}), draftFailed({key, request_id, message}) — the writer of replies and new mail (AI-3)
 //!   summaryStream({item, text, done}), summaryFailed({item, message}) — Summarise (AI-2)
 //!   searchReady({ws, id, query}), searchFailed({ws, id, message}) — Ask AI (AI-6)
 //!   window.__setShortcuts(data)
@@ -2113,7 +2113,7 @@ pub fn html(keybindings_json: &str) -> String {
       '<div class="actions"><button class="btn primary" type="button" id="c-send"' + sendDisabled + '>Send<span class="kbd">⌘↩</span></button>' +
       '<button class="btn" type="button" id="c-later"' + sendDisabled + '>Send later</button>' +
       '<button class="btn' + (d._remind ? ' set' : '') + '" type="button" id="c-remind">' + remindText(d) + '</button>' +
-      (canWrite(d) && !w ? '<button class="btn write' + (intro ? ' intro' : '') + '" type="button" id="c-write" title="Draft the reply, or refine what you wrote, from this conversation">✦ <span class="label">' + writeLabel(d) + '</span><span class="kbd">⌘J</span></button>' : '') +
+      (canWrite(d) && !w ? '<button class="btn write' + (intro ? ' intro' : '') + '" type="button" id="c-write" title="' + (d.thread ? 'Draft the reply, or refine what you wrote, from this conversation' : 'Draft the email, or refine what you wrote') + '">✦ <span class="label">' + writeLabel(d) + '</span><span class="kbd">⌘J</span></button>' : '') +
       '<span class="spacer"></span>' +
       '<button class="icon-btn" type="button" id="c-attach" title="Attach files" aria-label="Attach files">' + I.clip + '</button>' +
       '<button class="icon-btn" type="button" id="c-discard" title="Discard draft" aria-label="Discard draft">' + I.trash + '</button></div></div>';
@@ -2484,15 +2484,17 @@ pub fn html(keybindings_json: &str) -> String {
       stopPress = null;
       if (w.result) w.phase = w.result;
     }
-    if (hasWriterPreview(w)) w.draft = d;
-    else stopWriter(d.key);
+    if (!hasWriterPreview(w)) { stopWriter(d.key); return; }
+    w.draft = d;
+    // No conversation brings a new mail back: it is reopened from Drafts.
+    if (!d.thread) { ipc(saveRequest(d)); ipc({ type: 'inbox' }); }
   }
   // The composer a backgrounded writer keeps for the thread now open.
   function resumeWriter() {
     const t = S.thread;
     if (S.composer || !t) return;
     for (const w of S.writers.values()) {
-      if (!w.draft || w.item.account !== t.account || w.item.thread !== t.thread) continue;
+      if (!w.draft || w.item?.account !== t.account || w.item.thread !== t.thread) continue;
       S.composer = w.draft;
       w.draft = null;
       return;
@@ -2501,13 +2503,16 @@ pub fn html(keybindings_json: &str) -> String {
 
   // ── Writer (AI-3) ─────────────────────────────────────────────────────────
   // ⌘J or ✦ opens it under the text; octoweb:mail-writer turns the notes
-  // (or nothing) into the reply, streamed in place. Keep puts it in the body
-  // as one native edit, so ⌘Z brings the notes back.
+  // (or nothing) into the reply or new mail, streamed in place. Keep puts it
+  // in the body as one native edit, so ⌘Z brings the notes back.
   const WRITER_TUNES = [['Shorter', 'Make it shorter'], ['Friendlier', 'Make it friendlier'], ['More formal', 'Make it more formal']];
   // AI-2: the app adds the free stretches; the flag is all the page sends.
   const TIMES_ASK = 'Propose two or three times that suit us both';
   const TIMES_PILL = '<button class="pill" type="button" data-w="times">Propose times</button>';
-  function canWrite(d) { return S.ai && d.thread && d.mode !== 'forward'; }
+  function canWrite(d) { return S.ai && d.mode !== 'forward'; }
+  // Whether ↩ alone can start it: a new mail with no subject and no words
+  // says nothing about what to write.
+  function hasTopic(d) { return !!(d.thread || (d.subject || '').trim() || d.body.trim()); }
   function hasWriterPreview(w) { return w && (w.phase === 'writing' || w.phase === 'review'); }
   // The backend supplies safe HTML, including for partial Markdown.
   function writerHtml(w) { return w.html || esc(w.text).replace(/\r\n?|\n/g, '<br>'); }
@@ -2523,7 +2528,7 @@ pub fn html(keybindings_json: &str) -> String {
         '<label class="ask"><input id="w-input" autocomplete="off" placeholder="Or say how to change it…"></label>' + close('Cancel') + '</div>';
     }
     if (w.phase === 'ask') {
-      return open + '<label class="ask"><span class="spark">✦</span><input id="w-input" autocomplete="off" placeholder="What should it say? Or just ↩"></label>' +
+      return open + '<label class="ask"><span class="spark">✦</span><input id="w-input" autocomplete="off" placeholder="What should it say?' + (hasTopic(d) ? ' Or just ↩' : '') + '"></label>' +
         TIMES_PILL + close('Cancel') + '</div>';
     }
     if (w.phase === 'writing') {
@@ -2596,10 +2601,11 @@ pub fn html(keybindings_json: &str) -> String {
   function write(d, instruction, text, times) {
     stopWriter(d.key);
     // The conversation's account, not From: the reply belongs to the thread.
-    const item = { account: S.thread.account, thread: d.thread };
+    // A new mail has none: its recipients and subject say what it is.
+    const item = d.thread ? { account: S.thread.account, thread: d.thread } : null;
     const request_id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
     S.writers.set(d.key, { key: d.key, request_id, item: item, phase: 'writing', text: '', request: { instruction: instruction, text: text, times: !!times } });
-    const req = { type: 'ai', kind: 'draft', request_id, item: item, text: instruction, body: text, from_account: d.account, from: d.from };
+    const req = { type: 'ai', kind: 'draft', key: d.key, request_id, item: item, to: d.to, subject: d.subject, text: instruction, body: text, from_account: d.account, from: d.from };
     if (times) req.times = true;
     ipc(req);
     renderComposer();
@@ -2713,7 +2719,7 @@ pub fn html(keybindings_json: &str) -> String {
         if (!plainKey(e) || e.repeat) return;
         // In review an empty ↩ keeps the reply; words ask for a change.
         const said = prompt.value.trim();
-        if (w.phase === 'ask') write(d, said, bodyText());
+        if (w.phase === 'ask') { if (said || hasTopic(d)) write(d, said, bodyText()); }
         else if (said) write(d, said, w.text);
         else keepWriting(d);
         return;
@@ -2841,7 +2847,7 @@ pub fn html(keybindings_json: &str) -> String {
       ['⌘R ⇧⌘R', 'Reply / all'], ['⇧⌘F', 'Forward'], ['⌘N', 'Compose'], ['⌃⌘A', 'Done'], ['⇧⌘U', 'Mark unread'], ['⇧⌘D', 'Send'],
     ];
     FORMATS.forEach(function(f) { keys.push([f.keys, f.label]); });
-    if (S.ai) keys.push(['s', 'Summarise (AI)'], ['⌘J', 'Write a reply with AI']);
+    if (S.ai) keys.push(['s', 'Summarise (AI)'], ['⌘J', 'Write with AI']);
     help.innerHTML = keys.map(function(k) { return '<div><kbd>' + esc(k[0]) + '</kbd>' + esc(k[1]) + '</div>'; }).join('');
   }
 
@@ -3336,7 +3342,7 @@ mod tests {
 	#[test]
 	fn mail_page_search_and_workspace_draft_restoration() {
 		let source = format!(
-			"{}\nconst page = {};\ncheckSearch(page);\ncheckAliases(page);",
+			"{}\nconst page = {};\ncheckSearch(page);\ncheckAliases(page);\ncheckNewMailWriter(page);",
 			include_str!("mail_search_test.js"),
 			serde_json::to_string(&super::html("null")).unwrap(),
 		);

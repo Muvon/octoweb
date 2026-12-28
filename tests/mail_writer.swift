@@ -65,6 +65,14 @@ final class Check: NSObject, WKNavigationDelegate {
             mail.openDraft({...plainDraft, key:'draft:second', subject:'Second draft', body:'<p>Second body</p>'});
             expect(by('c-subject').value === 'Second draft' && by('c-body').textContent === 'Second body' &&
                    !by('writer'), 'switching ordinary drafts did not open the second draft');
+            ask();
+            const fresh = draftRequest();
+            expect(fresh.key === 'draft:second' && fresh.item === null && fresh.to === 'a@example.test' &&
+                   fresh.subject === 'Second draft' && fresh.body === 'Second body', 'new mail did not ask for itself');
+            mail.draftStream({key:fresh.key, request_id:fresh.request_id, text:'New mail', html:'<p>New mail</p>', done:true});
+            button('keep').click();
+            expect(by('c-body').innerText.trim() === 'New mail' && document.execCommand('undo') &&
+                   by('c-body').innerText.trim() === 'Second body', 'Keep or undo failed in a new mail');
             mail.open('a','t',false);
             thread(messages);
             mail.openDraft({key, account:'a', thread:'t', thread_account:'a', mode:'reply', to:'a@example.test',

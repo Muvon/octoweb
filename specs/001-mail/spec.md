@@ -306,10 +306,11 @@ are joined by links, not merged into one list.
 
 Jobs that read mail are one-shot and run on specialists with no tools — text
 in, text out — and the app acts on their answer itself: `octoweb:mail-reader`
-summarises and lists tasks, `octoweb:mail-writer` writes replies. Mail comes
-from anyone, so nothing in it reaches an agent that can browse, read tabs or
-touch the mailbox. Plain-language search uses the reader to translate the
-request into a native mail query, then the app runs it in the mail panel.
+summarises and lists tasks, `octoweb:mail-writer` writes replies and new
+messages. Mail comes from anyone, so nothing in it reaches an agent that can
+browse, read tabs or touch the mailbox. Plain-language search uses the reader
+to translate the request into a native mail query, then the app runs it in the
+mail panel.
 The brief runs on the reader too: the app hands it the inbox, numbered, and
 shows the groups it answers with. Mail features never use the sidebar
 assistant; the user can still ask it about mail through its MCP tools. All mail
@@ -325,12 +326,13 @@ already uses, and a message cannot close that wrapper early.
   what is asked of the user and any dates, streamed in under the toolbar in
   place of the inbox line. It stays with its conversation while the user
   looks elsewhere.
-- **AI-3** In a reply composer, a labelled **✦ Write with AI** button beside
-  Send (or **⌘J**) shall open the writer right under the text, with one line
-  for what to say. The button draws the eye once as the reply opens. With
-  words already in the body it reads **✦ Refine with AI** and opens on
-  **Improve** (↩), **Shorter**, **Friendlier**, **More formal** and a line
-  for any other change, all working on that text.
+- **AI-3** In a reply or new message composer, a labelled **✦ Write with AI**
+  button beside Send (or **⌘J**) shall open the writer right under the text,
+  with one line for what to say. The button draws the eye once as the
+  composer opens. With words already in the body it reads
+  **✦ Refine with AI** and opens on **Improve** (↩), **Shorter**,
+  **Friendlier**, **More formal** and a line for any other change, all
+  working on that text.
   The `octoweb:mail-writer` specialist — text in, text out, no tools —
   writes the reply in the user's voice from the thread, the text of its PDF
   and plain-text attachments, the user's past replies to that sender, and
@@ -341,6 +343,10 @@ already uses, and a message cannot close that wrapper early.
   discards or stops. Leaving the thread stops nothing: the reply keeps
   coming, and the composer is back with it when the thread opens again.
   Keep shall put the reply in the body as one edit that ⌘Z undoes.
+  A new message is written the same way, from its recipients, its subject and
+  the user's past mail to them in place of the thread; with no subject and no
+  words, ↩ waits for the user to say what to write. Left while the writer is
+  on it, it stays in Drafts and opens from there with the text so far.
   Nothing is ever sent by the AI.
 - **AI-4** **Daily brief** — on request, or each morning where enabled — shall
   group the inbox into *Needs reply*, *Waiting on others*, *FYI* and *Can

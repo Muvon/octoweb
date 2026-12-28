@@ -35,6 +35,7 @@ class Element {
     // Text as a browser derives it from markup, until it is set outright.
     get textContent() { return this.text != null ? this.text : String(this.markup || '').replace(/<[^>]+>/g, ''); }
     set textContent(value) { this.text = value; }
+    get innerText() { return this.textContent; }
     set innerHTML(value) {
       this.markup = value;
       this.children.forEach(id => nodes.delete(id));
@@ -74,11 +75,12 @@ class Element {
         if (selector === '#close-btn') return nodes.get('close-btn');
         if (selector === '.seg') return paneTabs;
       }
-      if (selector === '.ic-enter' || selector === '.ic-exit') return new Element();
+      if (['.ic-enter', '.ic-exit', '[data-w="close"]'].includes(selector)) return new Element();
       return null;
     }
     querySelectorAll() { return []; }
     matches() { return false; }
+    closest() { return null; }
     contains(node) { return node === this || this.children.some(id => nodes.get(id)?.contains(node)); }
     get ownerDocument() { return context.document; }
     setAttribute(name, value) { this.attributes.set(name, String(value)); }
@@ -103,6 +105,7 @@ class Element {
     ResizeObserver: class { observe() {} },
     MutationObserver: class { observe() {} },
     FileReader,
+    crypto: require('node:crypto').webcrypto,
     window: { ipc: { postMessage: json => messages.push(JSON.parse(json)) }, addEventListener() {} },
     URLSearchParams,
     matchMedia: () => ({ matches: true, addEventListener() {} }),
@@ -188,6 +191,56 @@ function checkAliases(html) {
   idle.mail.sendRefused({ id: 9, draft: turnedDown, error: 'Sender not allowed' });
   assert.match(idle.nodes.get('detail-pane').innerHTML, /value="Refused"/);
   assert.match(idle.nodes.get('detail-pane').innerHTML, /Sender not allowed/);
+}
+
+// A mail that answers nothing has the writer a reply has (AI-3), working from
+// its recipients and subject.
+function checkNewMailWriter(html) {
+  const page = ai => {
+    const p = boot(html);
+    p.mail.setup({ ws: 'work', ai, accounts: [identity('acc', 'me@example.com')] });
+    p.mail.inbox({ view: { new_senders: [], important: [], other: [] }, drafts: [] });
+    p.mail.mailto('mailto:');
+    return p;
+  };
+  assert.ok(!page(false).nodes.get('c-write'), 'no writer while Mail AI is off');
+
+  const p = page(true);
+  const pane = () => p.nodes.get('detail-pane').innerHTML;
+  const asked = () => p.messages.filter(m => m.type === 'ai');
+  const enter = () => p.keydown({ key: 'Enter', target: p.nodes.get('w-input') });
+  const edit = (id, value) => { const el = p.nodes.get(id); el.value = value; el.fire('input'); };
+  p.nodes.get('c-write').fire('click');
+  assert.match(pane(), /placeholder="What should it say\?"/);
+  enter();
+  assert.equal(asked().length, 0, 'nothing says what to write yet');
+  assert.ok(p.nodes.get('w-input'), 'the writer waits to be told');
+
+  edit('c-to', 'Ann <ann@x>'); edit('c-subject', 'Day off');
+  enter();
+  const [{ key, request_id, ...ask }] = asked();
+  assert.deepEqual(ask, { ws: 'work', type: 'ai', kind: 'draft', item: null, to: 'Ann <ann@x>', subject: 'Day off',
+    text: '', body: '', from_account: 'acc', from: 'me@example.com' });
+
+  // Another conversation opened meanwhile stops nothing: the text keeps
+  // coming, and the mail opens from Drafts with it.
+  p.mail.draftStream({ key, request_id, text: 'Hi', html: '<p>Hi</p>', done: false });
+  p.mail.open('acc', 't1', false);
+  p.mail.thread({ account: 'acc', thread: 't1', reply_from: 'me@example.com', messages: [{ id: 1, date: 1, subject: 'Plan', from: { addr: 'ann@x' }, to: [], cc: [], text: 'Hi', seen: true, body_loaded: true }] });
+  assert.ok(!p.nodes.get('w-draft'), 'the conversation has no writer of its own');
+  p.mail.draftStream({ key, request_id, text: 'Hi Ann', html: '<p>Hi Ann</p>', done: true });
+  assert.ok(!p.messages.some(m => m.type === 'draft_stop'));
+  const [stored] = storedDrafts(p.messages, 'work');
+  assert.equal(stored.key, key);
+  p.mail.draft(stored);
+  assert.match(pane(), /value="Day off"[\s\S]*<p>Hi Ann<\/p>[\s\S]*data-w="keep"/);
+  assert.match(pane(), /id="c-send" disabled/);
+
+  // A forward still has none.
+  p.mail.open('acc', 't1', false);
+  p.keydown({ key: 'f' });
+  assert.match(p.nodes.get('reply-slot').innerHTML, /Fwd: Plan/);
+  assert.ok(!p.nodes.get('c-write'));
 }
 
 function checkSelection(html) {
