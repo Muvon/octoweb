@@ -45,6 +45,7 @@
 ///   window.__openCreatePanel()                    — open the new-session panel
 ///   window.__injectPrompt(text)                   — send text as a prompt in the active session
 ///   window.__setSidebarFullscreen(on)             — fullscreen icon state
+///   window.__setWindowCovered(on)                 — pause animations while other windows cover the browser
 ///
 /// IPC messages sent to Rust (all session-scoped messages include `session_id`):
 ///   { type: "acp_prompt",    session_id, text, images }
@@ -256,6 +257,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     user-select: none !important;
     -webkit-user-select: none !important;
   }
+  body.window-covered *,
+  body.window-covered *::before,
+  body.window-covered *::after { animation-play-state: paused !important; }
 
   /* Specular rim — 1px gradient ring that reads as refracted light on glass.
      Applied to floating elements; they must be position:relative with a
@@ -7267,6 +7271,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     fsExit.style.display  = on ? '' : 'none';
     const label = on ? 'Exit fullscreen' : 'Toggle fullscreen';
     fsBtn.title = label + (fullscreenShortcut ? ' (' + fullscreenShortcut + ')' : '');
+  };
+
+  window.__setWindowCovered = function(on) {
+    document.body.classList.toggle('window-covered', on);
   };
 
   /* A2UI_CORE_JS */

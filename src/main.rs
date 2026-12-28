@@ -9887,10 +9887,12 @@ fn main() {
                 sync_keybindings!(None::<String>);
             }
             Event::UserEvent(AppEvent::BrowserWindowCovered(covered)) => {
-                // The sidebar's own window is no guide (see where the sidebar is built),
-                // the browser window under it is: with that covered nobody sees the
-                // sidebar, and its "working" animations would keep the GPU awake.
-                agent_tabs::keep_rendering(&sidebar_wv, !covered);
+                // Nobody sees the sidebar then, and its "working" animations would keep
+                // the GPU awake. Only they stop: the sidebar itself has to stay rendered
+                // (see where it is built).
+                let _ = sidebar_wv.evaluate_script(&format!(
+                    "window.__setWindowCovered && window.__setWindowCovered({covered})"
+                ));
             }
             Event::UserEvent(AppEvent::KeyboardLayoutChanged) => {
                 // Between layouts that agree with ⌘ held, as US and Russian do,
