@@ -93,8 +93,9 @@ pub enum AgentEvent {
 	/// A delegated specialist transcript; never part of the parent response.
 	Run(specialist::Update),
 	/// A message injected into the session by the agent runtime — a specialist
-	/// (tap-run) reply, schedule, webhook, etc., prefixed with its source label.
-	/// Rendered as its own bubble, never merged into the streamed response.
+	/// (tap-run) reply, a background job's output, a schedule, a webhook, etc. —
+	/// prefixed with its source label. Shown as its own bubble or folded card,
+	/// never merged into the streamed response.
 	Injected(String),
 	/// A new tool call started (id, title, kind, raw_input, locations).
 	ToolStart {

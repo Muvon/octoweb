@@ -13,7 +13,7 @@
 ///   window.__switchSession(sid)                   — swap active session
 ///   window.__setSessionStatus(sid, st)            — 'ready'|'connecting'|'thinking'|'error'
 ///   window.__appendChunk(sid, text)               — append streaming MD chunk
-///   window.__appendSpecialist(sid, text)          — injected specialist reply bubble
+///   window.__appendSpecialist(sid, text)          — message injected by the agent runtime: a bubble, or a folded card
 ///   window.__appendImage(sid, mime, b64)          — append image to current bubble
 ///   window.__toolStart(sid, id, title, kind, ri, locs, startedMsAgo?) — start tool row
 ///   window.__toolUpdate(sid, id, title, status, ro, scriptCalls?) — update tool row; `scriptCalls` = a `code` step's call rows
@@ -2167,8 +2167,11 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     letter-spacing: -0.005em;
   }
   .specialist-report-title {
-    flex-shrink: 0;
+    min-width: 0;
+    overflow: hidden;
     font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .specialist-report-details.failed .specialist-report-status { color: var(--error-text); }
   .specialist-report-preview {
@@ -2194,6 +2197,20 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     border-radius: 12px;
     font-size: 12px;
   }
+  /* What the runtime wrote for the model (a job's output, a monitor's batch):
+     shown as it arrived, never as Markdown. */
+  .specialist-report-output {
+    max-height: 240px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--text-secondary);
+  }
+  .specialist-report-output::-webkit-scrollbar { width: 3px; }
+  .specialist-report-output::-webkit-scrollbar-thumb { background: var(--scrollbar); border-radius: 2px; }
   .specialist-report-input {
     margin-bottom: 8px;
     color: var(--text-secondary);
@@ -5687,10 +5704,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (s.sid === activeSid) scrollToBottom();
   };
 
-  // Injected message from the agent runtime — a specialist (tap-run) reply,
-  // schedule or webhook payload. Text arrives as "[<source label>] <body>";
-  // the bracket tag becomes the sender label (tap-run labels collapse to the
-  // bare role, e.g. "doctor:blood").
+  // Injected message from the agent runtime. Text arrives as
+  // "[<source label>] <body>", the label being octomind's
+  // `InboxSource::display_label`. What was written to be read (a schedule's
+  // prompt, `octomind send`, a webhook, a specialist's reply) is a bubble under
+  // that label; tap-run labels collapse to the bare role, e.g. "doctor:blood".
+  // A specialist's report, and what the runtime wrote for the model (see
+  // `runtimeNotice`), is a folded card.
   function appendSpecialistMsg(s, text, ts) {
     // One record for the whole message, with the role Rust persists. The
     // inner render paths (report card, or a plain agent bubble) would
@@ -5709,6 +5729,24 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     let who = 'Specialist', body = text;
     const m = text.match(/^\[([^\]\n]+)\]\s*/);
     if (m) { who = m[1]; body = text.slice(m[0].length); }
+    // Decided by the label alone, before the body is read as a report: a
+    // job's output can start with any line.
+    const notice = runtimeNotice(who, body);
+    if (notice) {
+      const content = document.createElement('div');
+      content.className = 'msg-bubble specialist-report-body';
+      const output = document.createElement('div');
+      if (notice.markdown) {
+        output.className = 'specialist-report-content';
+        output.innerHTML = renderMd(notice.body);
+      } else {
+        output.className = 'specialist-report-output';
+        output.textContent = notice.body || 'No output.';
+      }
+      content.appendChild(output);
+      mountReportCard(s, notice, content, ts);
+      return who;
+    }
     let report = body.match(/^\[Tap-run '([^'\n]+)' \(([^)\n]+)\) (completed|cancelled|failed)\]\s*/);
     if (report) {
       body = body.slice(report[0].length);
@@ -5729,22 +5767,6 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return who;
     }
     if (report) {
-      let preview = '';
-      for (const line of body.split(/\r?\n/)) {
-        if (line.trim()) { preview = line.trim(); break; }
-      }
-      const wrap = document.createElement('div');
-      wrap.className = 'msg agent specialist specialist-report';
-      const details = document.createElement('details');
-      details.className = 'specialist-report-details' + (report[3] === 'failed' ? ' failed' : '');
-      const summary = document.createElement('summary');
-      summary.className = 'specialist-report-summary';
-      summary.innerHTML =
-        '<span class="specialist-report-chevron">' + CHEVRON_SVG + '</span>' +
-        '<span class="specialist-report-who">' + escapeHtml(who) + '</span>' +
-        '<span class="specialist-report-title">report · <span class="specialist-report-status">' + report[3] + '</span></span>' +
-        (preview ? '<span class="specialist-report-preview">' + escapeHtml(preview) + '</span>' : '') +
-        '<span class="specialist-report-time">' + escapeHtml(msgTime(ts)) + '</span>';
       const content = document.createElement('div');
       content.className = 'msg-bubble specialist-report-body';
       if (s.tapRunPrompts.has(report[1])) {
@@ -5763,11 +5785,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       reportBody.className = 'specialist-report-content';
       reportBody.innerHTML = renderMd(body);
       content.appendChild(reportBody);
-      details.appendChild(summary);
-      details.appendChild(content);
-      wrap.appendChild(details);
-      mountMsg(s, wrap);
-      if (s.sid === activeSid) scrollToBottom();
+      mountReportCard(s, {
+        who, label: 'report', status: report[3], failed: report[3] === 'failed', preview: firstLine(body),
+      }, content, ts);
       return who;
     }
     const bubble = startAgentBubble(s, who, ts);
@@ -5776,6 +5796,107 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     finishAgentBubble(s, bubble, body, 0, [], 0);
     if (s.sid === activeSid) scrollToBottom();
     return who;
+  }
+
+  // The folded one-line card of a message that is not a chat reply: who it is
+  // from, what it is, its first line and the time. `content` is what unfolds.
+  function mountReportCard(s, card, content, ts) {
+    const wrap = document.createElement('div');
+    wrap.className = 'msg agent specialist specialist-report';
+    const details = document.createElement('details');
+    details.className = 'specialist-report-details' + (card.failed ? ' failed' : '');
+    const summary = document.createElement('summary');
+    summary.className = 'specialist-report-summary';
+    const title = [
+      escapeHtml(card.label),
+      card.status && '<span class="specialist-report-status">' + escapeHtml(card.status) + '</span>',
+    ].filter(Boolean).join(' · ');
+    summary.innerHTML =
+      '<span class="specialist-report-chevron">' + CHEVRON_SVG + '</span>' +
+      '<span class="specialist-report-who">' + escapeHtml(card.who) + '</span>' +
+      (title ? '<span class="specialist-report-title">' + title + '</span>' : '') +
+      (card.preview ? '<span class="specialist-report-preview">' + escapeHtml(card.preview) + '</span>' : '') +
+      '<span class="specialist-report-time">' + escapeHtml(msgTime(ts)) + '</span>';
+    details.appendChild(summary);
+    details.appendChild(content);
+    wrap.appendChild(details);
+    mountMsg(s, wrap);
+    if (s.sid === activeSid) scrollToBottom();
+  }
+
+  // Longest first line a card shows: one line can be a job's whole output.
+  const REPORT_PREVIEW_CHARS = 200;
+
+  function firstLine(text) {
+    for (const line of text.split(/\r?\n/)) {
+      if (line.trim()) return line.trim().slice(0, REPORT_PREVIEW_CHARS);
+    }
+    return '';
+  }
+
+  // The text inside a wrapper octomind puts around a message for the model:
+  // the opening tag on its own line, the text, the closing tag. `null` when
+  // `body` does not open with that tag. The closing tag may be missing:
+  // `strip_harness_tags` (agent.rs) cuts a text that quotes an unclosed
+  // `<system-reminder>` from there to its end.
+  function unwrapEnvelope(body, tag) {
+    if (!body.startsWith('<' + tag + ' ')) return null;
+    const end = body.indexOf('">');
+    if (end === -1) return null;
+    const rest = body.slice(end + 2);
+    if (rest && rest[0] !== '\n') return null;
+    const close = '\n</' + tag + '>';
+    return {
+      open: body.slice(0, end + 2),
+      inner: rest.slice(1, rest.endsWith(close) ? rest.length - close.length : rest.length),
+    };
+  }
+
+  // What the runtime wrote for the model and not for the reader, told by the
+  // source its label names: a background job's output or status check, a
+  // monitor's batch, a skill's text, a validator's or a guardrail hook's
+  // verdict. Returns what its card shows, the text without the wrapper
+  // octomind sends it in; `null` for every other source.
+  function runtimeNotice(source, body) {
+    const from = source.match(/^(job|monitor|skill|skill-validator|validator|guardrail-hook) (.+)$/);
+    if (!from) return null;
+    const kind = from[1], name = from[2];
+    if (kind === 'job') {
+      // A result is one job's; a status check can cover several.
+      const jobs = name.split(', ');
+      const delivery = unwrapEnvelope(body, 'background_job');
+      const output = delivery ? delivery.inner : body;
+      const check = delivery && delivery.open.match(/ state="status_check" elapsed_secs="(\d+)"/);
+      const failed = !!delivery && delivery.open.includes(' is_error="true"');
+      let status = '';
+      if (check) status = 'running · ' + fmtSeconds(check[1]);
+      else if (delivery) status = failed ? 'failed' : 'finished';
+      return {
+        who: jobs.length > 1 ? jobs.length + ' background jobs' : 'Background job',
+        label: jobs.length > 1 ? '' : name,
+        status, failed, preview: firstLine(output), body: output, markdown: false,
+      };
+    }
+    if (kind === 'monitor') {
+      // Named "<id> (<what it watches>)".
+      const watch = name.match(/^(\S+) \((.*)\)$/);
+      return {
+        who: 'Monitor', label: watch ? watch[1] : name, status: '', failed: false,
+        preview: firstLine(watch ? watch[2] : body), body, markdown: false,
+      };
+    }
+    if (kind === 'skill') {
+      const skill = unwrapEnvelope(body, 'skill');
+      const text = skill ? skill.inner : body;
+      return { who: 'Skill', label: name, status: 'loaded', failed: false, preview: firstLine(text), body: text, markdown: true };
+    }
+    if (kind === 'guardrail-hook') {
+      return { who: 'Guardrail hook', label: name, status: '', failed: false, preview: firstLine(body), body, markdown: false };
+    }
+    // A validator speaks only when the check it runs did not pass.
+    const verdict = unwrapEnvelope(body, 'validation');
+    const text = verdict ? verdict.inner : body;
+    return { who: 'Validator', label: name, status: 'failed', failed: true, preview: firstLine(text), body: text, markdown: false };
   }
 
   window.__appendSpecialist = function(sid, text) {
@@ -8759,6 +8880,26 @@ mod tests {
 		assert!(
 			out.status.success(),
 			"specialist deltas failed:\n{}",
+			String::from_utf8_lossy(&out.stderr)
+		);
+	}
+
+	/// What the agent runtime writes for the model (a background job's output, a
+	/// monitor's batch, a skill, a validator's verdict) shows as a folded card
+	/// without its wrapper; what was written to be read stays a bubble.
+	#[test]
+	fn runtime_messages_fold_into_cards() {
+		let source = format!(
+			"{}\ncheckInjected({});",
+			include_str!("specialist_test.js"),
+			serde_json::to_string(&super::html(50, false)).unwrap(),
+		);
+		let Some(out) = crate::a2ui_js::run_node("injected", &source, &[]) else {
+			return;
+		};
+		assert!(
+			out.status.success(),
+			"injected messages failed:\n{}",
 			String::from_utf8_lossy(&out.stderr)
 		);
 	}
