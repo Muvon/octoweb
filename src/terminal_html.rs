@@ -794,9 +794,10 @@ pub fn html(keybindings_json: &str, shell_theme_json: &str, option_as_meta: bool
     });
   });
 
-  // WebKit can drop the GPU texture behind the shared glyph atlas while the
-  // panel is hidden or the Mac sleeps, without losing the WebGL context, so
-  // panes keep drawing from a half-empty atlas. Rebuilding it redraws every glyph.
+  // When WebKit's GPU process restarts, every pane loses its WebGL context and
+  // the glyph atlas the panes share is wiped. The WebGL addon gives restored
+  // panes a new atlas since 0.20.0-beta.333; before that they stayed blank.
+  // Rebuilding the atlas when the panel gets focus redraws every glyph as well.
   function rebuildGlyphAtlas() {
     panes.forEach(function(p) { if (p.webgl) p.term.clearTextureAtlas(); });
   }
