@@ -310,6 +310,11 @@ enum AppEvent {
 	/// action payload). Completes the `render_ui` call blocked on that
 	/// surface, or — when nothing is waiting — reaches the agent as a prompt.
 	A2uiResolve(String, u64, serde_json::Value),
+	/// The user closed a card without answering it: (call_id, session_id).
+	A2uiSkip(String, u64),
+	/// The user answered the card their chat's turn is blocked on in the
+	/// message box: (call_id, session_id, text).
+	A2uiReply(String, u64, String),
 	OAuthAction {
 		sid: u64,
 		id: String,
@@ -2624,6 +2629,18 @@ fn main() {
 							let sid = v["sid"].as_u64().unwrap_or(0);
 							if !call_id.is_empty() && sid != 0 {
 								let _ = p.send_event(AppEvent::A2uiResolve(call_id, sid, v["action"].clone()));
+							}
+						}
+						Some("a2ui_skip") => {
+							if let (Some(call_id), Some(sid)) = (v["file_id"].as_str(), v["sid"].as_u64()) {
+								let _ = p.send_event(AppEvent::A2uiSkip(call_id.to_owned(), sid));
+							}
+						}
+						Some("a2ui_reply") => {
+							if let (Some(call_id), Some(sid), Some(text)) =
+								(v["file_id"].as_str(), v["sid"].as_u64(), v["text"].as_str())
+							{
+								let _ = p.send_event(AppEvent::A2uiReply(call_id.to_owned(), sid, text.to_owned()));
 							}
 						}
 						Some("a2ui_failed") => {
@@ -5441,11 +5458,22 @@ fn main() {
 	macro_rules! relive_pending_a2ui {
         () => {{
             let ws_id = workspace_manager.active().id.clone();
-            for (call_id, p) in pending_a2ui.iter().filter(|(_, p)| p.workspace_id == ws_id) {
+            // A call that ended by Stop or its timeout stays in the map, but nobody
+            // listens any more: its card is an ordinary open question.
+            for (call_id, p) in pending_a2ui
+                .iter()
+                .filter(|(_, p)| p.workspace_id == ws_id && !p.response.is_closed())
+            {
+                let turn_active = workspace_manager
+                    .active()
+                    .acp_sessions
+                    .iter()
+                    .any(|s| s.id == p.sid && (s.prompt_in_flight || s.turn_started.is_some()));
                 let body = serde_json::json!({
                     "id": call_id,
                     "status": "pending",
                     "await_events": p.await_events,
+                    "holds_turn": turn_active && p.caller_sid == Some(p.sid),
                 });
                 push_a2ui_surface!(p.sid, call_id, &body);
             }
@@ -5464,6 +5492,31 @@ fn main() {
         }};
     }
 
+	/// Close a card in its chat's log, on screen and on disk. `$status` is
+	/// "resolved" for an answer and "skipped" for a skip.
+	macro_rules! close_a2ui_card {
+		($ws_idx:expr, $sid:expr, $call_id:expr, $status:literal, $resolution:expr) => {{
+			let (ws_idx, sid) = ($ws_idx, $sid);
+			let updated = workspace_manager
+				.at_mut(ws_idx)
+				.acp_sessions
+				.iter_mut()
+				.find(|s| s.id == sid)
+				.and_then(|s| close_a2ui_record(s, $call_id, $status, $resolution));
+			if let Some(body) = updated {
+				if ws_idx == workspace_manager.active_index() {
+					push_a2ui_surface!(sid, $call_id, &body);
+				}
+				persist_acp_history(
+					&workspace_manager.at(ws_idx).id,
+					&workspace_manager.at(ws_idx).acp_sessions,
+					workspace_manager.at(ws_idx).acp_active_session_id,
+					cfg.max_acp_session_messages,
+				);
+			}
+		}};
+	}
+
 	/// An elicitation dies with the tool call that raised it, so a surface still
 	/// waiting when the turn ends or the connection drops can no longer be
 	/// answered. Closes those of one chat: each bubble is marked cancelled.
@@ -5478,20 +5531,7 @@ fn main() {
             for call_id in &ended {
                 pending_elicitations.remove(call_id);
                 let resolution = serde_json::json!({"name": "cancelled", "actor": "system"});
-                let updated = workspace_manager
-                    .at_mut(ws_idx)
-                    .acp_sessions
-                    .iter_mut()
-                    .find(|s| s.id == sid)
-                    .and_then(|s| mark_a2ui_resolved(s, call_id, &resolution));
-                if let Some(body) = updated {
-                    if ws_idx == workspace_manager.active_index() {
-                        push_a2ui_surface!(sid, call_id, &body);
-                    }
-                }
-            }
-            if !ended.is_empty() {
-                persist_acp_history(&workspace_manager.at(ws_idx).id, &workspace_manager.at(ws_idx).acp_sessions, workspace_manager.at(ws_idx).acp_active_session_id, cfg.max_acp_session_messages);
+                close_a2ui_card!(ws_idx, sid, call_id, "resolved", &resolution);
             }
         }};
     }
@@ -8712,6 +8752,7 @@ fn main() {
                             "status": "pending",
                             "messages": messages,
                             "await_events": await_events,
+                            "holds_turn": session_id == Some(sid),
                         });
                         // Paint only when this workspace is the one on screen.
                         // Otherwise the bubble is rebuilt from the persisted
@@ -10753,13 +10794,7 @@ fn main() {
                 // across restarts and seeds future sessions. Synthesized prompts
                 // are not something the user typed, so they stay out of it.
                 if !text.is_empty() && shown == text {
-                    if let Some(pos) = ai_prompt_history.iter().position(|p| p == &text) {
-                        ai_prompt_history.remove(pos);
-                    }
-                    ai_prompt_history.insert(0, text.clone());
-                    ai_prompt_history.truncate(cfg.max_ai_prompt_history);
-                    let snapshot = ai_prompt_history.clone();
-                    std::thread::spawn(move || config::save_ai_prompt_history(&snapshot));
+                    remember_ai_prompt(&mut ai_prompt_history, &text, cfg.max_ai_prompt_history);
                 }
                 let mut should_persist = false;
                 let mcp_token = session_spawn_token!(sid);
@@ -10816,8 +10851,19 @@ fn main() {
                         s.reconnect_gen += 1;
                     }
                     if let Some(ref handle) = s.handle {
+                        // A slash command goes out as typed; the note waits for a prompt.
+                        let note = if wants_browser_context(&text) { skipped_cards_note(&mut s.messages) } else { None };
+                        let agent_text = match &note {
+                            Some(note) => format!("{note}\n\n{agent_text}"),
+                            None => agent_text,
+                        };
                         if handle.send_prompt(agent_text, images) {
                             s.prompt_in_flight = true;
+                            if note.is_some() {
+                                for body in s.messages.iter_mut().filter_map(untold_skip) {
+                                    body["resolution"]["told"] = serde_json::Value::Bool(true);
+                                }
+                            }
                         } else {
                             // Channel dead — drop handle so reconnection can re-arm.
                             s.handle = None;
@@ -11748,27 +11794,14 @@ fn main() {
                     if !answered {
                         tracing::warn!(%call_id, "elicitation answer not sent — session has no live connection");
                     }
-                    let updated = workspace_manager
-                        .at_mut(ws_idx)
-                        .acp_sessions
-                        .iter_mut()
-                        .find(|s| s.id == elicitation.sid)
-                        .and_then(|s| mark_a2ui_resolved(s, &call_id, &resolution));
-                    if let Some(body) = updated {
-                        if ws_idx == workspace_manager.active_index() {
-                            push_a2ui_surface!(elicitation.sid, &call_id, &body);
-                        }
-                        persist_acp_history(
-                            &workspace_manager.at(ws_idx).id,
-                            &workspace_manager.at(ws_idx).acp_sessions,
-                            workspace_manager.at(ws_idx).acp_active_session_id,
-                            cfg.max_acp_session_messages,
-                        );
-                    }
+                    close_a2ui_card!(ws_idx, elicitation.sid, &call_id, "resolved", &resolution);
                     return;
                 }
                 let Some(pending) = pending_a2ui.remove(&call_id) else {
                     tracing::debug!(%call_id, "A2UI click with no waiting render_ui call — sending as a prompt");
+                    if let Some(ws_idx) = workspace_manager.index_of_session(click_sid) {
+                        close_a2ui_card!(ws_idx, click_sid, &call_id, "resolved", &action);
+                    }
                     let _ = proxy.send_event(AppEvent::AcpPrompt(
                         click_sid,
                         a2ui_replay_prompt(&action),
@@ -11795,23 +11828,7 @@ fn main() {
                 let Some(ws_idx) = workspace_manager.index_of(&pending.workspace_id) else {
                     return; // workspace deleted mid-flight; sender drops, agent errors
                 };
-                let updated = workspace_manager
-                    .at_mut(ws_idx)
-                    .acp_sessions
-                    .iter_mut()
-                    .find(|s| s.id == pending.sid)
-                    .and_then(|s| mark_a2ui_resolved(s, &call_id, &resolution));
-                if let Some(body) = updated {
-                    if ws_idx == workspace_manager.active_index() {
-                        push_a2ui_surface!(pending.sid, &call_id, &body);
-                    }
-                    persist_acp_history(
-                        &pending.workspace_id,
-                        &workspace_manager.at(ws_idx).acp_sessions,
-                        workspace_manager.at(ws_idx).acp_active_session_id,
-                        cfg.max_acp_session_messages,
-                    );
-                }
+                close_a2ui_card!(ws_idx, pending.sid, &call_id, "resolved", &resolution);
                 // A send error means the agent stopped listening — its call hit
                 // the 30-minute cap, or the process died. Don't swallow the
                 // click: hand it over as a prompt, same as a ghost surface.
@@ -11835,6 +11852,55 @@ fn main() {
                     let _ = sidebar_wv.evaluate_script(&script);
                 }
             }
+            // ── A2UI card closed without an answer ──────────────────────────
+            // Whoever waits on it hears at once. With nobody waiting it starts
+            // no turn: the next prompt tells the agent (`skipped_cards_note`).
+            Event::UserEvent(AppEvent::A2uiSkip(call_id, sid)) => {
+                let Some(ws_idx) = workspace_manager.index_of_session(sid) else {
+                    return;
+                };
+                let told = if let Some(elicitation) = pending_elicitations.remove(&call_id) {
+                    workspace_manager
+                        .at(ws_idx)
+                        .acp_sessions
+                        .iter()
+                        .find(|s| s.id == sid)
+                        .and_then(|s| s.handle.as_ref())
+                        .is_some_and(|handle| {
+                            let cancel = serde_json::json!({"action": a2ui::ELICITATION_CANCEL});
+                            handle.answer_elicitation(elicitation.elicitation_id, cancel)
+                        })
+                } else {
+                    pending_a2ui
+                        .remove(&call_id)
+                        .is_some_and(|p| p.response.send(Ok(serde_json::json!({"skipped": true}))).is_ok())
+                };
+                let resolution = serde_json::json!({"name": "skipped", "actor": "human", "told": told});
+                close_a2ui_card!(ws_idx, sid, &call_id, "skipped", &resolution);
+            }
+
+            // ── A2UI card answered in the message box ───────────────────────
+            // The sidebar has painted the user's words already.
+            Event::UserEvent(AppEvent::A2uiReply(call_id, sid, text)) => {
+                let Some(ws_idx) = workspace_manager.index_of_session(sid) else {
+                    return;
+                };
+                let told = pending_a2ui
+                    .remove(&call_id)
+                    .is_some_and(|p| p.response.send(Ok(serde_json::json!({"reply": text}))).is_ok());
+                if told {
+                    remember_ai_prompt(&mut ai_prompt_history, &text, cfg.max_ai_prompt_history);
+                    if let Some(s) = workspace_manager.at_mut(ws_idx).acp_sessions.iter_mut().find(|s| s.id == sid) {
+                        push_typed_answer(s, text, cfg.max_acp_session_messages);
+                    }
+                } else {
+                    // The call ended meanwhile: an ordinary prompt then.
+                    let _ = proxy.send_event(AppEvent::AcpPrompt(sid, text, vec![], None));
+                }
+                let resolution = serde_json::json!({"name": "reply", "actor": "human"});
+                close_a2ui_card!(ws_idx, sid, &call_id, "resolved", &resolution);
+            }
+
             // ── A2UI control that failed to render ──────────────────────────
             // Nobody can answer a surface through a broken control, so a
             // `render_ui` call blocked on it would sit until its 30-minute cap
@@ -15354,19 +15420,69 @@ fn next_a2ui_call_id() -> String {
 	format!("u_{ms}_{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Flip a persisted A2UI bubble to `resolved` and stamp what the user chose.
+/// Stamp a persisted A2UI card with how the user closed it. Calls that changed
+/// the card after `call_id` close with it: a restored chat goes by the newest.
 /// Returns the updated body so the caller can repaint, or `None` if the
 /// bubble is no longer in the log (trimmed by `max_acp_session_messages`).
-fn mark_a2ui_resolved(s: &mut AcpSession, call_id: &str, resolution: &serde_json::Value) -> Option<serde_json::Value> {
-	let msg = s
-		.messages
+fn close_a2ui_record(
+	s: &mut AcpSession,
+	call_id: &str,
+	status: &str,
+	resolution: &serde_json::Value,
+) -> Option<serde_json::Value> {
+	let at = s.messages.iter().rposition(|m| m.role == "ui" && m.text == call_id)?;
+	let surface = a2ui::surface_of(s.messages[at].a2ui.as_ref()?).map(str::to_string);
+	for body in s.messages[at..].iter_mut().filter_map(|m| m.a2ui.as_mut()) {
+		if a2ui::surface_of(body) == surface.as_deref() {
+			body["status"] = status.into();
+			body["resolution"] = resolution.clone();
+		}
+	}
+	s.messages[at].a2ui.clone()
+}
+
+/// Log what the user typed as the answer to a card, below the text that led to
+/// it. A `code` step still running (its script asked) stays open: its record is
+/// finished by later updates.
+fn push_typed_answer(s: &mut AcpSession, text: String, max_msgs: usize) {
+	if !s.tool_buf.iter().any(|tool| tool.status == "running") {
+		split_agent_segment(s, max_msgs);
+	}
+	push_acp_msg(s, "user", text, max_msgs);
+}
+
+/// The stored body of a card the user skipped, if the agent has not heard of it.
+fn untold_skip(message: &mut config::AcpMessage) -> Option<&mut serde_json::Value> {
+	message
+		.a2ui
+		.as_mut()
+		.filter(|body| body["status"] == "skipped" && body["resolution"]["told"] == false)
+}
+
+/// What the next prompt says about cards skipped while no `render_ui` call was
+/// waiting on them.
+fn skipped_cards_note(messages: &mut [config::AcpMessage]) -> Option<String> {
+	let mut surfaces: Vec<String> = messages
 		.iter_mut()
-		.rev()
-		.find(|m| m.role == "ui" && m.text == call_id)?;
-	let body = msg.a2ui.as_mut()?;
-	body["status"] = serde_json::Value::String("resolved".into());
-	body["resolution"] = resolution.clone();
-	Some(body.clone())
+		.filter_map(untold_skip)
+		.filter_map(|body| a2ui::surface_of(body).map(|id| format!("\"{id}\"")))
+		.collect();
+	surfaces.dedup();
+	(!surfaces.is_empty()).then(|| {
+		format!(
+			"[The user closed these cards without answering: {}. Do not ask the same again unless they bring it up.]",
+			surfaces.join(", ")
+		)
+	})
+}
+
+/// Put a prompt first in the shared assistant history, once, and save it.
+fn remember_ai_prompt(history: &mut Vec<String>, text: &str, max: usize) {
+	history.retain(|p| p != text);
+	history.insert(0, text.to_string());
+	history.truncate(max);
+	let snapshot = history.clone();
+	std::thread::spawn(move || config::save_ai_prompt_history(&snapshot));
 }
 
 /// Upsert an A2UI surface snapshot in the session's message log. Same envelope
@@ -16563,7 +16679,7 @@ mod a2ui_tests {
 		let mut s = session();
 		upsert_a2ui_msg(&mut s, "u_1_0", envelope(), 10);
 		let resolution = json!({"name": "approve", "context": {"reason": "ok"}});
-		let body = mark_a2ui_resolved(&mut s, "u_1_0", &resolution).expect("bubble in log");
+		let body = close_a2ui_record(&mut s, "u_1_0", "resolved", &resolution).expect("bubble in log");
 
 		assert_eq!(body["status"], "resolved");
 		assert_eq!(body["resolution"], resolution);
@@ -16573,7 +16689,46 @@ mod a2ui_tests {
 	#[test]
 	fn resolving_a_trimmed_away_surface_is_not_an_error() {
 		let mut s = session();
-		assert!(mark_a2ui_resolved(&mut s, "u_gone", &json!({"name": "approve"})).is_none());
+		assert!(close_a2ui_record(&mut s, "u_gone", "resolved", &json!({"name": "approve"})).is_none());
+	}
+
+	#[test]
+	fn closing_a_card_closes_its_later_changes_but_no_other_card() {
+		let mut s = session();
+		let body = |id: &str| json!({"status": "pending", "messages": [{"version": "1.0", "updateDataModel": {"surfaceId": id}}]});
+		upsert_a2ui_msg(&mut s, "earlier", body("s1"), 10);
+		upsert_a2ui_msg(&mut s, "asked", body("s1"), 10);
+		upsert_a2ui_msg(&mut s, "other", body("s2"), 10);
+		upsert_a2ui_msg(&mut s, "changed", body("s1"), 10);
+		push_acp_msg(&mut s, "user", "hi".into(), 10);
+		close_a2ui_record(&mut s, "asked", "resolved", &json!({"name": "approve"})).unwrap();
+		let status: Vec<_> = s
+			.messages
+			.iter()
+			.filter_map(|m| m.a2ui.as_ref()?["status"].as_str())
+			.collect();
+		assert_eq!(status, ["pending", "resolved", "pending", "resolved"]);
+	}
+
+	#[test]
+	fn a_typed_answer_lands_below_the_text_that_asked() {
+		let mut s = session();
+		s.agent_buf = "Which one?".into();
+		push_typed_answer(&mut s, "the first".into(), 10);
+		let log: Vec<_> = s.messages.iter().map(|m| m.text.as_str()).collect();
+		assert_eq!(log, ["Which one?", "the first"]);
+		assert!(s.turn_started.is_some(), "the turn goes on");
+	}
+
+	#[test]
+	fn the_agent_hears_once_of_a_skip_nobody_waited_on() {
+		let mut s = session();
+		upsert_a2ui_msg(&mut s, "u_1", envelope(), 10);
+		assert_eq!(skipped_cards_note(&mut s.messages), None, "still open");
+		close_a2ui_record(&mut s, "u_1", "skipped", &json!({"told": true})).unwrap();
+		assert_eq!(skipped_cards_note(&mut s.messages), None, "the waiting call told it");
+		close_a2ui_record(&mut s, "u_1", "skipped", &json!({"told": false})).unwrap();
+		assert!(skipped_cards_note(&mut s.messages).unwrap().contains("\"s1\""));
 	}
 
 	#[test]

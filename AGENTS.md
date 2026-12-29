@@ -124,6 +124,12 @@ for another app, and an error can arrive before or after the reply is registered
 - Every call is answered before its caller gives up (`Origin::deadline`), with status `loading` if the page is still on its way
 - Actions in one tab run one after another (`Turn` in `mcp.rs`); a stopped caller drops the rest of its work (`context.ct` in `call_tool`)
 
+**Cards that wait (`a2uiWaits`, `renderWaiting` in `sidebar_html.rs`):** a `render_ui` card with a button that sends an event stands
+above the message box until the user answers or skips it, one card at a time; a line in the chat holds its place.
+- A skip ends the waiting call with `skipped: true`. With no call waiting it starts no turn: the next prompt tells the agent (`skipped_cards_note`)
+- Text typed while the chat's own turn is blocked on a card (`holds_turn`) goes back as `reply`; attachments and slash commands queue
+- An answered or skipped card is locked. New components or a new `await_events` open it again, a data update alone does not (`a2uiClosedAfter`)
+
 **Typing (`dom_actions::TypeMode`):** the assistant uses a site the way its user does, so `browser_type` and
 `browser_fill_form` type key by key with trusted events at 500–700 characters a minute, and suggestions, input masks and
 as-you-type checks run. Keep these rules:

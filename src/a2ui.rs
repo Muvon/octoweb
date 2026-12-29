@@ -872,6 +872,15 @@ fn surface_message(msg: &Value) -> Option<(&'static str, &str)> {
 	})
 }
 
+/// The surface a stored body draws or changes.
+pub fn surface_of(body: &Value) -> Option<&str> {
+	body["messages"]
+		.as_array()?
+		.iter()
+		.find_map(surface_message)
+		.map(|(_, id)| id)
+}
+
 /// A renderer → agent `error` message (spec `error`).
 fn error_message(code: &str, surface_id: &str, path: &str, message: &str) -> Value {
 	json!({
@@ -1405,6 +1414,8 @@ fn identifier_like(id: &str) -> String {
 /// Button events of an elicitation surface. `elicitation_result` turns them into the MCP action.
 pub const ELICITATION_ACCEPT: &str = "accept";
 pub const ELICITATION_DECLINE: &str = "decline";
+/// Closed without a choice, as MCP tells it apart from a refusal.
+pub const ELICITATION_CANCEL: &str = "cancel";
 
 /// The A2UI messages that show one MCP `elicitation/create` request from `server`: who asks and
 /// its message, a bound field per `requestedSchema` property (form mode) or the link to open (URL

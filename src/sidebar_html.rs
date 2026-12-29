@@ -61,6 +61,8 @@
 ///   { type: "sidebar_resize_end", width }                — apply and persist logical width
 ///   { type: "sidebar_resize_reset" }                     — restore the default width
 ///   { type: "a2ui_resolve",  file_id, sid, action }     — A2UI v1.0 action event → unblocks the waiting render_ui call
+///   { type: "a2ui_skip",     file_id, sid }             — card closed without an answer → unblocks the waiting render_ui call
+///   { type: "a2ui_reply",    file_id, sid, text }       — answer typed in the message box while the turn waits on a card
 ///   { type: "a2ui_open_url", url }                       — A2UI openUrl → open in a browser tab
 ///   { type: "acp_signin", session_id }                   — start Octomind sign-in
 ///   { type: "acp_refresh_account", session_id }          — re-read /usage for the account card
@@ -1389,11 +1391,52 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
      locks under it. Only its content is locked. */
   .msg.ui.resolved .a2ui-modal-overlay { pointer-events: auto; }
   .msg.ui.resolved .a2ui-modal-panel > :not(.a2ui-modal-close) { pointer-events: none; }
-  /* A surface that is holding the agent's turn open wears an accent edge; a
-     surface that is only showing you something stays quiet. The edge is the
-     whole status indicator, which is why there is no header strip. */
-  .msg.ui .msg-bubble { border-left-width: 2px; }
-  .msg.ui.awaiting .msg-bubble { border-left-color: var(--accent); }
+
+  /* ── Cards that wait for the user ───────────────────────────────────────── */
+  /* A card with an unanswered question stands above the message box, one at a
+     time, until it is answered or skipped. A line in the chat holds its place. */
+  #waiting {
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+    max-height: 40vh;
+    border-top: 2px solid var(--accent);
+    outline: none;
+  }
+  #waiting[hidden] { display: none; }
+  #waiting:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  #waiting-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    padding: 6px 12px 2px;
+    font-size: var(--fs-caption);
+  }
+  #waiting-title { flex: 1; min-width: 0; font-weight: 600; color: var(--text-primary); }
+  #waiting-count { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  #waiting-head .a2ui-btn { padding: 3px 10px; font-size: var(--fs-caption); }
+  #waiting.single .waiting-step { display: none; }
+  #waiting-card { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  #waiting-card .msg-label { display: none; }
+  #waiting-card .msg-bubble { border: none; border-radius: 0; background: none; box-shadow: none; }
+  #waiting-card .a2ui-body { padding-top: 6px; }
+  .ask-pointer {
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 5px 10px;
+    border: 1px solid var(--agent-border);
+    border-radius: 10px;
+    background: none;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: var(--fs-caption);
+    text-align: start;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+  .ask-pointer:hover, .ask-pointer:focus-visible { border-color: var(--accent); }
+  .ask-pointer span { color: var(--text-primary); }
   .a2ui-body { padding: 12px 14px; }
   .a2ui-resolved-note {
     padding: 5px 10px;
@@ -1649,7 +1692,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   /* An overlay's z-index counts only inside the layers around it. The dimmed
      card would put later messages over the popup, and #messages the composer. */
   .msg.ui.resolved .msg-bubble:has(.a2ui-modal-overlay) { opacity: 1; }
-  #messages:has(.a2ui-modal-overlay) { z-index: 2; }
+  #messages:has(.a2ui-modal-overlay), #waiting:has(.a2ui-modal-overlay) { z-index: 2; }
   @keyframes a2ui-modal-fade { from { opacity: 0; } to { opacity: 1; } }
   .a2ui-modal-panel {
     position: relative;
@@ -3162,6 +3205,18 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     </div>
   </div>
 
+  <!-- Cards that wait for an answer, one at a time -->
+  <section id="waiting" tabindex="-1" aria-label="Cards waiting for your answer" hidden>
+    <div id="waiting-head">
+      <span id="waiting-title" role="status">Waiting for your answer</span>
+      <button id="waiting-prev" class="a2ui-btn default waiting-step" type="button" aria-label="Previous card">‹</button>
+      <span id="waiting-count" class="waiting-step" aria-live="polite"></span>
+      <button id="waiting-next" class="a2ui-btn default waiting-step" type="button" aria-label="Next card">›</button>
+      <button id="waiting-skip" class="a2ui-btn default" type="button" title="Close without answering. The assistant will know you skipped it">Skip</button>
+    </div>
+    <div id="waiting-card"></div>
+  </section>
+
   <!-- Input -->
   <div id="input-area">
     <div id="cmd-dropdown"></div>
@@ -3299,6 +3354,9 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   const sendBtn        = document.getElementById('send-btn');
   const cmdDropdown    = document.getElementById('cmd-dropdown');
   const queueList      = document.getElementById('queue-list');
+  const waitingEl      = document.getElementById('waiting');
+  const waitingCard    = document.getElementById('waiting-card');
+  const waitingCount   = document.getElementById('waiting-count');
   const inputRow       = document.getElementById('input-row');
   const imagePreview   = document.getElementById('image-preview');
   const fileInputImage = document.getElementById('file-input-image');
@@ -3429,7 +3487,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // ── Welcome screen toggle ─────────────────────────────────────────────
   function updateWelcome() {
     if (!active) return;
-    const hasMessages = active.oauthArea.childElementCount || active.container.querySelector('.msg');
+    const hasMessages = active.oauthArea.childElementCount || active.container.querySelector('.msg, .ask-pointer');
     welcomeEl.classList.toggle('hidden', !!hasMessages);
   }
 
@@ -3567,6 +3625,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       // Stop was pressed: when the turn ends, the queue goes out as one message.
       mergeQueueOnStop: false,
       submitting: false,
+      // The waiting card in front, and its place among them: the next one
+      // takes that place once it is closed.
+      askShown: null,
+      askPlace: 0,
       // input draft (per-session, isolated)
       draft: { sid, text: '', images: [], docs: [], revision: 0, reading: 0, mounted: false },
       inputSelectionStart: 0,
@@ -3765,6 +3827,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     updateSendBtn();
     updateInputLock();
     updateWelcome();
+    renderWaiting();
     restoreSessionScroll(s);
     // Focus always lands in the prompt input after any session switch (manual
     // tab click, Tab/Shift+Tab cycling, or Rust-driven switch after creating
@@ -6433,6 +6496,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       a2uiBubbleByFile.delete(fid);
       if (b.surfaceId != null) a2uiSurfaceIndex.delete(a2uiSurfaceKey(sid, b.surfaceId));
     }
+    renderWaiting();
   }
 
   // Tear a session's rendered history back down to empty. `__addSession` is a
@@ -6456,7 +6520,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     // Nothing mounted yet, so the window starts empty at the end and
     // mountRange back-fills the tail.
     s.renderedFrom = s.log.length;
-    mountRange(s, s.log.length - HISTORY_WINDOW);
+    mountRange(s, Math.min(s.log.length - HISTORY_WINDOW, a2uiOldestWaiting(s)));
     if (sid === activeSid) { updateWelcome(); scrollToBottom(); }
   };
 
@@ -7149,6 +7213,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   });
 
   // ── Send ────────────────────────────────────────────────────────────────
+  // Resolves to true when the draft went out as the answer to a waiting card.
   async function send(injected) {
     if (!active) return;
     const s = active, d = s.draft;
@@ -7190,11 +7255,17 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         return;
       }
       const fullText = docPrefix + text;
+      // The turn is blocked on a card: queued behind it, the words would wait
+      // for a click that may never come. They are the answer.
+      const asked = composing && text && !images.length && !docs.length && !text.startsWith('/')
+        ? a2uiHoldingTurn(s) : null;
 
       // `s` is the session that owned the draft before any extraction await.
       // A session switch cannot redirect the completed prompt.
       if (composing) s.submitting = false;
-      if (!s.busy) {
+      if (asked) {
+        a2uiReply(s, asked, text);
+      } else if (!s.busy) {
         dispatchPromptForSession(s, fullText, images, docs);
       } else if (!composing || s.msgQueue.length < MAX_QUEUE) {
         // A prompt from the page has no draft to stay in: it always queues.
@@ -7239,6 +7310,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         if (globalPromptHistory.length > MAX_PROMPT_HISTORY) globalPromptHistory.pop();
         _ph.setHistory(globalPromptHistory);
       }
+      return !!asked;
     } finally {
       if (composing) s.submitting = false;
     }
@@ -7285,7 +7357,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (e.key !== 'Tab' && e.key !== 'Escape') return;
     if (isImeKey(e)) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
-    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
+    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #waiting, #session-create-panel, .session-rename')) return;
     // Esc stops a turn in flight. Every nested Esc handler (slash-command
     // dropdown, tag suggestions, chat search, A2UI modal, rename) runs first
     // and calls preventDefault, so this only fires when nothing else claimed
@@ -7299,12 +7371,17 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (sendBtn.classList.contains('stop-mode')) { e.preventDefault(); stop(); }
       return;
     }
-    // Shift+Tab from the composer can reach a sign-in card without a pointer.
+    // Shift+Tab from the composer can reach a sign-in or waiting card without a pointer.
     if (e.shiftKey && e.target === input && active) {
       const signIn = active.oauthArea.querySelector('.primary[aria-disabled="false"]');
       if (signIn) {
         e.preventDefault();
         signIn.focus();
+        return;
+      }
+      if (!waitingEl.hidden) {
+        e.preventDefault();
+        waitingEl.focus();
         return;
       }
     }
@@ -7315,12 +7392,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // running it sends like Enter. On the document: a full queue disables the input.
   document.addEventListener('keydown', async e => {
     if (e.key !== 'Enter' || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isImeKey(e)) return;
-    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #session-create-panel, .session-rename')) return;
+    if (e.target && e.target.closest && e.target.closest('.oauth-card, .a2ui-body, #waiting, #session-create-panel, .session-rename')) return;
     e.preventDefault();
     const s = active;
     if (!s) return;
-    await send();
-    if (active === s && s.busy && s.msgQueue.length) stop();
+    // Stopping now would throw away the answer the turn has just been given.
+    const answered = await send();
+    if (!answered && active === s && s.busy && s.msgQueue.length) stop();
   });
   input.addEventListener('keydown', e => {
     if (_ph.isInSearchMode() || isImeKey(e)) return;
@@ -7610,6 +7688,71 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     if (a.hidden != null && a2uiTruthy(a2uiResolveValue(a.hidden, scope))) el.setAttribute('aria-hidden', 'true');
   }
 
+  // The children of a Card, Column, Row or List: a static id list, or a v1.0
+  // ChildList template ({componentId, path}). Returns [def, scope] pairs so
+  // template rows carry their own item scope.
+  function a2uiChildNodes(block, def, scope) {
+    const out = [];
+    if (def.component === 'Card') {
+      const c = typeof def.child === 'string' ? block.componentsMap.get(def.child) : null;
+      return c ? [[c, scope]] : out;
+    }
+    const ch = def.children;
+    if (Array.isArray(ch)) {
+      for (const id of ch) {
+        if (typeof id !== 'string') continue;
+        const c = block.componentsMap.get(id);
+        if (c) out.push([c, scope]);
+      }
+    } else if (ch && typeof ch === 'object' && typeof ch.componentId === 'string') {
+      const childPath = typeof ch.path === 'string' ? ch.path : '';
+      const items = a2uiResolveValue({ '@path': childPath }, scope);
+      const listModelPath = a2uiPathOf({ '@path': childPath }, scope);
+      const tpl = block.componentsMap.get(ch.componentId);
+      if (Array.isArray(items) && tpl) {
+        items.forEach((item, i) => {
+          const base = listModelPath === '/' ? '' : listModelPath;
+          const itemModelPath = typeof listModelPath === 'string' ? base + '/' + i : null;
+          out.push([tpl, {
+            root: scope.root,
+            local: item,
+            index: i,
+            rowKey: itemModelPath || i,
+            modelPath: itemModelPath,
+          }]);
+        });
+      }
+    }
+    return out;
+  }
+
+  function a2uiRootScope(block) { return { root: block.dataModel, local: null, modelPath: null }; }
+
+  // Whether a click on this Button answers the agent. One with a function call
+  // runs it here instead, such as opening a link.
+  function a2uiAnswers(def) {
+    const action = def.action || {};
+    return !!(action.event && action.event.name) && !(action.functionCall && action.functionCall['@call']);
+  }
+
+  // Whether a card still asks something: a button on it, also one in a popup or
+  // behind a tab, sends an answer and the user has not answered or skipped it.
+  function a2uiWaits(block) {
+    if (block.deleted || block.closed) return false;
+    const asks = (def, scope) => {
+      if (!def) return false;
+      if (def.component === 'Button') return a2uiAnswers(def);
+      // A Modal's trigger only opens the popup.
+      if (def.component === 'Modal') return asks(block.componentsMap.get(def.content), scope);
+      if (def.component === 'Tabs') {
+        return (Array.isArray(def.tabs) ? def.tabs : [])
+          .some(tab => tab && asks(block.componentsMap.get(tab.child), scope));
+      }
+      return a2uiChildNodes(block, def, scope).some(([child, inner]) => asks(child, inner));
+    };
+    return asks(block.componentsMap.get('root'), a2uiRootScope(block));
+  }
+
   // Builds a fresh DOM tree from `def` and its children-by-id refs in
   // `block.componentsMap`. Re-rendered on every mutation — components are
   // small enough (typical surface: <20 nodes) that we don't need a smart diff.
@@ -7622,46 +7765,10 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const valueRaw = r(def.value);
     const path = a2uiPathOf(def.value, scope);
 
-    // A static id list, or a v1.0 ChildList template ({componentId, path}).
-    // Returns [def, scope] pairs so template rows carry their own item scope.
-    function childNodes() {
-      const out = [];
-      if (type === 'Card' && typeof def.child === 'string') {
-        const c = block.componentsMap.get(def.child);
-        if (c) out.push([c, scope]);
-      }
-      const ch = type === 'Card' ? null : def.children;
-      if (Array.isArray(ch)) {
-        for (const id of ch) {
-          if (typeof id !== 'string') continue;
-          const c = block.componentsMap.get(id);
-          if (c) out.push([c, scope]);
-        }
-      } else if (ch && typeof ch === 'object' && typeof ch.componentId === 'string') {
-        const childPath = typeof ch.path === 'string' ? ch.path : '';
-        const items = r({ '@path': childPath });
-        const listModelPath = a2uiPathOf({ '@path': childPath }, scope);
-        const tpl = block.componentsMap.get(ch.componentId);
-        if (Array.isArray(items) && tpl) {
-          items.forEach((item, i) => {
-            const base = listModelPath === '/' ? '' : listModelPath;
-            const itemModelPath = typeof listModelPath === 'string' ? base + '/' + i : null;
-            out.push([tpl, {
-              root: scope.root,
-              local: item,
-              index: i,
-              rowKey: itemModelPath || i,
-              modelPath: itemModelPath,
-            }]);
-          });
-        }
-      }
-      return out;
-    }
     // `weight` is only meaningful on a direct child of a Row or Column, so the
     // parent applies it here rather than in a2uiRenderNode.
     function appendKids(el, weighted) {
-      for (const pair of childNodes()) {
+      for (const pair of a2uiChildNodes(block, def, scope)) {
         const node = a2uiRenderNode(block, pair[0], pair[1]);
         const weight = Number(pair[0].weight);
         if (weighted && node.nodeType === 1 && pair[0].weight != null && isFinite(weight)) {
@@ -7842,6 +7949,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       btn.type = 'button';
       btn.className = 'a2ui-btn ' + a2uiPick(def.variant, A2UI_BUTTON_VARIANTS, 'default');
       btn.appendChild(a2uiRenderNode(block, inner, scope));
+      if (a2uiAnswers(def)) btn.dataset.answers = '';
       // A failing error-severity check disables the Button; the first failing
       // message is its tooltip. Repainted from a2uiRefreshBoundOutputs on every
       // edit, so it follows the user's typing without rebuilding the inputs.
@@ -7862,6 +7970,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           a2uiWithActivation(() => r(action.functionCall));
           return;
         }
+        if (block.closed) return;
         const ev = action.event;
         const context = {};
         for (const k in (ev.context || {})) context[k] = r(ev.context[k]);
@@ -7886,20 +7995,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           sid: block.sid,
           action: actionPayload,
         }));
-        // Optimistic lock on the bubble. The answer is given, so a popup it was
-        // given in closes.
-        block.resolved = true;
-        block.modalState = {};
-        a2uiRerender(block);
-        // Mark the SESSION busy too — the agent is about to process this click
-        // and may take time. Without this the input box stays enabled, no
-        // thinking indicator shows, and the stop button is missing. Same UX as
-        // a typed prompt.
-        const liveSession = sessions.get(block.sid);
-        if (liveSession) {
-          liveSession.busy = true;
-          window.__setThinking(liveSession.sid, true);
-        }
+        a2uiAnswered(block);
       });
       return btn;
     }
@@ -8225,6 +8321,8 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       const key = a2uiInstanceKey(def, scope);
       if (triggerDef) {
         const trig = a2uiRenderNode(block, triggerDef, scope);
+        // It only opens the popup, so it keeps working on a closed card.
+        if (trig.dataset) delete trig.dataset.answers;
         // Capture on the wrapper runs before the trigger's handlers and stops
         // them. The overlay is also inside the wrapper, so only clicks that
         // land on the trigger are taken.
@@ -8292,6 +8390,24 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
   // Focus survival across a full surface rebuild. Anchors on the owning
   // component's id rather than the element itself, which is gone by then.
   const A2UI_CONTROLS = 'input, textarea, select, button';
+  // The user answered, by a button or in words: the card closes, with a popup
+  // the answer was given in, and is locked until the agent has worked on it.
+  function a2uiAnswered(block) {
+    block.closed = 'answered';
+    block.resolved = true;
+    block.modalState = {};
+    a2uiRerender(block);
+    // Mark the SESSION busy too — the agent is about to process the answer
+    // and may take time. Without this the input box stays enabled, no
+    // thinking indicator shows, and the stop button is missing. Same UX as
+    // a typed prompt.
+    const s = sessions.get(block.sid);
+    if (s) {
+      s.busy = true;
+      window.__setThinking(s.sid, true);
+    }
+  }
+
   function captureA2uiFocus(body) {
     const act = document.activeElement;
     if (!act || !body.contains(act)) return null;
@@ -8322,29 +8438,157 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     }
   }
 
+  // ── Cards that wait for the user ──────────────────────────────────────
+  // What a record leaves a card as: 'answered', 'skipped', or null while it is
+  // open. New components or a new wait ask again; a data update alone does not.
+  function a2uiClosedAfter(closed, payload) {
+    if (payload.status === 'skipped') return 'skipped';
+    if (payload.status && payload.status !== 'pending') return 'answered';
+    const asks = (payload.await_events || []).length > 0
+      || (payload.messages || []).some(m => m && (m.createSurface || m.updateComponents));
+    return asks ? null : closed;
+  }
+
+  // Index of the oldest log record whose card still waits, so that a replay
+  // mounts that far back. The log's length when none does.
+  function a2uiOldestWaiting(s) {
+    const cards = new Map();
+    s.log.forEach((rec, at) => {
+      const messages = rec.role === 'ui' && rec.a2ui && rec.a2ui.messages;
+      if (!Array.isArray(messages) || messages.some(m => !m || m.version !== '1.0')) return;
+      const id = a2uiSniffSurfaceId(rec.a2ui);
+      if (id == null) return;
+      const card = cards.get(id) || { surfaceId: id, componentsMap: new Map(), dataModel: {}, closed: null, version: 0 };
+      cards.set(id, card);
+      card.at = at;
+      card.closed = a2uiClosedAfter(card.closed, rec.a2ui);
+      // A copy: updates write into the data model, which here is the log's own.
+      a2uiApplyMessages(card, JSON.parse(JSON.stringify(messages)));
+    });
+    const waiting = Array.from(cards.values()).filter(a2uiWaits).map(card => card.at);
+    a2uiDrainErrors(); // The card's own paint reports them.
+    return Math.min(s.log.length, ...waiting);
+  }
+
+  // The waiting cards of a chat, the newest first.
+  function waitingCards(s) {
+    return Array.from(a2uiBlocks.values())
+      .filter(block => block.sid === s.sid && block.pointer)
+      .sort((a, b) => b.pointer.dataset.logIndex - a.pointer.dataset.logIndex);
+  }
+
+  function renderWaiting() {
+    const cards = active ? waitingCards(active) : [];
+    waitingEl.hidden = !cards.length;
+    if (!cards.length) {
+      waitingCard.replaceChildren();
+      if (active) { active.askShown = null; active.askPlace = 0; }
+      return;
+    }
+    let at = cards.indexOf(active.askShown);
+    if (at < 0) at = Math.min(active.askPlace, cards.length - 1);
+    active.askShown = cards[at];
+    active.askPlace = at;
+    waitingEl.classList.toggle('single', cards.length === 1);
+    const count = (at + 1) + ' of ' + cards.length;
+    if (waitingCount.textContent !== count) waitingCount.textContent = count;
+    // Only a different card is put in: moving one drops its focus and scroll.
+    const wrap = a2uiBubbleByFile.get(cards[at].fileId);
+    if (waitingCard.firstChild !== wrap) {
+      waitingCard.replaceChildren(wrap);
+      waitingCard.scrollTop = 0;
+    }
+    scrollToBottom(); // The chat got shorter: keep a reader at its end there.
+  }
+
+  function showWaiting(block) {
+    active.askShown = block;
+    renderWaiting();
+  }
+
+  // Filling in a field or reading a popup: another card must not take its place.
+  function usingWaiting() {
+    const at = document.activeElement;
+    return (at !== waitingEl && waitingEl.contains(at)) || !!waitingEl.querySelector('.a2ui-modal-overlay');
+  }
+
+  function stepWaiting(by) {
+    const cards = waitingCards(active);
+    showWaiting(cards[(cards.indexOf(active.askShown) + by + cards.length) % cards.length]);
+  }
+  document.getElementById('waiting-prev').addEventListener('click', () => stepWaiting(-1));
+  document.getElementById('waiting-next').addEventListener('click', () => stepWaiting(1));
+
+  // Closed without an answer. A `render_ui` call waiting on the card returns;
+  // otherwise it starts no turn, and the agent hears of it with the next prompt.
+  document.getElementById('waiting-skip').addEventListener('click', () => {
+    const block = active.askShown;
+    window.ipc.postMessage(JSON.stringify({
+      type: 'a2ui_skip', file_id: block.pollFileId || block.fileId, sid: block.sid,
+    }));
+    block.closed = 'skipped';
+    block.modalState = {};
+    a2uiRerender(block);
+  });
+
+  // The card this chat's own turn is blocked on; the one in front if several.
+  function a2uiHoldingTurn(s) {
+    const holding = waitingCards(s).filter(block => block.pollFileId && block.holdsTurn);
+    return holding.includes(s.askShown) ? s.askShown : holding[0];
+  }
+
+  function a2uiReply(s, block, text) {
+    appendMessage(s, 'user', text);
+    window.ipc.postMessage(JSON.stringify({ type: 'a2ui_reply', file_id: block.pollFileId, sid: s.sid, text }));
+    a2uiAnswered(block);
+  }
+
+  // Puts a card where it belongs: above the message box while it waits, with a
+  // line holding its place in the chat; in the chat otherwise.
+  function a2uiPlace(block, wrap) {
+    const waits = a2uiWaits(block);
+    if (waits && !block.pointer) {
+      const pointer = document.createElement('button');
+      pointer.type = 'button';
+      pointer.className = 'ask-pointer';
+      pointer.dataset.logIndex = wrap.dataset.logIndex;
+      pointer.append('Waiting for your answer: ', document.createElement('span'));
+      pointer.addEventListener('click', () => {
+        showWaiting(block);
+        waitingEl.focus();
+      });
+      wrap.replaceWith(pointer);
+      block.pointer = pointer;
+    } else if (!waits && block.pointer) {
+      wrap.dataset.logIndex = block.pointer.dataset.logIndex;
+      block.pointer.replaceWith(wrap);
+      block.pointer = null;
+    }
+    if (block.pointer) {
+      const text = Array.from(wrap.querySelectorAll('.a2ui-text'), el => el.textContent.trim()).find(Boolean) || 'Card';
+      block.pointer.lastChild.textContent = text.split('\n')[0];
+    }
+  }
+
   function a2uiRerender(block) {
     const wrap = a2uiBubbleByFile.get(block.fileId);
     if (!wrap) return;
     // deleteSurface → remove the bubble entirely and drop from all indices.
     if (block.deleted) {
-      wrap.remove();
+      (block.pointer || wrap).remove();
       a2uiBubbleByFile.delete(block.fileId);
       a2uiBlocks.delete(block.fileId);
       if (block.surfaceId != null && block.sid != null) {
         a2uiSurfaceIndex.delete(a2uiSurfaceKey(block.sid, block.surfaceId));
       }
       const s = sessions.get(block.sid);
-      if (s && s.sid === activeSid) { updateWelcome(); scrollToBottom(); }
+      if (s && s.sid === activeSid) { renderWaiting(); updateWelcome(); scrollToBottom(); }
       return;
     }
+    const focusWasInside = waitingEl.contains(document.activeElement);
     wrap.classList.toggle('resolved', !!block.resolved);
-    // The one state worth showing: this surface is holding the agent's turn
-    // open until you answer it. Everything else is output, and output does not
-    // need a badge. `surfaceId` is debugging detail, so it goes on the tooltip
-    // rather than into a strip of chrome above every card.
-    const awaiting = block.live && !block.resolved
-      && Array.isArray(block.awaitEvents) && block.awaitEvents.length > 0;
-    wrap.classList.toggle('awaiting', awaiting);
+    // `surfaceId` is debugging detail, so it goes on the tooltip rather than
+    // into a strip of chrome above every card.
     if (block.surfaceId) wrap.title = block.surfaceId;
     const body = wrap.querySelector('.a2ui-body');
     if (body) {
@@ -8355,12 +8599,13 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
         // this focus restoration is only for genuine structural replacement.
         const restore = captureA2uiFocus(body);
         body.innerHTML = '';
-        body.appendChild(a2uiRenderNode(block, rootDef, {
-          root: block.dataModel,
-          local: null,
-          modelPath: null,
-        }));
+        body.appendChild(a2uiRenderNode(block, rootDef, a2uiRootScope(block)));
         restoreA2uiFocus(body, restore);
+        // A closed card is a record of what was asked. Its links, tabs and
+        // popups keep working.
+        if (block.closed) {
+          for (const el of body.querySelectorAll('input, textarea, select, .a2ui-chip, [data-answers]')) el.disabled = true;
+        }
       } else if (body.childNodes.length === 0) {
         // Only render the empty placeholder if this bubble has never had a
         // root. Once we've shown something useful we KEEP it on screen even
@@ -8379,6 +8624,18 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     // envelope from the agent lifts the lock; deleteSurface tears it down.
     const stale = wrap.querySelector('.a2ui-resolved-note');
     if (stale) stale.remove();
+    if (block.closed === 'skipped') {
+      const note = document.createElement('div');
+      note.className = 'a2ui-resolved-note';
+      note.textContent = 'You skipped this.';
+      wrap.querySelector('.msg-bubble').appendChild(note);
+    }
+    a2uiPlace(block, wrap);
+    if (block.sid !== activeSid) return;
+    renderWaiting();
+    // The pressed button left with its card: go on to the next one, or back to
+    // the message box.
+    if (focusWasInside && !waitingEl.contains(document.activeElement)) (waitingEl.hidden ? input : waitingEl).focus();
   }
 
   function a2uiEnsureBlock(sid, fileId, ts) {
@@ -8399,13 +8656,20 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       dataModel: {},
       // v1.0 `sendDataModel`, default false — see a2uiApplyMessages.
       sendDataModel: false,
-      awaitEvents: [],
       resolved: false,
+      // How the user closed the card: 'answered', 'skipped', or null while it
+      // is open. Unlike `resolved`, which locks it only while the agent works.
+      closed: null,
+      // The line in the chat that stands in for the card while it waits above
+      // the message box; null while the card itself is in the chat.
+      pointer: null,
       // The fileId of the envelope a render_ui call is waiting on, used as the
       // preferred key when reporting a click. `null` after replay, after a
       // fire-and-forget update, or once the call completed — the click then
       // reports this block's own fileId and Rust resolves or forwards it.
       pollFileId: null,
+      // That call blocks this chat's own turn, not some other agent's.
+      holdsTurn: false,
       // True once a live agent produced an envelope for this block (sticky).
       // Only affects whether a terminal envelope locks the card — click
       // routing no longer depends on it.
@@ -8457,6 +8721,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       const named = rec.a2ui.messages.filter(m => m && m.version === '1.0'
         && a2uiSniffSurfaceId({ messages: [m] }) === surfaceId);
       a2uiApplyMessages(block, named);
+      if (named.length) block.closed = a2uiClosedAfter(block.closed, rec.a2ui);
     }
   }
 
@@ -8626,14 +8891,16 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       return;
     }
     let block = a2uiBlocks.get(fileId);
+    const drawn = !!block;
     // A known call without a card of its own: later calls changed or deleted
     // the surface. Its answer locks the card and leaves the content alone.
     if (!block && !replaying && logged >= 0) {
-      sess.log[logged].a2ui = payload;
+      sess.log[logged].a2ui = { ...sess.log[logged].a2ui, ...payload };
       const newer = a2uiBlocks.get(a2uiSurfaceIndex.get(a2uiSurfaceKey(sid, newSurfaceId)));
       if (newer && newer.pollFileId === fileId) {
         newer.pollFileId = null;
-        newer.resolved = newer.live;
+        newer.resolved = newer.live && payload.status === 'resolved';
+        newer.closed = a2uiClosedAfter(newer.closed, payload);
         a2uiRerender(newer);
       }
       return;
@@ -8655,7 +8922,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
           // the surface first appeared, possibly far up the scrollback, and
           // the user never sees it.
           if (sess) {
-            mountMsg(sess, wrap);
+            mountMsg(sess, block.pointer || wrap);
             const time = wrap.querySelector('.msg-time');
             if (time) time.textContent = fmtTime((typeof ts === 'number' && ts > 0) ? new Date(ts) : new Date());
           }
@@ -8668,7 +8935,6 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
       if (!block) return;
       a2uiFoldEarlierRecords(block, sid, fileId, newSurfaceId, payload);
     }
-    if (Array.isArray(payload.await_events)) block.awaitEvents = payload.await_events;
     // `live` is sticky-on: once we've seen a live envelope for this block
     // (or a same-surfaceId block we just rebound from), the surface is
     // wired into a running agent and clicks can resolve normally. Replays
@@ -8683,6 +8949,7 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const isPendingEarly = !incomingStatusEarly || incomingStatusEarly === 'pending';
     if (awaiting && isPendingEarly && isLive) {
       block.pollFileId = fileId;
+      block.holdsTurn = payload.holds_turn === true;
     }
     // Pin surfaceId on the block BEFORE applying messages — a deleteSurface
     // that lands on a fresh (never-seen-createSurface) block must still match
@@ -8701,13 +8968,17 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     const incomingStatus = payload && payload.status;
     const isTerminal = incomingStatus === 'resolved'
                     || incomingStatus === 'expired'
-                    || incomingStatus === 'cancelled';
+                    || incomingStatus === 'cancelled'
+                    || incomingStatus === 'skipped';
     if (!isTerminal) {
       block.resolved = false;
     }
-    a2uiApplyMessages(block, payload.messages || []);
+    block.closed = a2uiClosedAfter(block.closed, payload);
+    // The end of a call changes only the card's state. Its messages are on the
+    // card already, and applying them again would empty a form the user filled in.
+    if (!isTerminal || !drawn) a2uiApplyMessages(block, payload.messages || []);
     if (isTerminal && block.live) {
-      block.resolved = true;
+      block.resolved = incomingStatus !== 'skipped';
     } else if (isTerminal) {
       // Ghost surface arriving with terminal status — keep clickable.
       block.resolved = false;
@@ -8721,13 +8992,18 @@ pub fn html(max_ai_prompt_history: usize, account_expanded: bool) -> String {
     // Mirror Rust's `upsert_a2ui_msg`: one log record per call id, updated in
     // place, so a surface is searchable and survives a window re-render.
     if (sess && !replaying) {
-      if (logged >= 0) sess.log[logged].a2ui = payload;
+      // A push that only marks a card live again carries no messages.
+      if (logged >= 0) sess.log[logged].a2ui = { ...sess.log[logged].a2ui, ...payload };
       else sess.log.push({ role: 'ui', text: fileId, ts: Date.now(), a2ui: payload });
       // A new call brings its card to the user, also one who scrolled up; a
       // chat in the background opens on it. After the render: a scroll before
       // it stops above a card that was still empty.
       if (logged < 0 && !block.deleted) {
-        if (sid === activeSid) scrollToBottom(true);
+        if (block.pointer) {
+          // It stands above the message box, wherever the chat is scrolled.
+          if (sid !== activeSid) sess.askShown = block;
+          else if (!usingWaiting()) showWaiting(block);
+        } else if (sid === activeSid) scrollToBottom(true);
         else sess.atBottom = true;
       }
     }

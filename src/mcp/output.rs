@@ -1439,14 +1439,20 @@ pub struct UiAnswer {
 	/// The surface's data model: every bound field with what the user entered.
 	#[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
 	pub data: serde_json::Map<String, serde_json::Value>,
+	/// The user closed the card without answering.
+	#[serde(default, skip_serializing_if = "is_false")]
+	pub skipped: bool,
+	/// The user typed this in the chat instead of using a button.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub reply: Option<String>,
 	/// Renderer functions the surface may not call, as A2UI error responses.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub refused: Vec<serde_json::Value>,
 }
 
 impl UiAnswer {
-	/// From the A2UI `action` message (`a2ui::action_message`), or the acknowledgement of a
-	/// surface nobody waits on.
+	/// From the A2UI `action` message (`a2ui::action_message`), `{"skipped": true}`,
+	/// `{"reply": text}`, or the acknowledgement of a surface nobody waits on.
 	pub fn from_message(message: &serde_json::Value) -> Self {
 		let map = |value: &serde_json::Value| value.as_object().cloned().unwrap_or_default();
 		let action = &message["action"];
@@ -1456,6 +1462,8 @@ impl UiAnswer {
 			context: map(&action["context"]),
 			data: map(&message["metadata"]["a2uiRendererDataModel"]["surfaces"]
 				[action["surfaceId"].as_str().unwrap_or_default()]),
+			skipped: message["skipped"] == true,
+			reply: message["reply"].as_str().map(str::to_string),
 			refused: Vec::new(),
 		}
 	}
@@ -1881,6 +1889,13 @@ mod tests {
 		assert_eq!(answer.source.as_deref(), Some("opt_a"));
 		assert_eq!(answer.context["to"], "anna");
 		assert_eq!(answer.data["note"], "hi");
+		let skipped = UiAnswer::from_message(&json!({"skipped": true}));
+		assert_eq!(serde_json::to_value(skipped).unwrap(), json!({"skipped": true}));
+		let typed = UiAnswer::from_message(&json!({"reply": "make it shorter"}));
+		assert_eq!(
+			serde_json::to_value(typed).unwrap(),
+			json!({"reply": "make it shorter"})
+		);
 		let shown = UiAnswer::from_message(&json!({"ok": true, "surfaceCallId": "c1"}));
 		assert_eq!(serde_json::to_value(shown).unwrap(), json!({}));
 	}
