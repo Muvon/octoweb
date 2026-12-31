@@ -10,7 +10,7 @@ Octoweb updates itself with [Sparkle 2](https://sparkle-project.org). It checks 
 | Framework | Sparkle 2.10.0, the official release archive. `build.sh` downloads it once, checks its pinned SHA-256 and unpacks it into `<cargo target dir>/sparkle/2.10.0/`. Release builds embed `Sparkle.framework` in `Contents/Frameworks` |
 | Settings | `assets/Info.plist`: `SUFeedURL`, `SUPublicEDKey`, `SUEnableAutomaticChecks`, `SUScheduledCheckInterval` (86400 s), `SUAutomaticallyUpdate` |
 | Feed (appcast) | `https://octoweb.xyz/appcast.xml`, the file `octoweb-web/static/appcast.xml`, live when the site deploys |
-| Update files | `https://cdn.octoweb.xyz/<major>/Octoweb-<version>.dmg` (R2). The website's `/download` is a Pages Function (`octoweb-web/functions/download/index.ts`) that redirects to the same file for the Pages env var `VERSION` |
+| Update files | `https://cdn.octoweb.xyz/<major>/Octoweb-<version>.dmg` (R2). The website's `/download` is a Pages Function (`octoweb-web/functions/download/index.ts`) that redirects to the newest file in `appcast.xml` |
 | Publishing | `release.sh` |
 
 **Loaded, not linked.** The binary does not link Sparkle. At startup `updates::start()` reads `SUFeedURL` and `SUPublicEDKey` from the bundle. When both are set it loads `Contents/Frameworks/Sparkle.framework` with `NSBundle` and looks its classes up by name. A `cargo run` binary, CI's test builds and the tar.gz archives of 0.18.1 and earlier have no framework, so they start as before with the updater off. The log says why: `updates off: …`.
@@ -87,7 +87,7 @@ Do these steps once, on the Mac you release from. **The octoweb key already exis
 ## Publishing a release
 
 1. Bump the version in `Cargo.toml` and `assets/Info.plist` (they must match), write its `CHANGELOG.md` section (Sparkle shows that section, as Markdown, in the update window), commit, and push the tag (`<version>`, no `v`). CI (`.github/workflows/release.yml`) checks the tag against `Cargo.toml`, builds with `./build.sh --sign` (build, embed and sign Sparkle, sign, DMG, notarize, staple) and attaches the DMG to a **draft** GitHub release.
-2. Fetch CI's DMG and publish it: `git pull`, `gh release download <version> --repo Muvon/octoweb --pattern '*.dmg' --dir dist`, then `./release.sh --skip-build`. (Without CI: plain `./release.sh` builds locally first.) The script:
+2. Fetch CI's DMG and publish it: `git pull`, `./release.sh --download`. It waits for the build of the tag and takes the DMG from the draft release; `--download --dry-run` stops before the upload, to try the DMG first. (Without CI: plain `./release.sh` builds locally first.) The script:
    - checks the public key, that `Cargo.toml` and Info.plist agree, the bucket and the web checkout, and refuses a version already in the appcast or already on the CDN (a shipped DMG is never replaced);
    - without `--skip-build`, runs `./build.sh --sign`; either way it checks the staple;
    - copies the DMG, the live `octoweb-web/static/appcast.xml` and this version's `CHANGELOG.md` section to a temp folder;
@@ -96,10 +96,9 @@ Do these steps once, on the Mac you release from. **The octoweb key already exis
    - only then writes the new appcast to `octoweb-web/static/appcast.xml`.
 
    `generate_appcast` comes from the Sparkle archive `build.sh` unpacks, so the release Mac needs one local release build (`./build.sh --no-dmg`) before the first `--skip-build`.
-3. In Cloudflare Pages → octoweb → Settings → Environment variables, set `VERSION` to the new version. The `/download` redirect uses it.
-4. Commit `static/appcast.xml` in octoweb-web and push to master. The Deploy workflow publishes it, and the update goes live with the site.
-5. Check that it's live: `curl -s https://octoweb.xyz/appcast.xml | grep <version>`. In an installed older version, use Check for Updates….
-6. Publish the draft GitHub release. That fires `notify-tap.yml`, and the tap's `update-octoweb.yml` bumps the cask from the CDN DMG — the same file Sparkle signed. No GitHub release? `gh workflow run notify-tap.yml --repo Muvon/octoweb -f version=<version>`.
+3. After the upload the script commits and pushes `static/appcast.xml` in octoweb-web, publishes the draft GitHub release and waits until `https://octoweb.xyz/appcast.xml` offers the version. It starts only when that checkout is on `master` and level with GitHub, so nothing else goes out with the push. The website's `/download` reads the same file. After `--skip-build` or a local build these steps are yours: the script prints them.
+4. In an installed older version, use Check for Updates….
+5. The published GitHub release fires `notify-tap.yml`, and the tap's `update-octoweb.yml` bumps the cask from the CDN DMG — the same file Sparkle signed. No GitHub release? `gh workflow run notify-tap.yml --repo Muvon/octoweb -f version=<version>`.
 
 Never upload a DMG by hand, and never upload one again after signing. Only `release.sh` uploads, and only the file it just signed: the appcast carries that file's signature and length, so a different file fails verification on every Mac.
 

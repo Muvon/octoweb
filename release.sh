@@ -4,9 +4,10 @@
 # CDN, and write the new appcast into the website checkout.
 # Usage:
 #   ./release.sh               — build with ./build.sh --sign, then publish
-#   ./release.sh --skip-build  — publish the notarized DMG already in dist/, e.g. the one
-#                                CI attached to the draft release for the tag:
-#                                gh release download <version> --repo Muvon/octoweb --pattern '*.dmg' --dir dist
+#   ./release.sh --download    — the whole way after the tag is pushed: wait for CI, take its notarized
+#                                DMG from the draft release, publish it, publish the release, commit
+#                                and push the appcast in octoweb-web, wait until the site offers it
+#   ./release.sh --skip-build  — publish the notarized DMG already in dist/, and nothing after that
 #   ./release.sh --dry-run     — sign and write the appcast to a temp folder; upload nothing
 # Environment:
 #   OCTOWEB_R2_BUCKET    R2 bucket behind cdn.octoweb.xyz (required unless --dry-run)
@@ -22,6 +23,7 @@ APP_NAME="Octoweb"
 CDN_BASE="https://cdn.octoweb.xyz"
 SITE_URL="https://octoweb.xyz"
 KEY_ACCOUNT="octoweb"
+REPO="Muvon/octoweb"
 # The archive build.sh downloads; keep in step with SPARKLE_VERSION there.
 SPARKLE_VERSION="2.10.0"
 
@@ -34,8 +36,10 @@ WRANGLER="${WRANGLER:-bunx wrangler}"
 
 SKIP_BUILD=false
 DRY_RUN=false
+DOWNLOAD=false
 for arg in "$@"; do
   [[ "$arg" == "--skip-build" ]] && SKIP_BUILD=true
+  [[ "$arg" == "--download" ]] && DOWNLOAD=true && SKIP_BUILD=true
   [[ "$arg" == "--dry-run" ]] && DRY_RUN=true
 done
 
@@ -59,6 +63,29 @@ $DRY_RUN || [ -n "${OCTOWEB_R2_BUCKET:-}" ] || fail "Set OCTOWEB_R2_BUCKET to th
 if [ -f "$APPCAST" ] && grep -q "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" "$APPCAST"; then
   fail "$VERSION is already in the appcast: bump the version in Cargo.toml and assets/Info.plist"
 fi
+if $DOWNLOAD && ! $DRY_RUN; then
+  # Pushing the appcast deploys the site, so nothing else may go out with it.
+  [ "$(git -C "$WEB_DIR" symbolic-ref --short -q HEAD)" = master ] || fail "$WEB_DIR is not on master"
+  git -C "$WEB_DIR" fetch -q origin master || fail "Can't fetch $WEB_DIR"
+  [ "$(git -C "$WEB_DIR" rev-parse HEAD)" = "$(git -C "$WEB_DIR" rev-parse FETCH_HEAD)" ] \
+    || fail "$WEB_DIR and its origin differ: push or pull there first"
+  [ -z "$(git -C "$WEB_DIR" status --porcelain -- static/appcast.xml)" ] \
+    || fail "static/appcast.xml in $WEB_DIR has uncommitted changes"
+fi
+if $DOWNLOAD; then
+  for _ in {1..10}; do  # GitHub shows the run some seconds after the push
+    RUN=$(gh run list --repo "$REPO" --workflow release.yml --branch "$VERSION" --limit 1 --json databaseId --jq '.[0].databaseId // empty') \
+      || fail "GitHub doesn't answer: see gh auth status"
+    [ -n "$RUN" ] && break
+    sleep 3
+  done
+  [ -n "$RUN" ] || fail "GitHub builds no $VERSION: push master and the tag first"
+  echo "▶ Waiting for the build of $VERSION: https://github.com/$REPO/actions/runs/$RUN"
+  gh run watch "$RUN" --repo "$REPO" --exit-status >/dev/null \
+    || fail "The build of $VERSION did not succeed: gh run view $RUN --repo $REPO --log-failed"
+  gh release download "$VERSION" --repo "$REPO" --pattern "$DMG_NAME" --dir "$SCRIPT_DIR/dist" --clobber \
+    || fail "The release $VERSION on GitHub has no $DMG_NAME"
+fi
 # A shipped DMG is never replaced: installed copies check it against the
 # signature and length in their appcast. The query string skips any cached 404.
 # With --skip-build, a CDN copy byte-identical to dist/ is an earlier run's
@@ -76,7 +103,7 @@ fi
 
 # ── Build ─────────────────────────────────────────────────────────────────────
 $SKIP_BUILD || "$SCRIPT_DIR/build.sh" --sign
-[ -f "$DMG" ] || fail "No $DMG: run without --skip-build"
+[ -f "$DMG" ] || fail "No $DMG: run with --download, or without --skip-build"
 xcrun stapler validate "$DMG" >/dev/null || fail "$DMG_NAME isn't notarized and stapled: build with ./build.sh --sign"
 
 # Sparkle's tools come with the archive the app embeds.
@@ -146,10 +173,26 @@ cp "$STAGE/appcast.xml" "$APPCAST"
 
 echo ""
 echo "✅ Octoweb $VERSION is on the CDN; the appcast is in $APPCAST"
+if $DOWNLOAD; then
+  git -C "$WEB_DIR" commit -q -m "chore(appcast): publish Octoweb $VERSION" -- static/appcast.xml \
+    || fail "The appcast could not be committed: do it in $WEB_DIR and push, then gh release edit $VERSION --repo $REPO --draft=false"
+  gh release edit "$VERSION" --repo "$REPO" --draft=false >/dev/null \
+    || fail "The release is still a draft: gh release edit $VERSION --repo $REPO --draft=false, then push $WEB_DIR"
+  echo "✅ The release is published; notify-tap.yml bumps the Homebrew cask"
+  git -C "$WEB_DIR" push -q origin master || fail "The site could not be pushed: do it in $WEB_DIR"
+  echo "▶ Waiting for the site to be deployed…"
+  for _ in {1..90}; do  # half an hour
+    if [[ $(curl -fsS "$SITE_URL/appcast.xml?t=$(date +%s)" 2>/dev/null) == *">$VERSION</sparkle:shortVersionString>"* ]]; then
+      echo "✅ $SITE_URL offers $VERSION"
+      exit 0
+    fi
+    sleep 20
+  done
+  fail "$SITE_URL does not offer $VERSION yet: look at the Cloudflare Pages build of octoweb-web"
+fi
 echo ""
 echo "Next:"
-echo "  1. Cloudflare Pages → octoweb → Settings → Environment variables: VERSION=$VERSION (the /download redirect)"
-echo "  2. Commit static/appcast.xml in octoweb-web and push to master: the Deploy workflow publishes it"
-echo "  3. Check: curl -s $SITE_URL/appcast.xml | grep $VERSION"
-echo "  4. Publish the GitHub release $VERSION (draft from CI): notify-tap.yml bumps the Homebrew cask from this CDN DMG."
+echo "  1. Commit static/appcast.xml in octoweb-web and push to master: the Deploy workflow publishes it"
+echo "  2. Check: curl -s $SITE_URL/appcast.xml | grep $VERSION"
+echo "  3. Publish the GitHub release $VERSION (draft from CI): notify-tap.yml bumps the Homebrew cask from this CDN DMG."
 echo "     No GitHub release? gh workflow run notify-tap.yml --repo Muvon/octoweb -f version=$VERSION"
