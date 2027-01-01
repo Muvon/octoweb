@@ -20,6 +20,59 @@ pub struct TokenScope {
 /// token → scope, shared between the HTTP thread and the main loop.
 pub type WorkspaceTokens = Arc<std::sync::RwLock<HashMap<String, TokenScope>>>;
 
+/// The secrets remote agents hold, one per workspace, in the login Keychain: an agent connected once
+/// stays connected when Octoweb restarts.
+#[cfg(not(test))]
+pub(super) mod keychain {
+	use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+	const SERVICE: &str = "octoweb.mcp-tunnel";
+
+	/// Every profile has a workspace called `default`, so the profile is part of the name.
+	fn account(workspace_id: &str) -> String {
+		format!("{} {workspace_id}", crate::config::base_dir().display())
+	}
+
+	pub fn read(workspace_id: &str) -> Result<Option<String>, String> {
+		match get_generic_password(SERVICE, &account(workspace_id)) {
+			Ok(secret) => String::from_utf8(secret).map(Some).map_err(|e| e.to_string()),
+			Err(e) if e.code() == crate::mail::KEYCHAIN_ITEM_NOT_FOUND => Ok(None),
+			Err(e) => Err(e.to_string()),
+		}
+	}
+
+	pub fn save(workspace_id: &str, secret: &str) -> Result<(), String> {
+		set_generic_password(SERVICE, &account(workspace_id), secret.as_bytes()).map_err(|e| e.to_string())
+	}
+
+	pub fn forget(workspace_id: &str) {
+		// Most workspaces never had one.
+		let _ = delete_generic_password(SERVICE, &account(workspace_id));
+	}
+}
+
+/// Tests must not touch the Keychain of whoever runs them.
+#[cfg(test)]
+pub(super) mod keychain {
+	use std::collections::HashMap;
+	use std::sync::{LazyLock, Mutex};
+
+	static SECRETS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+
+	pub fn read(workspace_id: &str) -> Result<Option<String>, String> {
+		Ok(SECRETS.lock().unwrap().get(workspace_id).cloned())
+	}
+
+	pub fn save(workspace_id: &str, secret: &str) -> Result<(), String> {
+		SECRETS.lock().unwrap().insert(workspace_id.into(), secret.into());
+		Ok(())
+	}
+
+	pub fn forget(workspace_id: &str) {
+		SECRETS.lock().unwrap().remove(workspace_id);
+	}
+}
+
 /// What the user lets agents behind the tunnel use. They control the browser unless
 /// `read_only` is on; everything beyond the browser is shared one switch at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -13,6 +13,8 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
    ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
+   ├── mcp/tunnel.rs         ← Runs cloudflared for remote agents: temporary address or the user's own domain
+   ├── mcp/connect.rs        ← "Connect to Octomind": address check, one-time code, `/connect`
    ├── mcp/output.rs         ← What each tool returns: the typed results, their readable text, the schema clean-up
    ├── tab_nav.rs            ← Per-tab navigation counters, and `Trip`: when a call that waits for a page is answered
    ├── agent_tabs.rs         ← MCP-driven tabs: kept rendering off-screen, exempt from hibernation; tabs hidden for 30 s leave the window
@@ -160,7 +162,11 @@ reading text. The readable text goes out beside it. The rules for a result type 
   `_meta["io.modelcontextprotocol/clientCapabilities"].experimental.session.session_id` and resolves it through
   `route_agent_session` (set by `agent.rs` before binding) to that session's own token
 
-- Tunnel: a second listener for remote agents, with its own secrets. `RemoteAccess::allows` (`mcp/auth.rs`) decides per
+- Tunnel: a listener per workspace for remote agents (`McpHandle::open_remote`), each with its own port and secret, so
+  each workspace can go to another account. The port (`mcp_tunnels`) and the secret (Keychain) stay over restarts. `mcp/tunnel.rs` runs `cloudflared` per workspace, only for a listener that is bound: the port could be another
+  program's. `mcp/connect.rs` is "Connect to Octomind": it checks that the address leads here, opens the panel with a
+  one-time code, and answers `/connect`, where Octomind's server trades the code for the secret. The secret never stands
+  in a web address. `RemoteAccess::allows` (`mcp/auth.rs`) decides per
   request which tools they get, from the `mcp_remote_*` switches: the browser by default, mail, calendar, tasks and
   uploads when switched on, only reading tools with `mcp_remote_read_only`
 
@@ -257,6 +263,7 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 | `learning_interval_min` | `u64` | `30` | Minutes between learning runs |
 | `mcp_remote_read_only` | `bool` | `false` | Agents behind the MCP tunnel get only the tools that read |
 | `mcp_remote_mail` / `_calendar` / `_tasks` / `_uploads` | `bool` | `false` | What those agents get besides the browser |
+| `mcp_tunnels` | `BTreeMap<String, WorkspaceTunnel>` | `{}` | By workspace id: `port` for its tunnel, the user's own `domain` as typed, `on` to start that tunnel with Octoweb (from Start until Stop) |
 | `calendar_alert_min` | `i32` | `1` | Minutes before a meeting its alert shows; `-1` off |
 | `calendar_hidden` | `Vec<String>` | `[]` | Calendar keys left out of the pane and alerts |
 | `calendar_default` | `String` | `""` | Calendar key new events go to |

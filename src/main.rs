@@ -253,11 +253,24 @@ enum AppEvent {
 	CopyMcpConfig {
 		workspace: String,
 		tunnel: bool,
+		address: String, // the tunnel's, as typed; empty when not filled in
 	},
-	HideSettings,                                                // JS Esc / backdrop click in settings modal
-	CheckForUpdates,                                             // settings "Check for Updates…" — Sparkle's window
-	UpdateConfig(String, String),                                // (key, value) — config field changed in settings UI
-	ImportHistory(String), // settings "Import" — id of the browser to read history from
+	ReplaceMcpSecret(String), // (workspace_id) — cut off every remote agent that holds the old secret
+	ConnectOctomind {
+		workspace: String,
+		address: String,
+	},
+	StartMcpTunnel {
+		workspace: String,
+		domain: Option<String>, // the user's own, as typed; None for a temporary address
+	},
+	StopMcpTunnel(String),                                       // (workspace_id)
+	McpTunnelStatus(String, u64, mcp::tunnel::Status),           // (workspace_id, which start it belongs to, what it says)
+	OctomindConnectChecked(String, Result<String, String>), // (workspace_id, the panel page to open or why the address does not work)
+	HideSettings,                                           // JS Esc / backdrop click in settings modal
+	CheckForUpdates,                                        // settings "Check for Updates…" — Sparkle's window
+	UpdateConfig(String, String),                           // (key, value) — config field changed in settings UI
+	ImportHistory(String),                                  // settings "Import" — id of the browser to read history from
 	HistoryImported(Result<Vec<browser::HistoryEntry>, String>), // that browser's pages, read off the event loop
 	ReloadAssistantServer,
 	RestartAssistantServer, // settings "Restart server" — replace the octomind server process
@@ -356,6 +369,7 @@ enum AppEvent {
 	JoinMeeting,                      // ⌘J — open the current or next meeting's video call
 	CalendarConnect(String),          // Settings → Mail "Connect calendar" for this account key
 	CalendarSubscribeLink(String),    // a webcal:// link was followed: offer to subscribe
+	OpenMcpSettings,                  // the Octomind panel's "connect this browser" link was followed
 	Extension(extensions::Event),     // extension UI command, download result, or WebKit request
 	Quit,
 }
@@ -985,6 +999,8 @@ pub const MAX_SESSIONS: usize = 10;
 const OCTOMIND_TAP_NAME: &str = "muvon/octoweb";
 
 /// Octomind account usage and billing, opened from the sidebar's account card.
+/// What the Octomind panel links to for connecting this browser to the user's octos.
+const CONNECT_LINK: &str = "octoweb://connect";
 const OCTOMIND_USAGE_URL: &str = "https://octomind.run/app/usage";
 
 /// How many closed tabs per workspace ⌘⇧T can walk back through.
@@ -1443,6 +1459,11 @@ fn main() {
 				// Intercept navigation to external URL schemes (tg://, figma://, mailto:, etc.)
 				// and hand them off to macOS instead of loading them in the WebView.
 				.with_navigation_handler(move |nav_url: String| {
+					// Only shows the settings: connecting stays a click of the user's there.
+					if nav_url == CONNECT_LINK {
+						let _ = p8.send_event(AppEvent::OpenMcpSettings);
+						return false;
+					}
 					// A calendar feed link: offer to subscribe here (spec 002 SUB-3).
 					if is_webcal(&nav_url) {
 						let _ = p8.send_event(AppEvent::CalendarSubscribeLink(nav_url));
@@ -2190,6 +2211,33 @@ fn main() {
 								let _ = p.send_event(AppEvent::CopyMcpConfig {
 									workspace: workspace.into(),
 									tunnel,
+									address: v["address"].as_str().unwrap_or_default().into(),
+								});
+							}
+						}
+						Some("replace_mcp_secret") => {
+							if let Some(workspace) = v["workspace"].as_str() {
+								let _ = p.send_event(AppEvent::ReplaceMcpSecret(workspace.into()));
+							}
+						}
+						Some("start_mcp_tunnel") => {
+							if let Some(workspace) = v["workspace"].as_str() {
+								let _ = p.send_event(AppEvent::StartMcpTunnel {
+									workspace: workspace.into(),
+									domain: v["domain"].as_str().map(str::to_string),
+								});
+							}
+						}
+						Some("stop_mcp_tunnel") => {
+							if let Some(workspace) = v["workspace"].as_str() {
+								let _ = p.send_event(AppEvent::StopMcpTunnel(workspace.into()));
+							}
+						}
+						Some("connect_octomind") => {
+							if let (Some(workspace), Some(address)) = (v["workspace"].as_str(), v["address"].as_str()) {
+								let _ = p.send_event(AppEvent::ConnectOctomind {
+									workspace: workspace.into(),
+									address: address.into(),
 								});
 							}
 						}
@@ -3212,14 +3260,42 @@ fn main() {
 		.command_tx
 		.clone();
 
-	// One listener, one port, shared by every workspace — a request's
+	// One local listener, one port, shared by every workspace — a request's
 	// `X-Octoweb-Workspace` token says which workspace it belongs to. Callers
 	// that send no token (the generic `browser` capability, anything written
 	// before workspaces existed) fall through to the first workspace.
-	if let Some(ref handle) = mcp_handle {
+	// Remote agents get a listener per workspace instead, so each can go to another account.
+	if let Some(ref mut handle) = mcp_handle {
 		for i in 0..workspace_manager.list().len() {
 			let id = workspace_manager.at(i).id.clone();
 			workspace_manager.at_mut(i).mcp_token = Some(handle.register_workspace(&id));
+			open_mcp_remote(handle, &mut cfg, &id);
+		}
+		handle.restore_tunnel_secrets();
+	}
+	// The `cloudflared` processes Octoweb runs for remote agents.
+	mcp::tunnel::reap_orphans();
+	let mut mcp_tunnels = mcp::tunnel::Tunnels::default();
+	macro_rules! start_mcp_tunnel {
+		($workspace:expr, $plan:expr) => {
+			if let Some(handle) = &mcp_handle {
+				let (workspace, proxy) = ($workspace.to_string(), proxy.clone());
+				mcp_tunnels.start(
+					$workspace,
+					$plan,
+					handle.remote_port($workspace),
+					move |start, status| {
+						let _ = proxy.send_event(AppEvent::McpTunnelStatus(workspace.clone(), start, status));
+					},
+				);
+			}
+		};
+	}
+	for ws in workspace_manager.list() {
+		if let Some(tunnel) = cfg.mcp_tunnels.get(&ws.id).filter(|tunnel| tunnel.on) {
+			if let Some(host) = mcp::host_of(&tunnel.domain) {
+				start_mcp_tunnel!(&ws.id, mcp::tunnel::Plan::Own { host, set_up: false });
+			}
 		}
 	}
 
@@ -5918,6 +5994,7 @@ fn main() {
 			if !std::mem::replace(&mut saved_for_quit, true) {
 				crash_report::log_exit_trigger($trigger);
 				tunnels.stop_all();
+				mcp_tunnels.stop_all();
 				config::save_terminals(&terminal_snapshot!());
 				if let Some(saver) = page_index_saver.take() {
 					let _ = saver.join();
@@ -9015,7 +9092,10 @@ fn main() {
                     }
                     let _ = settings_wv.evaluate_script(&extensions::settings_script(&workspace_manager));
                     if let Some(handle) = &mcp_handle {
-                        let _ = settings_wv.evaluate_script(&handle.settings_script(&workspace_manager));
+                        let _ = settings_wv.evaluate_script(&handle.settings_script(&workspace_manager, &cfg));
+                    }
+                    for ws in workspace_manager.list() {
+                        let _ = settings_wv.evaluate_script(&mcp_tunnel_script(&ws.id, mcp_tunnels.status(&ws.id)));
                     }
                     let _ = settings_wv.evaluate_script(&updates::settings_script());
                     let _ = settings_wv.evaluate_script(&history_import::settings_script());
@@ -9027,14 +9107,116 @@ fn main() {
                     settings_visible = true;
                 }
             }
-            Event::UserEvent(AppEvent::CopyMcpConfig { workspace, tunnel }) => {
+            Event::UserEvent(AppEvent::CopyMcpConfig { workspace, tunnel, address }) => {
                 if settings_visible {
+                    let host = mcp::host_of(&address);
                     let copied = workspace_manager.index_of(&workspace)
-                        .and_then(|i| mcp_handle.as_ref()?.client_config(workspace_manager.at(i), tunnel))
+                        .and_then(|i| mcp_handle.as_ref()?.client_config(workspace_manager.at(i), tunnel, host.as_deref()))
                         .is_some_and(|config| webview_utils::copy_text_to_pasteboard(&config));
-                    let _ = settings_wv.evaluate_script(&format!("window.__mcpCopied({copied}, {tunnel})"));
+                    let _ = settings_wv.evaluate_script(&format!("window.__mcpCopied({copied}, {tunnel}, {})", host.is_some()));
                 }
             }
+            Event::UserEvent(AppEvent::ReplaceMcpSecret(workspace)) => {
+                if let (Some(handle), Some(_)) = (&mcp_handle, workspace_manager.index_of(&workspace)) {
+                    let said = match handle.replace_tunnel_secret(&workspace) {
+                        Ok(_) => "Secret replaced. Remote agents that used the old one are cut off until you connect them again.".to_string(),
+                        Err(error) => format!("The secret was not replaced: {error}"),
+                    };
+                    let _ = settings_wv.evaluate_script(&mcp_said_script(&said));
+                }
+            }
+            Event::UserEvent(AppEvent::ConnectOctomind { workspace, address }) => {
+                if let (Some(handle), Some(_)) = (&mcp_handle, workspace_manager.index_of(&workspace)) {
+                    match mcp::host_of(&address) {
+                        Some(host) => {
+                            let proxy = proxy.clone();
+                            let id = workspace.clone();
+                            handle.connect_octomind(&workspace, host, move |page| {
+                                let _ = proxy.send_event(AppEvent::OctomindConnectChecked(id, page));
+                            });
+                        }
+                        None => {
+                            let _ = proxy.send_event(AppEvent::OctomindConnectChecked(workspace, Err(
+                                "Enter the HTTPS address of your tunnel, such as octoweb.example.com, without a port or a path.".into(),
+                            )));
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::OpenMcpSettings) => {
+                if !settings_visible {
+                    let _ = proxy.send_event(AppEvent::ToggleSettings);
+                } else if let Some(handle) = &mcp_handle {
+                    // The workspace the page was open in is the one to connect.
+                    let _ = settings_wv.evaluate_script(&handle.settings_script(&workspace_manager, &cfg));
+                }
+                let _ = settings_wv.evaluate_script("window.__showTab && window.__showTab('tab-mcp')");
+            }
+            Event::UserEvent(AppEvent::StartMcpTunnel { workspace, domain }) => {
+                if workspace_manager.index_of(&workspace).is_none() {
+                    return;
+                }
+                let plan = match &domain {
+                    None => Ok(mcp::tunnel::Plan::Temporary),
+                    Some(domain) => mcp::host_of(domain)
+                        .ok_or("Enter a name under your domain, such as octoweb.example.com.")
+                        .and_then(|host| {
+                            let used = cfg.mcp_tunnels.iter().any(|(id, tunnel)| {
+                                *id != workspace && mcp::host_of(&tunnel.domain).as_ref() == Some(&host)
+                            });
+                            if used {
+                                Err("Another workspace has this address. Enter a different name, such as work.example.com.")
+                            } else {
+                                Ok(mcp::tunnel::Plan::Own { host, set_up: true })
+                            }
+                        }),
+                };
+                match plan {
+                    Ok(plan) => {
+                        let tunnel = cfg.mcp_tunnels.entry(workspace.clone()).or_default();
+                        tunnel.on = domain.is_some();
+                        if let Some(domain) = domain {
+                            tunnel.domain = domain.trim().to_string();
+                        }
+                        cfg.save();
+                        start_mcp_tunnel!(&workspace, plan);
+                    }
+                    Err(error) => {
+                        let _ = settings_wv.evaluate_script(&mcp_said_script(error));
+                    }
+                }
+            }
+            Event::UserEvent(AppEvent::StopMcpTunnel(workspace)) => {
+                mcp_tunnels.stop(&workspace);
+                if let Some(tunnel) = cfg.mcp_tunnels.get_mut(&workspace) {
+                    tunnel.on = false;
+                    cfg.save();
+                }
+                let _ = settings_wv.evaluate_script(&mcp_tunnel_script(&workspace, None));
+            }
+            Event::UserEvent(AppEvent::McpTunnelStatus(workspace, start, status)) => {
+                let script = mcp_tunnel_script(&workspace, Some(&status));
+                if mcp_tunnels.heard(&workspace, start, status) {
+                    let _ = settings_wv.evaluate_script(&script);
+                }
+            }
+            Event::UserEvent(AppEvent::OctomindConnectChecked(workspace, page)) => match page {
+                Ok(url) => {
+                    let _ = settings_wv.evaluate_script("window.__mcpSaid('')");
+                    if settings_visible {
+                        let _ = proxy.send_event(AppEvent::HideSettings);
+                    }
+                    // Each workspace has its own sign-ins, so the panel opens in the one being connected:
+                    // the account signed in there is the account that gets it.
+                    if workspace_manager.active().id != workspace {
+                        let _ = proxy.send_event(AppEvent::SwitchWorkspace(workspace));
+                    }
+                    let _ = proxy.send_event(AppEvent::OpenInNewTab(url, None));
+                }
+                Err(error) => {
+                    let _ = settings_wv.evaluate_script(&mcp_said_script(&error));
+                }
+            },
             Event::UserEvent(AppEvent::HideSettings) => {
                 settings_win.set_visible(false);
                 settings_visible = false;
@@ -9246,10 +9428,11 @@ fn main() {
                         .to_string();
                 // Seeds one tab (metadata only) and makes the new workspace active.
                 workspace_manager.create(name, color);
-                if let Some(ref handle) = mcp_handle {
+                if let Some(ref mut handle) = mcp_handle {
                     let new_ws_id = workspace_manager.active().id.clone();
                     workspace_manager.active_mut().mcp_token =
                         Some(handle.register_workspace(&new_ws_id));
+                    open_mcp_remote(handle, &mut cfg, &new_ws_id);
                 }
                 let (new_tab_id, new_tab_url) = {
                     let tm = workspace_manager.active().tabs.lock().unwrap();
@@ -9373,7 +9556,11 @@ fn main() {
                 ));
                 terminal_save_at
                     .get_or_insert(std::time::Instant::now() + std::time::Duration::from_secs(10));
-                if let Some(ref handle) = mcp_handle {
+                mcp_tunnels.forget(&id);
+                if cfg.mcp_tunnels.remove(&id).is_some() {
+                    cfg.save();
+                }
+                if let Some(ref mut handle) = mcp_handle {
                     handle.unregister_workspace(&id);
                 }
                 // Drop the senders too, so any agent still blocked in
@@ -15925,6 +16112,32 @@ fn open_meeting_link(url: &str, proxy: &tao::event_loop::EventLoopProxy<AppEvent
 	} else if !macos::open_external_url(url) {
 		tracing::warn!(%url, "meeting link did not open");
 	}
+}
+
+/// Opens the workspace's listener for remote agents, and keeps the port it got for the next runs.
+fn open_mcp_remote(handle: &mut mcp::McpHandle, cfg: &mut config::Config, workspace: &str) {
+	let saved = cfg.mcp_tunnels.get(workspace).map(|tunnel| tunnel.port);
+	let taken: Vec<u16> = cfg.mcp_tunnels.values().map(|tunnel| tunnel.port).collect();
+	let port = handle.open_remote(workspace, saved, &taken);
+	if let (None, Some(port)) = (saved, port) {
+		cfg.mcp_tunnels.entry(workspace.to_string()).or_default().port = port;
+		cfg.save();
+	}
+}
+
+/// Script showing in Settings → MCP how a workspace's tunnel is doing. `None` when there is none.
+fn mcp_tunnel_script(workspace: &str, status: Option<&mcp::tunnel::Status>) -> String {
+	let status = status.map(mcp::tunnel::Status::to_json);
+	format!(
+		"window.__setMcpTunnel({}, {})",
+		serde_json::json!(workspace),
+		serde_json::json!(status)
+	)
+}
+
+/// Script showing a message in Settings → MCP.
+fn mcp_said_script(text: &str) -> String {
+	format!("window.__mcpSaid({})", serde_json::json!(text))
 }
 
 /// Script pushing `{hex id: {state, message}}` into Settings → Proxies.

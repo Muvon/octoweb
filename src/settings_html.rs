@@ -272,6 +272,7 @@ pub fn html() -> String {
   #tab-permissions .perm-state { flex-shrink: 0; }
   #tab-permissions .row-label { overflow-wrap: anywhere; }
   #mcp-command { width: 100%; font-family: monospace; }
+  #tab-mcp .row-label-stack input { flex: none; width: 100%; max-width: none; margin-top: 4px; padding: 5px 10px; text-align: left; }
 
   /* Keybindings */
   .keys { display: inline-flex; align-items: center; gap: 2px; }
@@ -720,8 +721,8 @@ pub fn html() -> String {
         <div class="section-title">Agent connection</div>
         <div class="row with-hint">
           <div class="row-label-stack">
-            <label class="row-label" for="mcp-workspace">Copy config for workspace</label>
-            <span class="row-hint">The built-in octoweb server has one address per connection type. The secret in the copied config selects the workspace. Sidebar agents connect automatically; type /mcp list in a chat to see its servers and tools.</span>
+            <label class="row-label" for="mcp-workspace">Workspace</label>
+            <span class="row-hint">Everything on this page is for this workspace, except the switches, which every workspace shares. Each one has its own tunnel, address and secret, so you can connect each to a different account. Sidebar agents connect automatically; type /mcp list in a chat to see its servers and tools.</span>
           </div>
           <select id="mcp-workspace"></select>
         </div>
@@ -736,7 +737,7 @@ pub fn html() -> String {
       </div>
       <div class="section">
         <div class="section-title">From another device</div>
-        <div class="row"><span class="kb-note">A remote agent controls the browser of the workspace whose config you copy: it opens pages, clicks, types and runs scripts, signed in as you. These switches apply from its next call. Reconnect the agent to refresh its list of tools.</span></div>
+        <div class="row"><span class="kb-note">A remote agent controls the browser of the workspace chosen above: it opens pages, clicks, types and runs scripts, signed in as you. These switches apply to every workspace, from its next call. Reconnect the agent to refresh its list of tools.</span></div>
         <div class="row with-hint">
           <div class="row-label-stack">
             <label class="row-label" id="mcp_remote_read_only_label" for="mcp_remote_read_only">Read only</label>
@@ -774,31 +775,74 @@ pub fn html() -> String {
         </div>
         <div class="row with-hint">
           <div class="row-label-stack">
-            <label class="row-label" for="mcp-provider">Tunnel provider</label>
-            <span id="mcp-setup" class="row-hint"></span>
+            <span class="row-label" id="mcp-address-label">Address of this Mac</span>
+            <span class="row-hint" id="mcp-address-hint"></span>
           </div>
-          <select id="mcp-provider" aria-describedby="mcp-setup">
-            <option data-setup="Install with brew install cloudflared. No account required." data-command="cloudflared tunnel --url http://127.0.0.1:PORT --http-host-header localhost">Cloudflare Quick Tunnel</option>
-            <option data-setup="Install with brew install --cask ngrok. Run the add-authtoken command from your ngrok dashboard once; use your ngrok token, not your MCP secret." data-command="ngrok http http://127.0.0.1:PORT --host-header=localhost --inspect=false">ngrok</option>
-            <option data-setup="Install with brew install localtunnel. No account required." data-command="lt --port PORT --local-host 127.0.0.1">Localtunnel</option>
-          </select>
+          <span class="seg" id="mcp-address-seg" role="group" aria-labelledby="mcp-address-label">
+            <button type="button" data-address="temporary" aria-pressed="true">Temporary address</button>
+            <button type="button" data-address="own" aria-pressed="false">Your own domain</button>
+            <button type="button" data-address="manual" aria-pressed="false">Run it yourself</button>
+          </span>
         </div>
-        <div class="row with-hint"><div class="row-label-stack">
-          <label class="row-label" for="mcp-command">1. Start the tunnel on this Mac</label>
-          <span class="row-hint">Run the command in Terminal. It forwards only the listener for remote agents, which asks for a secret on every request. The provider terminates HTTPS and can see requests and responses, so choose one you trust.</span>
-          <textarea id="mcp-command" readonly rows="2" spellcheck="false">Unavailable</textarea>
+        <div class="row with-hint" data-address-steps="own" hidden><div class="row-label-stack">
+          <label class="row-label" for="mcp-domain">Your address</label>
+          <span class="row-hint">A free name under a domain in your Cloudflare account. The first Start opens Cloudflare in your browser to sign in, then creates a tunnel and a DNS record for this name.</span>
+          <input type="text" id="mcp-domain" placeholder="octoweb.example.com" spellcheck="false" autocomplete="off">
         </div></div>
+        <div class="row with-hint" data-address-steps="temporary own">
+          <div class="row-label-stack">
+            <span class="row-label">Tunnel</span>
+            <span class="proxy-status" role="status"><span class="proxy-dot" id="mcp-tunnel-dot"></span><span class="proxy-status-text" id="mcp-tunnel-text">Not running</span></span>
+            <span class="row-hint" id="mcp-tunnel-needs">Uses Cloudflare’s free program. Install it once in Terminal: brew install cloudflared</span>
+          </div>
+          <button type="button" class="kb-reset-all" id="mcp-tunnel-start" aria-describedby="mcp-tunnel-needs">Start</button>
+          <button type="button" class="kb-reset-all" id="mcp-tunnel-stop" disabled>Stop</button>
+        </div>
+        <div data-address-steps="manual" hidden>
+          <div class="row with-hint">
+            <div class="row-label-stack">
+              <label class="row-label" for="mcp-provider">1. Choose a tunnel program</label>
+              <span id="mcp-setup" class="row-hint"></span>
+            </div>
+            <select id="mcp-provider" aria-describedby="mcp-setup">
+              <option data-setup="Random address, no account. Install with brew install cloudflared." data-command="cloudflared tunnel --url http://127.0.0.1:PORT --http-host-header localhost">Cloudflare, temporary</option>
+              <option data-setup="Lasting address under a domain in your Cloudflare account. Install with brew install cloudflared, put your own name in place of octoweb.example.com, and run the first three lines only once. Ingress rules in cloudflared’s config.yml win over the last line." data-command="cloudflared tunnel login&#10;cloudflared tunnel create octoweb-PORT&#10;cloudflared tunnel route dns octoweb-PORT octoweb.example.com&#10;cloudflared tunnel run --url http://127.0.0.1:PORT --http-host-header localhost octoweb-PORT">Cloudflare, your own domain</option>
+              <option data-setup="Install with brew install --cask ngrok. Run the add-authtoken command from your ngrok dashboard once; use your ngrok token, not your MCP secret." data-command="ngrok http http://127.0.0.1:PORT --host-header=localhost --inspect=false">ngrok</option>
+              <option data-setup="Install with brew install localtunnel. No account required." data-command="lt --port PORT --local-host 127.0.0.1">Localtunnel</option>
+              <option data-setup="Any program that gives this local address a public HTTPS address and sends the Host header localhost." data-command="http://127.0.0.1:PORT">Another program</option>
+            </select>
+          </div>
+          <div class="row with-hint"><div class="row-label-stack">
+            <label class="row-label" for="mcp-command">2. Start the tunnel in Terminal</label>
+            <textarea id="mcp-command" readonly rows="6" spellcheck="false">Unavailable</textarea>
+          </div></div>
+          <div class="row with-hint"><div class="row-label-stack">
+            <label class="row-label" for="mcp-manual-address">3. Enter its HTTPS address</label>
+            <input type="text" id="mcp-manual-address" placeholder="https://octoweb.example.com" spellcheck="false" autocomplete="off">
+          </div></div>
+        </div>
         <div class="row with-hint">
           <div class="row-label-stack">
-            <span class="row-label">2. Connect a trusted remote agent</span>
-            <span class="row-hint" id="mcp-tunnel-hint">Copy the config and replace its placeholder URL with the printed HTTPS address plus /mcp. Keep the Authorization header. Anyone with this secret can use the selected workspace’s browser as you, within the switches above. Shared mail and calendars include accounts that every workspace uses.</span>
+            <span class="row-label">Octomind Cloud</span>
+            <span class="row-hint" id="mcp-connect-hint">Your octos then use this browser instead of the cloud one. Octoweb checks the address and opens octomind.run, where you allow it.</span>
+          </div>
+          <button type="button" class="kb-reset-all" id="mcp-connect" aria-describedby="mcp-connect-hint" disabled>Connect to Octomind</button>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <span class="row-label">Any other agent</span>
+            <span class="row-hint" id="mcp-tunnel-hint">Paste the config into its MCP settings. Anyone with its secret can use the selected workspace’s browser as you, within the switches above. Shared mail and calendars include accounts that every workspace uses.</span>
           </div>
           <button type="button" class="kb-reset-all" id="mcp-copy-tunnel" aria-describedby="mcp-tunnel-hint" disabled>Copy tunnel config</button>
         </div>
-        <div class="row with-hint"><div class="row-label-stack">
-          <span class="row-label">3. Stop sharing</span>
-          <span class="row-hint">Press Ctrl+C in Terminal before quitting Octoweb. Restarting Octoweb expires the secret; copy fresh config and use the new tunnel command next time.</span>
-        </div></div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <span class="row-label">Stop sharing</span>
+            <span class="row-hint" id="mcp-replace-hint">Stop the tunnel, or press Ctrl+C in Terminal if you run it yourself. The secret stays valid for the next time. Replace it to cut off every agent that has it.</span>
+          </div>
+          <button type="button" class="kb-reset-all" id="mcp-replace" aria-describedby="mcp-replace-hint" disabled>Replace secret</button>
+        </div>
+        <div class="row"><span class="kb-note">The tunnel forwards only the listener for remote agents, which asks for the secret. The tunnel provider can see requests and responses, so choose one you trust. Agents reach this Mac only while it is awake with Octoweb and the tunnel running.</span></div>
       </div>
       <div class="row" id="mcp-feedback" role="status"></div>
     </div>
@@ -938,37 +982,110 @@ pub fn html() -> String {
   var mcpWorkspace = document.getElementById('mcp-workspace');
   var mcpFeedback = document.getElementById('mcp-feedback');
   var mcpProvider = document.getElementById('mcp-provider');
-  var mcpTunnelPort;
+  var mcpDomain = document.getElementById('mcp-domain');
+  var mcpWorkspaces = {}, mcpTunnels = {}, mcpTunnelPort, mcpTunnelHost = '', mcpAddressKind;
+  var MCP_ADDRESS_HINTS = {
+    temporary: 'Ready in a minute, without an account. The address changes with every start, and then you connect again.',
+    own: 'Stays the same, so you connect once. The tunnel starts with Octoweb until you press Stop.',
+    manual: 'You run the tunnel in Terminal, with Cloudflare or another provider.'
+  };
   function showTunnelCommand() {
     var option = mcpProvider.selectedOptions[0];
     document.getElementById('mcp-setup').textContent = option.dataset.setup;
     document.getElementById('mcp-command').value = mcpTunnelPort
-      ? option.dataset.command.replace('PORT', mcpTunnelPort)
-      : 'Tunnel listener unavailable. Reopen Settings or restart Octoweb.';
+      ? option.dataset.command.replaceAll('PORT', mcpTunnelPort)
+      : 'Unavailable: another program uses this workspace’s port for remote agents. Close it and restart Octoweb.';
   }
+  function showMcpAddress(kind) {
+    mcpAddressKind = kind;
+    document.querySelectorAll('#mcp-address-seg button').forEach(function(b) {
+      b.setAttribute('aria-pressed', String(b.dataset.address === kind));
+    });
+    document.querySelectorAll('[data-address-steps]').forEach(function(steps) {
+      steps.hidden = steps.dataset.addressSteps.split(' ').indexOf(kind) < 0;
+    });
+    document.getElementById('mcp-address-hint').textContent = MCP_ADDRESS_HINTS[kind];
+    mcpFeedback.textContent = '';
+  }
+  function mcpAddress() {
+    return mcpAddressKind === 'manual' ? document.getElementById('mcp-manual-address').value : mcpTunnelHost;
+  }
+  document.querySelectorAll('#mcp-address-seg button').forEach(function(b) {
+    b.addEventListener('click', function() { showMcpAddress(b.dataset.address); });
+  });
   mcpProvider.addEventListener('change', showTunnelCommand);
   showTunnelCommand();
+  showMcpAddress('temporary');
+  function showMcpTunnel() {
+    var status = mcpTunnels[mcpWorkspace.value];
+    mcpTunnelHost = status && status.host || '';
+    document.getElementById('mcp-tunnel-dot').className = 'proxy-dot ' + (status ? status.state : '');
+    document.getElementById('mcp-tunnel-text').textContent = status ? status.text : 'Not running';
+    document.getElementById('mcp-tunnel-start').disabled = !!status && status.state !== 'failed';
+    document.getElementById('mcp-tunnel-stop').disabled = !status;
+  }
+  function showMcpWorkspace() {
+    var workspace = mcpWorkspaces[mcpWorkspace.value];
+    mcpTunnelPort = workspace && workspace.port;
+    mcpDomain.value = workspace ? workspace.domain : '';
+    document.getElementById('mcp-manual-address').value = '';
+    ['mcp-connect', 'mcp-copy-tunnel', 'mcp-replace'].forEach(function(id) {
+      document.getElementById(id).disabled = !mcpTunnelPort;
+    });
+    showMcpAddress(mcpDomain.value ? 'own' : 'temporary');
+    showTunnelCommand();
+    showMcpTunnel();
+  }
+  // `status` is null when no tunnel of ours runs for that workspace.
+  window.__setMcpTunnel = function(workspace, status) {
+    mcpTunnels[workspace] = status;
+    if (workspace === mcpWorkspace.value) showMcpTunnel();
+  };
+  document.getElementById('mcp-tunnel-start').addEventListener('click', function() {
+    mcpFeedback.textContent = '';
+    if (mcpAddressKind === 'own') mcpWorkspaces[mcpWorkspace.value].domain = mcpDomain.value;
+    ipc({ type: 'start_mcp_tunnel', workspace: mcpWorkspace.value, domain: mcpAddressKind === 'own' ? mcpDomain.value : null });
+  });
+  document.getElementById('mcp-tunnel-stop').addEventListener('click', function() { ipc({ type: 'stop_mcp_tunnel', workspace: mcpWorkspace.value }); });
   window.__setMcp = function(data) {
     mcpWorkspace.replaceChildren();
-    data.workspaces.forEach(function(w) { mcpWorkspace.add(new Option(w[1], w[0], false, w[0] === data.active)); });
+    mcpWorkspaces = {};
+    data.workspaces.forEach(function(w) {
+      mcpWorkspaces[w.id] = w;
+      mcpWorkspace.add(new Option(w.name, w.id, false, w.id === data.active));
+    });
     document.getElementById('mcp-local').textContent = data.local ? 'http://127.0.0.1:' + data.local + '/mcp' : 'Unavailable';
-    mcpTunnelPort = data.tunnel;
-    showTunnelCommand();
     document.getElementById('mcp-copy-local').disabled = !data.local || !mcpWorkspace.value;
-    document.getElementById('mcp-copy-tunnel').disabled = !data.tunnel || !mcpWorkspace.value;
-    mcpFeedback.textContent = '';
+    showMcpWorkspace();
   };
   document.getElementById('mcp-command').addEventListener('focus', function() { this.select(); });
   ['local', 'tunnel'].forEach(function(mode) {
     document.getElementById('mcp-copy-' + mode).addEventListener('click', function() {
-      ipc({ type: 'copy_mcp_config', workspace: mcpWorkspace.value, tunnel: mode === 'tunnel' });
+      ipc({ type: 'copy_mcp_config', workspace: mcpWorkspace.value, tunnel: mode === 'tunnel', address: mcpAddress() });
     });
   });
-  mcpWorkspace.addEventListener('change', function() { mcpFeedback.textContent = ''; });
-  window.__mcpCopied = function(ok, tunnel) {
+  document.getElementById('mcp-connect').addEventListener('click', function() {
+    if (mcpAddressKind !== 'manual' && !mcpTunnelHost) {
+      mcpFeedback.textContent = 'Start the tunnel first.';
+      return;
+    }
+    this.disabled = true;
+    mcpFeedback.textContent = 'Checking the address…';
+    ipc({ type: 'connect_octomind', workspace: mcpWorkspace.value, address: mcpAddress() });
+  });
+  document.getElementById('mcp-replace').addEventListener('click', function() {
+    ipc({ type: 'replace_mcp_secret', workspace: mcpWorkspace.value });
+  });
+  mcpWorkspace.addEventListener('change', showMcpWorkspace);
+  window.__mcpSaid = function(text) {
+    mcpFeedback.textContent = text;
+    document.getElementById('mcp-connect').disabled = !mcpTunnelPort;
+  };
+  window.__mcpCopied = function(ok, tunnel, addressed) {
     mcpFeedback.textContent = !ok ? 'Could not copy. Reopen Settings to refresh the connection.'
-      : tunnel ? 'Tunnel config copied. Replace its URL with the printed HTTPS address plus /mcp.'
-      : 'Local config copied. Paste it only into a trusted agent.';
+      : !tunnel ? 'Local config copied. Paste it only into a trusted agent.'
+      : addressed ? 'Tunnel config copied. Paste it only into a trusted agent.'
+      : 'Tunnel config copied. Replace its URL with your tunnel’s HTTPS address plus /mcp.';
   };
 
   // A text field reports its value when it is left, and hiding the window does

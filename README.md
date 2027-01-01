@@ -235,19 +235,25 @@ Claude Code / octomind / any MCP client
 
 **Connect from outside your Mac:** Do **not** forward port 3434 or the panel's local endpoint. It trusts programs on your Mac and takes requests without a token, so anyone who reached it could use your browser. Instead:
 
-1. In **Settings → MCP → Tunnel provider**, choose a provider and follow its one-time setup on the Mac:
+Each workspace has its own local port for remote agents, its own tunnel and its own secret, so you can connect one workspace to one account and another workspace to a different one. The port asks for that workspace's secret on every request, even one that only lists the tools, and the tunnel gives it a public HTTPS address. A workspace keeps its port after a restart. Ports are given out from `4434` upwards, and **Run it yourself** shows the one in use.
 
-   | Provider | Setup | Terminal command (the panel fills in `PORT`) |
+1. In **Settings → MCP**, choose the workspace, then how your Mac gets its address:
+
+   | Tab | What you get | What you do |
    |---|---|---|
-   | [Cloudflare Quick Tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/) | `brew install cloudflared`; no account | `cloudflared tunnel --url http://127.0.0.1:PORT --http-host-header localhost` |
-   | [ngrok](https://ngrok.com/docs/getting-started) | `brew install --cask ngrok`, then run the add-authtoken command from your ngrok dashboard | `ngrok http http://127.0.0.1:PORT --host-header=localhost --inspect=false` |
-   | [Localtunnel](https://github.com/localtunnel/localtunnel) | `brew install localtunnel`; no account | `lt --port PORT --local-host 127.0.0.1` |
+   | **Temporary address** | A random `trycloudflare.com` address, new with every start | Run `brew install cloudflared` once, then press **Start** |
+   | **Your own domain** | The same address every time. Starts with Octoweb until you press **Stop** | Run `brew install cloudflared` once, enter a name such as `octoweb.example.com`, press **Start** and sign in to Cloudflare. The domain must be in your Cloudflare account |
+   | **Run it yourself** | Whatever your tunnel gives | Run the command shown for Cloudflare, ngrok or Localtunnel, or point another program at the port, then enter the address |
 
-2. Run the command **shown in the panel** in Terminal. It forwards a second local port, which asks for a workspace's secret on every request, even one that only lists the tools. None of the commands need your MCP secret or an open inbound firewall port.
-3. Choose the workspace and **Copy tunnel config**. In the remote agent's private config replace **only the URL** with the public HTTPS address printed by your tunnel client, followed by `/mcp`. Keep the copied `Authorization: Bearer …` header. Only workspaces for which you copy a tunnel config get a remote secret; local and sidebar tokens do not work on the tunnel. Use **Streamable HTTP**, not SSE. As a quick check, the tunnel's `/mcp` URL without credentials should return HTTP **401**; a configured client should be able to list tools and call `browser_get_tabs` for the selected workspace.
-4. Keep Octoweb and the selected tunnel client running while connected. Press **Ctrl+C** in the tunnel terminal **before quitting Octoweb**. A new tunnel may have a different public URL; restarting Octoweb also changes the protected port and invalidates the workspace secrets. After a restart, repeat steps 2–3.
+   For your own domain, Octoweb creates a tunnel for the address in your Cloudflare account, such as `octoweb-octoweb-example-com`, and a DNS record for the name. It never replaces a DNS record that points somewhere else. Give each workspace and each Mac a different name: two that run the same tunnel would share its requests.
 
-A remote agent controls the browser of that workspace: it opens pages, clicks, types and runs scripts on the sites you are signed in to. Switches in **Settings → MCP → From another device** set the limits, and a change applies from the agent's next call:
+2. Connect the agent:
+   - **Octomind Cloud:** press **Connect to Octomind** and allow it on the page that opens. Your octos then use this browser instead of the cloud one, from the next start of their machines. The page opens in the chosen workspace and connects the Octomind account signed in there, so each workspace can go to a different account. Octoweb first checks that the address leads to itself. Octomind gets the secret with a code that works once, for ten minutes. To go back, open **Settings → apps & websites** in the Octomind panel and disconnect it there.
+   - **Any other agent:** press **Copy tunnel config** and paste it into the agent's private MCP config. Use **Streamable HTTP**, not SSE. As a quick check, the `/mcp` URL without credentials should return HTTP **401**.
+
+The secret is kept in the macOS Keychain and stays valid after a restart. **Replace secret** cuts off every agent that has it. Agents reach your Mac only while it is awake with Octoweb and the tunnel running.
+
+A remote agent controls the browser of that workspace: it opens pages, clicks, types and runs scripts on the sites you are signed in to. Every workspace shares the switches in **Settings → MCP → From another device**, and a change applies from the agent's next call:
 
 | Switch | Default | What it does |
 |---|---|---|
@@ -259,7 +265,7 @@ A remote agent controls the browser of that workspace: it opens pages, clicks, t
 
 Shared mail and calendars include the accounts that every workspace uses. Four tools only work on your Mac: `render_ui` needs a sidebar chat, `browser_start_video` and `browser_stop_video` save a file on your Mac, and `browser_search_history_content` searches the pages of all workspaces.
 
-A page or an email can try to trick an agent into sending your data elsewhere, so connect only agents you trust and share only what the task needs. These commands are for temporary sharing: the HTTPS address is public, and the provider can read the traffic because it terminates TLS, so use only data you trust it to handle. Choosing a provider in Settings does not start or stop a tunnel.
+A page or an email can try to trick an agent into sending your data elsewhere, so connect only agents you trust and share only what the task needs. The HTTPS address is public, and the tunnel provider can read the traffic because it terminates TLS, so use only data you trust it to handle.
 
 **Seeing and pausing agents.** While an agent works in a tab, the address bar shows a chip (`Agent in 2 tabs`) until two minutes after its last call, and those tabs carry an `Agent` pill in the command palette. Clicking the chip pauses every agent: each tool call is refused with a message telling the agent not to retry, until you click the chip again. The pause is not kept across a restart.
 

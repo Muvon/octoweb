@@ -9,6 +9,7 @@ use tokio::io::AsyncWriteExt;
 
 const CURL: &str = "/usr/bin/curl";
 const MAX_REDIRECTS: usize = 5;
+const PUBLIC_DNS: &str = "https://1.1.1.1/dns-query";
 
 #[derive(Clone, Default)]
 pub struct Request {
@@ -19,6 +20,9 @@ pub struct Request {
 	pub basic: Option<String>,
 	pub body: Option<String>,
 	pub timeout: Option<Duration>,
+	/// Ask a public name server instead of the system's, which remembers for minutes that a name created just now did
+	/// not exist.
+	pub fresh_name: bool,
 }
 
 impl std::fmt::Debug for Request {
@@ -111,6 +115,9 @@ fn config(req: &Request) -> String {
 	c.push_str(&format!("request = {}\n", quote(&req.method)));
 	for (name, value) in &req.headers {
 		c.push_str(&format!("header = {}\n", quote(&format!("{name}: {value}"))));
+	}
+	if req.fresh_name {
+		c.push_str(&format!("doh-url = {}\n", quote(PUBLIC_DNS)));
 	}
 	if let Some(basic) = &req.basic {
 		c.push_str(&format!("user = {}\n", quote(basic)));

@@ -44,7 +44,7 @@ const KEYCHAIN_SERVICE: &str = "octoweb.mail";
 /// means one question, however many accounts there are.
 const KEYCHAIN_ACCOUNT: &str = "secrets";
 /// `errSecItemNotFound`.
-const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
+pub const KEYCHAIN_ITEM_NOT_FOUND: i32 = -25300;
 /// Spec SYN-2: how far back the first sync reaches.
 const SYNC_DAYS: i64 = 90;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);

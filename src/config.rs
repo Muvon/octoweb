@@ -1084,6 +1084,18 @@ fn terminals_dir() -> PathBuf {
 	base_dir().join("octoweb").join("terminals")
 }
 
+/// How remote agents reach one workspace.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceTunnel {
+	/// Its port for the tunnel. Stays the same over restarts.
+	pub port: u16,
+	/// The user's own domain for it, as they typed it.
+	pub domain: String,
+	/// Start the tunnel for that domain with Octoweb. On from Start until Stop.
+	pub on: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Config {
 	/// URL to load on startup
@@ -1184,6 +1196,9 @@ pub struct Config {
 	/// Let them upload files from this Mac to websites
 	#[serde(default)]
 	pub mcp_remote_uploads: bool,
+	/// How remote agents reach each workspace, by workspace id
+	#[serde(default)]
+	pub mcp_tunnels: std::collections::BTreeMap<String, WorkspaceTunnel>,
 	/// Hold back remote images in mail until allowed per message or sender.
 	/// Off by default: mail renders as its sender designed it.
 	#[serde(default)]
@@ -1546,6 +1561,7 @@ impl Default for Config {
 			mcp_remote_calendar: false,
 			mcp_remote_tasks: false,
 			mcp_remote_uploads: false,
+			mcp_tunnels: std::collections::BTreeMap::new(),
 			mail_block_images: false,
 			mail_footer: true,
 			sounds: true,

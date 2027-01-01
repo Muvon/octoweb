@@ -39,9 +39,12 @@
 //! or wait for the page to settle.
 
 mod auth;
+mod connect;
 pub mod output;
+pub mod tunnel;
 pub use auth::RemoteAccess;
-use auth::{authenticate_tunnel, SharedRemoteAccess, TokenScope, WorkspaceTokens, WORKSPACE_HEADER};
+use auth::{authenticate_tunnel, keychain, SharedRemoteAccess, TokenScope, WorkspaceTokens, WORKSPACE_HEADER};
+pub use connect::host_of;
 use output::{
 	ActionOutcome, AnimationsOutcome, ConsoleEntry, ConsoleLog, Conversations, DialogsArmed, Event, EventDraft, Events,
 	FieldOutcome, FormOutcome, FreeTime, History, Json, MailDraft, MailShown, MailThread, NetworkEntry, NetworkLog,
@@ -2870,10 +2873,12 @@ fn workspace_for_workdir(workdir: &std::path::Path) -> Option<String> {
 /// tagged with that workspace so the main loop applies them there rather than
 /// to whatever happens to be on screen.
 pub struct McpHandle {
-	local_port: Arc<std::sync::OnceLock<u16>>,
-	tunnel_port: Arc<std::sync::OnceLock<u16>>,
-	tunnel_tokens: WorkspaceTokens,
+	local_port: Option<u16>,
+	first_tunnel_port: u16,
+	/// By workspace id.
+	remotes: HashMap<String, Remote>,
 	remote_access: SharedRemoteAccess,
+	runtime: tokio::runtime::Handle,
 	/// Receiver for commands from MCP tools.
 	pub command_rx: mpsc::UnboundedReceiver<Call>,
 	/// Sender used by the main loop to re-issue read commands from a
@@ -2898,18 +2903,38 @@ pub fn port() -> u16 {
 		.unwrap_or(DEFAULT_PORT)
 }
 
-/// `remote` is set for the listener behind the tunnel.
-async fn serve_mcp(
+/// How far above the MCP port the ports for remote agents begin.
+const TUNNEL_PORT_OFFSET: u16 = 1000;
+/// How many ports are tried for a workspace that has none yet.
+const TUNNEL_PORT_TRIES: usize = 100;
+
+/// What remote agents of one workspace reach: a listener of its own, which a tunnel gives an address,
+/// so each workspace can be connected to another account.
+struct Remote {
 	port: u16,
-	remote: Option<SharedRemoteAccess>,
-	bound: Arc<std::sync::OnceLock<u16>>,
+	tokens: WorkspaceTokens,
+	connection: connect::Connection,
+	server: tokio::task::JoinHandle<()>,
+}
+
+fn bind(port: u16) -> std::io::Result<std::net::TcpListener> {
+	let listener = std::net::TcpListener::bind(("127.0.0.1", port))?;
+	listener.set_nonblocking(true)?;
+	Ok(listener)
+}
+
+/// `remote` is set for a listener behind a tunnel.
+async fn serve_mcp(
+	listener: std::net::TcpListener,
+	remote: Option<(SharedRemoteAccess, connect::Connection)>,
 	tokens: WorkspaceTokens,
 	command_tx: CommandSender,
 ) -> std::io::Result<()> {
-	let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+	let listener = tokio::net::TcpListener::from_std(listener)?;
 	let port = listener.local_addr()?.port();
 	let scopes = Arc::clone(&tokens);
 	let tunnel = remote.is_some();
+	let (remote, connection) = remote.unzip();
 	// Runs for every request, so a changed switch holds from the next call on.
 	let server_factory = move || {
 		let access = remote.as_ref().map(|access| *access.read().unwrap());
@@ -2925,10 +2950,17 @@ async fn serve_mcp(
 
 	let service = StreamableHttpService::new(server_factory, LocalSessionManager::default().into(), config);
 	let mut app = axum::Router::new().nest_service("/mcp", service);
-	if tunnel {
-		app = app.layer(axum::middleware::from_fn_with_state(tokens, authenticate_tunnel));
+	if let Some(connection) = connection {
+		app = app
+			.layer(axum::middleware::from_fn_with_state(tokens, authenticate_tunnel))
+			// Added after the layer: whoever connects has no secret yet.
+			.route(
+				"/connect",
+				axum::routing::get(connect::prove)
+					.post(connect::redeem)
+					.with_state(connection),
+			);
 	}
-	let _ = bound.set(port);
 	tracing::info!(port, tunnel, "MCP listening on loopback");
 	axum::serve(listener, app).await
 }
@@ -2940,92 +2972,197 @@ pub fn spawn_mcp_server(port: u16, access: RemoteAccess, wake: impl Fn() + Send 
 		tx,
 		wake: Arc::new(wake),
 	};
+	let runtime = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+	let tokens = WorkspaceTokens::default();
+	let mut local_port = None;
+	match bind(port) {
+		Ok(listener) => {
+			local_port = listener.local_addr().ok().map(|address| address.port());
+			let local = serve_mcp(listener, None, tokens.clone(), command_tx.clone());
+			runtime.spawn(async move {
+				if let Err(e) = local.await {
+					tracing::warn!(error = %e, port, "Local MCP stopped");
+				}
+			});
+		}
+		Err(e) => tracing::warn!(error = %e, port, "Local MCP unavailable"),
+	}
 	let handle = McpHandle {
 		command_rx,
-		command_tx: command_tx.clone(),
-		tokens: Arc::default(),
-		local_port: Arc::default(),
-		tunnel_port: Arc::default(),
-		tunnel_tokens: Arc::default(),
-		remote_access: Arc::new(access.into()),
-	};
-	let local = serve_mcp(
-		port,
-		None,
-		handle.local_port.clone(),
-		handle.tokens.clone(),
-		command_tx.clone(),
-	);
-	// A different socket, not a route on the legacy port: tunnelling a port
-	// publishes every path on it. Never expose the headerless local fallback.
-	let tunnel = serve_mcp(
-		0,
-		Some(handle.remote_access.clone()),
-		handle.tunnel_port.clone(),
-		handle.tunnel_tokens.clone(),
 		command_tx,
-	);
-	std::thread::spawn(move || {
-		let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
-		rt.block_on(async move {
-			tokio::join!(
-				async {
-					if let Err(e) = local.await {
-						tracing::warn!(error = %e, port, "Local MCP unavailable");
-					}
-				},
-				async {
-					if let Err(e) = tunnel.await {
-						tracing::warn!(error = %e, "Tunnel MCP unavailable");
-					}
-				}
-			);
-		});
-	});
+		tokens,
+		local_port,
+		first_tunnel_port: match port {
+			// Any free port, as for the local listener.
+			0 => 0,
+			port => port
+				.checked_add(TUNNEL_PORT_OFFSET)
+				.unwrap_or(port - TUNNEL_PORT_OFFSET),
+		},
+		remotes: HashMap::new(),
+		remote_access: Arc::new(access.into()),
+		runtime: runtime.handle().clone(),
+	};
+	std::thread::spawn(move || runtime.block_on(std::future::pending::<()>()));
 	handle
 }
 
 impl McpHandle {
+	/// Opens the workspace's listener for remote agents and returns its port. `saved` is the port it had
+	/// before: it stays the same over restarts, so a tunnel the user set up once keeps working. Without
+	/// one it gets the first free port that is not in `taken`, which other workspaces have.
+	///
+	/// A different socket, not a route on the local port: tunnelling a port publishes every path on it,
+	/// and the local one also accepts clients without a secret.
+	pub fn open_remote(&mut self, workspace_id: &str, saved: Option<u16>, taken: &[u16]) -> Option<u16> {
+		let listener = match saved {
+			Some(port) => bind(port)
+				.inspect_err(|e| tracing::warn!(error = %e, port, "Tunnel MCP unavailable"))
+				.ok(),
+			None if self.first_tunnel_port == 0 => bind(0).ok(),
+			None => (self.first_tunnel_port..=u16::MAX)
+				.take(TUNNEL_PORT_TRIES)
+				.filter(|port| !taken.contains(port))
+				.find_map(|port| bind(port).ok()),
+		}?;
+		let port = listener.local_addr().ok()?.port();
+		let (tokens, connection) = (WorkspaceTokens::default(), connect::Connection::default());
+		let serving = serve_mcp(
+			listener,
+			Some((self.remote_access.clone(), connection.clone())),
+			tokens.clone(),
+			self.command_tx.clone(),
+		);
+		let server = self.runtime.spawn(async move {
+			if let Err(e) = serving.await {
+				tracing::warn!(error = %e, port, "Tunnel MCP stopped");
+			}
+		});
+		self.remotes.insert(
+			workspace_id.to_string(),
+			Remote {
+				port,
+				tokens,
+				connection,
+				server,
+			},
+		);
+		Some(port)
+	}
+
+	/// The port a tunnel for this workspace leads to. `None` when another program holds it.
+	pub fn remote_port(&self, workspace_id: &str) -> Option<u16> {
+		self.remotes.get(workspace_id).map(|remote| remote.port)
+	}
+
 	pub fn set_remote_access(&self, access: RemoteAccess) {
 		*self.remote_access.write().unwrap() = access;
 	}
 
-	pub fn settings_script(&self, wm: &crate::workspace::WorkspaceManager) -> String {
+	pub fn settings_script(&self, wm: &crate::workspace::WorkspaceManager, cfg: &crate::config::Config) -> String {
+		let workspaces: Vec<_> = wm
+			.list()
+			.iter()
+			.map(|w| {
+				serde_json::json!({
+					"id": w.id,
+					"name": w.name,
+					"port": self.remote_port(&w.id),
+					"domain": cfg.mcp_tunnels.get(&w.id).map_or("", |tunnel| &tunnel.domain),
+				})
+			})
+			.collect();
 		let data = serde_json::json!({
-			"local": self.local_port.get(),
-			"tunnel": self.tunnel_port.get(),
+			"local": self.local_port,
 			"active": wm.active().id,
-			"workspaces": wm.list().iter().map(|w| (&w.id, &w.name)).collect::<Vec<_>>(),
+			"workspaces": workspaces,
 		});
 		format!("window.__setMcp({data})")
 	}
 
-	/// Only the native copy action handles credentials; Settings never receives one.
-	pub fn client_config(&self, ws: &crate::workspace::Workspace, tunnel: bool) -> Option<String> {
+	/// Accept the secrets that earlier runs gave to remote agents. On its own thread: macOS may ask the
+	/// user before it opens the Keychain.
+	pub fn restore_tunnel_secrets(&self) {
+		let remotes: Vec<_> = self
+			.remotes
+			.iter()
+			.map(|(id, remote)| (id.clone(), remote.tokens.clone()))
+			.collect();
+		std::thread::spawn(move || {
+			for (id, tokens) in remotes {
+				match keychain::read(&id) {
+					Ok(Some(secret)) => accept_only(&tokens, &id, secret),
+					Ok(None) => {}
+					Err(error) => tracing::warn!(%error, "a remote agent's secret was not read from the Keychain"),
+				}
+			}
+		});
+	}
+
+	fn remote(&self, workspace_id: &str) -> Result<&Remote, String> {
+		self.remotes
+			.get(workspace_id)
+			.ok_or_else(|| "Another program uses this workspace's port for remote agents.".to_string())
+	}
+
+	/// The secret remote agents use for this workspace, made when it is first needed.
+	fn tunnel_secret(&self, workspace_id: &str) -> Result<String, String> {
+		let remote = self.remote(workspace_id)?;
+		let accepted = remote.tokens.read().unwrap().keys().next().cloned();
+		if let Some(secret) = accepted {
+			return Ok(secret);
+		}
+		match keychain::read(workspace_id)? {
+			Some(secret) => {
+				accept_only(&remote.tokens, workspace_id, secret.clone());
+				Ok(secret)
+			}
+			None => self.replace_tunnel_secret(workspace_id),
+		}
+	}
+
+	/// A new secret for this workspace. Every agent that holds the old one is cut off.
+	pub fn replace_tunnel_secret(&self, workspace_id: &str) -> Result<String, String> {
+		let remote = self.remote(workspace_id)?;
+		let secret = random_token();
+		keychain::save(workspace_id, &secret)?;
+		accept_only(&remote.tokens, workspace_id, secret.clone());
+		remote.connection.clear();
+		Ok(secret)
+	}
+
+	/// Offers the workspace's browser to Octomind Cloud at `host`, where its tunnel leads.
+	/// `done` gets the panel page where the user allows it, or what is wrong.
+	pub fn connect_octomind(
+		&self,
+		workspace_id: &str,
+		host: String,
+		done: impl FnOnce(Result<String, String>) + Send + 'static,
+	) {
+		let offer = self
+			.remote(workspace_id)
+			.and_then(|remote| Ok((remote, self.tunnel_secret(workspace_id)?)));
+		match offer {
+			Ok((remote, secret)) => remote.connection.start(host, secret, done),
+			Err(error) => done(Err(format!("There is no secret to connect with: {error}"))),
+		}
+	}
+
+	/// Only the native copy action handles credentials; Settings never receives one. `host` is where
+	/// the tunnel leads, when the user said so.
+	pub fn client_config(&self, ws: &crate::workspace::Workspace, tunnel: bool, host: Option<&str>) -> Option<String> {
 		let (url, headers) = if tunnel {
-			self.tunnel_port.get()?;
-			// Local workspace and chat keys never authorize a tunnel request.
-			let mut keys = self.tunnel_tokens.write().ok()?;
-			let token = if let Some((key, _)) = keys.iter().find(|(_, scope)| scope.workspace_id == ws.id) {
-				key.clone()
-			} else {
-				let key = random_token();
-				keys.insert(
-					key.clone(),
-					TokenScope {
-						workspace_id: ws.id.clone(),
-						session_id: None,
-					},
-				);
-				key
-			};
+			let secret = self
+				.tunnel_secret(&ws.id)
+				.inspect_err(|error| tracing::warn!(%error, "a remote agent's secret was not kept in the Keychain"))
+				.ok()?;
 			(
-				"https://replace-with-tunnel-host.invalid/mcp".to_string(),
-				serde_json::json!({"Authorization": format!("Bearer {token}")}),
+				format!("https://{}/mcp", host.unwrap_or("replace-with-tunnel-host.invalid")),
+				serde_json::json!({"Authorization": format!("Bearer {secret}")}),
 			)
 		} else {
 			(
-				format!("http://127.0.0.1:{}/mcp", self.local_port.get()?),
+				format!("http://127.0.0.1:{}/mcp", self.local_port?),
 				serde_json::json!({"X-Octoweb-Workspace": ws.mcp_token.as_ref()?}),
 			)
 		};
@@ -3079,12 +3216,17 @@ impl McpHandle {
 
 	/// Drop the workspace's tokens — called when a workspace is deleted, so a
 	/// still-running agent can't keep driving tabs that no longer exist.
-	pub fn unregister_workspace(&self, workspace_id: &str) {
-		for keys in [&self.tokens, &self.tunnel_tokens] {
-			if let Ok(mut map) = keys.write() {
-				map.retain(|_, scope| scope.workspace_id != workspace_id);
-			}
+	pub fn unregister_workspace(&mut self, workspace_id: &str) {
+		if let Ok(mut map) = self.tokens.write() {
+			map.retain(|_, scope| scope.workspace_id != workspace_id);
 		}
+		if let Some(remote) = self.remotes.remove(workspace_id) {
+			// Connections that are still open find no secret that fits.
+			remote.tokens.write().unwrap().clear();
+			remote.connection.clear();
+			remote.server.abort();
+		}
+		keychain::forget(workspace_id);
 	}
 
 	/// Drop one session's token — called when the session is closed.
@@ -3095,8 +3237,22 @@ impl McpHandle {
 	}
 }
 
-/// 32 hex chars from `/dev/urandom`. Ephemeral: minted per run, never
-/// persisted, so a stale token can't outlive the process that issued it.
+/// Makes `secret` the only one that opens the workspace to remote agents.
+fn accept_only(tokens: &WorkspaceTokens, workspace_id: &str, secret: String) {
+	let mut tokens = tokens.write().unwrap();
+	tokens.retain(|_, scope| scope.workspace_id != workspace_id);
+	tokens.insert(
+		secret,
+		TokenScope {
+			workspace_id: workspace_id.to_string(),
+			session_id: None,
+		},
+	);
+}
+
+/// 32 hex chars from `/dev/urandom`. Local tokens are made anew in every run and never stored, so a
+/// stale one can't outlive the process that issued it. Only a remote agent's secret is kept, in the
+/// Keychain.
 pub fn random_token() -> String {
 	use std::io::Read;
 	let mut buf = [0u8; 16];
@@ -3112,43 +3268,44 @@ mod tests {
 
 	#[test]
 	fn configs_export_distinct_credentials_only_for_the_selected_workspace() {
-		let (tx, command_rx) = mpsc::unbounded_channel();
-		let handle = McpHandle {
-			command_tx: CommandSender {
-				tx,
-				wake: Arc::new(|| {}),
-			},
-			command_rx,
-			tokens: Arc::default(),
-			tunnel_tokens: Arc::default(),
-			remote_access: Arc::default(),
-			local_port: Arc::new(3401.into()),
-			tunnel_port: Arc::new(50001.into()),
-		};
+		let mut handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
 		let mut wm = crate::workspace::WorkspaceManager::new_default(10, String::new());
 		let id = wm.active().id.clone();
 		let local_key = handle.register_workspace(&id);
 		wm.active_mut().mcp_token = Some(local_key.clone());
 		let local: serde_json::Value =
-			serde_json::from_str(&handle.client_config(wm.active(), false).unwrap()).unwrap();
+			serde_json::from_str(&handle.client_config(wm.active(), false, None).unwrap()).unwrap();
 		let local = &local["mcpServers"]["octoweb"];
-		assert_eq!(local["url"], "http://127.0.0.1:3401/mcp");
+		assert_eq!(
+			local["url"],
+			format!("http://127.0.0.1:{}/mcp", handle.local_port.unwrap())
+		);
+		assert!(handle.client_config(wm.active(), true, None).is_none());
+		handle.open_remote(&id, None, &[]).unwrap();
 		assert_eq!(local["headers"]["X-Octoweb-Workspace"], local_key);
-		assert!(handle.tunnel_tokens.read().unwrap().is_empty());
-		let remote = handle.client_config(wm.active(), true).unwrap();
-		assert_eq!(handle.client_config(wm.active(), true).unwrap(), remote);
+		assert!(handle.remotes[&id].tokens.read().unwrap().is_empty());
+		let remote = handle
+			.client_config(wm.active(), true, Some("mac.example.com"))
+			.unwrap();
+		assert_eq!(
+			handle
+				.client_config(wm.active(), true, Some("mac.example.com"))
+				.unwrap(),
+			remote
+		);
 		let parsed: serde_json::Value = serde_json::from_str(&remote).unwrap();
+		assert_eq!(parsed["mcpServers"]["octoweb"]["url"], "https://mac.example.com/mcp");
 		let key = parsed["mcpServers"]["octoweb"]["headers"]["Authorization"]
 			.as_str()
 			.unwrap()
 			.strip_prefix("Bearer ")
 			.unwrap();
 		assert_ne!(key, local_key);
-		assert_eq!(handle.tunnel_tokens.read().unwrap()[key].workspace_id, id);
-		let panel = handle.settings_script(&wm);
+		assert_eq!(handle.remotes[&id].tokens.read().unwrap()[key].workspace_id, id);
+		let panel = handle.settings_script(&wm, &crate::config::Config::default());
 		assert!(!panel.contains(key) && !panel.contains(&local_key));
 		handle.unregister_workspace(&id);
-		assert!(handle.tunnel_tokens.read().unwrap().is_empty());
+		assert!(handle.client_config(wm.active(), true, None).is_none());
 	}
 
 	#[test]
@@ -3281,23 +3438,133 @@ mod tests {
 	}
 
 	#[test]
-	fn a_changed_switch_holds_from_the_next_request_on() {
-		use std::io::{Read, Write};
-		let handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
+	fn a_remote_secret_is_kept_until_it_is_replaced() {
+		let id = "kept-secret";
+		let accepted = |handle: &McpHandle| {
+			let tokens = handle.remotes[id].tokens.read().unwrap();
+			tokens.keys().cloned().collect::<Vec<_>>()
+		};
+		let mut first_run = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		first_run.open_remote(id, None, &[]).unwrap();
+		let secret = first_run.tunnel_secret(id).unwrap();
+		assert_eq!(first_run.tunnel_secret(id).unwrap(), secret);
+
+		let mut next_run = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		next_run.open_remote("never-shared", None, &[]).unwrap();
+		next_run.open_remote(id, None, &[]).unwrap();
+		next_run.restore_tunnel_secrets();
 		let started = std::time::Instant::now();
-		while handle.tunnel_port.get().is_none() {
-			assert!(started.elapsed() < COMMAND_TIMEOUT, "the tunnel listener did not start");
+		while accepted(&next_run).is_empty() {
+			assert!(started.elapsed() < COMMAND_TIMEOUT, "the secret was not restored");
 			std::thread::sleep(std::time::Duration::from_millis(10));
 		}
+		assert_eq!(accepted(&next_run), [secret.clone()]);
+
+		let replaced = next_run.replace_tunnel_secret(id).unwrap();
+		assert_ne!(replaced, secret);
+		assert_eq!(accepted(&next_run), [replaced]);
+		assert!(next_run.remotes["never-shared"].tokens.read().unwrap().is_empty());
+		next_run.unregister_workspace(id);
+		assert!(next_run.tunnel_secret(id).is_err());
+		assert_eq!(keychain::read(id), Ok(None));
+	}
+
+	/// What Octomind's server does to connect, and how it tells later whether the browser answers.
+	#[test]
+	fn the_connect_page_trades_its_code_for_a_secret_that_opens_the_tools() {
+		use std::io::{Read, Write};
+		const WS: &str = "connected";
+		let mut handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		let port = handle.open_remote(WS, None, &[]).unwrap();
+		let ask = |method: &str, path: &str, auth: &str, body: &str| {
+			let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+			write!(
+				conn,
+				"{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {auth}\r\n\
+				 Accept: application/json, text/event-stream\r\nContent-Type: application/json\r\n\
+				 Content-Length: {}\r\n\r\n{body}",
+				body.len()
+			)
+			.unwrap();
+			let mut reply = String::new();
+			conn.read_to_string(&mut reply).unwrap();
+			reply
+		};
+		assert!(ask("GET", "/connect", "", "").starts_with("HTTP/1.1 404"));
+		assert!(ask("GET", "/other", "", "").starts_with("HTTP/1.1 401"));
+
+		let secret = handle.tunnel_secret(WS).unwrap();
+		let code = handle.remotes[WS].connection.offer(secret.clone()).0;
+		let proof = ask("GET", "/connect", "", "");
+		assert!(proof.starts_with("HTTP/1.1 200") && !proof.contains(&secret), "{proof}");
+		assert!(ask("POST", "/connect", "", r#"{"code":"wrong"}"#).starts_with("HTTP/1.1 404"));
+		assert!(ask("POST", "/connect", "", "not json").starts_with("HTTP/1.1 404"));
+		let answer = ask("POST", "/connect", "", &format!(r#"{{"code":"{code}"}}"#));
+		assert!(answer.contains(&format!(r#"{{"token":"{secret}"}}"#)), "{answer}");
+		assert!(ask("GET", "/mcp", &format!("Bearer {secret}"), "").starts_with("HTTP/1.1 405"));
+		handle.replace_tunnel_secret(WS).unwrap();
+		assert!(ask("GET", "/mcp", &format!("Bearer {secret}"), "").starts_with("HTTP/1.1 401"));
+	}
+
+	/// Two workspaces connected to two accounts: neither secret opens the other one.
+	#[test]
+	fn each_workspace_has_its_own_port_and_secret() {
+		use std::io::{Read, Write};
+		let mut handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		let [a, b] = ["remote-a", "remote-b"].map(|id| {
+			let port = handle.open_remote(id, None, &[]).unwrap();
+			(port, handle.tunnel_secret(id).unwrap())
+		});
+		assert_ne!(a.0, b.0);
+		let status = |port: u16, secret: &str| {
+			let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+			write!(
+				conn,
+				"GET /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer {secret}\r\n\r\n"
+			)
+			.unwrap();
+			let mut reply = String::new();
+			conn.read_to_string(&mut reply).unwrap();
+			reply[9..12].to_string()
+		};
+		assert_eq!([status(a.0, &a.1), status(b.0, &b.1)], ["405", "405"]);
+		assert_eq!([status(a.0, &b.1), status(b.0, &a.1)], ["401", "401"]);
+
+		handle.replace_tunnel_secret("remote-a").unwrap();
+		assert_eq!([status(a.0, &a.1), status(b.0, &b.1)], ["401", "405"]);
+	}
+
+	#[test]
+	fn a_workspace_keeps_its_port_and_a_new_one_gets_a_free_one() {
+		let mut first_run = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		let port = first_run.open_remote("kept-port", None, &[]).unwrap();
+		let mut next_run = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		assert_eq!(
+			next_run.open_remote("kept-port", Some(port), &[]),
+			None,
+			"never another port"
+		);
+
+		// The first one is in use, and the second is saved for another workspace.
+		next_run.first_tunnel_port = port;
+		let found = next_run.open_remote("new", None, &[port + 1]).unwrap();
+		assert!(found > port + 1, "{found} {port}");
+	}
+
+	#[test]
+	fn a_changed_switch_holds_from_the_next_request_on() {
+		use std::io::{Read, Write};
+		let mut handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
 		let wm = crate::workspace::WorkspaceManager::new_default(10, String::new());
+		let port = handle.open_remote(&wm.active().id, None, &[]).unwrap();
 		let config: serde_json::Value =
-			serde_json::from_str(&handle.client_config(wm.active(), true).unwrap()).unwrap();
+			serde_json::from_str(&handle.client_config(wm.active(), true, None).unwrap()).unwrap();
 		let bearer = config["mcpServers"]["octoweb"]["headers"]["Authorization"]
 			.as_str()
 			.unwrap();
 		let ask = |auth: &str, method: &str, params: serde_json::Value| {
 			let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-			let mut conn = std::net::TcpStream::connect(("127.0.0.1", *handle.tunnel_port.get().unwrap())).unwrap();
+			let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
 			write!(
 				conn,
 				"POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {auth}\r\n\
