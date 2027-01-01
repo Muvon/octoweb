@@ -1168,6 +1168,22 @@ pub struct Config {
 	/// Whether the user was told once that macOS has notifications off. Internal flag.
 	#[serde(default)]
 	pub notification_hint_shown: bool,
+	/// What agents connected through the MCP tunnel may use. They control the browser
+	/// unless this is on; then they only get the tools that read.
+	#[serde(default)]
+	pub mcp_remote_read_only: bool,
+	/// Share the workspace's mail with them
+	#[serde(default)]
+	pub mcp_remote_mail: bool,
+	/// Share the workspace's calendars with them
+	#[serde(default)]
+	pub mcp_remote_calendar: bool,
+	/// Share the workspace's tasks with them
+	#[serde(default)]
+	pub mcp_remote_tasks: bool,
+	/// Let them upload files from this Mac to websites
+	#[serde(default)]
+	pub mcp_remote_uploads: bool,
 	/// Hold back remote images in mail until allowed per message or sender.
 	/// Off by default: mail renders as its sender designed it.
 	#[serde(default)]
@@ -1525,6 +1541,11 @@ impl Default for Config {
 			notification_hint_shown: false,
 			mail_ai: false,
 			mail_ai_summaries: false,
+			mcp_remote_read_only: false,
+			mcp_remote_mail: false,
+			mcp_remote_calendar: false,
+			mcp_remote_tasks: false,
+			mcp_remote_uploads: false,
 			mail_block_images: false,
 			mail_footer: true,
 			sounds: true,

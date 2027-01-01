@@ -736,6 +736,42 @@ pub fn html() -> String {
       </div>
       <div class="section">
         <div class="section-title">From another device</div>
+        <div class="row"><span class="kb-note">A remote agent controls the browser of the workspace whose config you copy: it opens pages, clicks, types and runs scripts, signed in as you. These switches apply from its next call. Reconnect the agent to refresh its list of tools.</span></div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mcp_remote_read_only_label" for="mcp_remote_read_only">Read only</label>
+            <span class="row-hint">Remote agents can read tabs, pages and history, and whatever you share below, but change nothing.</span>
+          </div>
+          <button class="toggle" id="mcp_remote_read_only" data-key="mcp_remote_read_only" role="switch" aria-checked="false" aria-labelledby="mcp_remote_read_only_label"></button>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mcp_remote_mail_label" for="mcp_remote_mail">Share mail</label>
+            <span class="row-hint">Read and search mail, including sign-in codes and password reset links. Without Read only, also save drafts. Never sends.</span>
+          </div>
+          <button class="toggle" id="mcp_remote_mail" data-key="mcp_remote_mail" role="switch" aria-checked="false" aria-labelledby="mcp_remote_mail_label"></button>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mcp_remote_calendar_label" for="mcp_remote_calendar">Share calendar</label>
+            <span class="row-hint">Read events and free times. Without Read only, also open a filled-in event for you to add.</span>
+          </div>
+          <button class="toggle" id="mcp_remote_calendar" data-key="mcp_remote_calendar" role="switch" aria-checked="false" aria-labelledby="mcp_remote_calendar_label"></button>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mcp_remote_tasks_label" for="mcp_remote_tasks">Share tasks</label>
+            <span class="row-hint">Read tasks. Without Read only, also add them.</span>
+          </div>
+          <button class="toggle" id="mcp_remote_tasks" data-key="mcp_remote_tasks" role="switch" aria-checked="false" aria-labelledby="mcp_remote_tasks_label"></button>
+        </div>
+        <div class="row with-hint">
+          <div class="row-label-stack">
+            <label class="row-label" id="mcp_remote_uploads_label" for="mcp_remote_uploads">Allow file uploads</label>
+            <span class="row-hint">Remote agents can upload any file you can open on this Mac to a website. Has no effect while Read only is on.</span>
+          </div>
+          <button class="toggle" id="mcp_remote_uploads" data-key="mcp_remote_uploads" role="switch" aria-checked="false" aria-labelledby="mcp_remote_uploads_label"></button>
+        </div>
         <div class="row with-hint">
           <div class="row-label-stack">
             <label class="row-label" for="mcp-provider">Tunnel provider</label>
@@ -749,13 +785,13 @@ pub fn html() -> String {
         </div>
         <div class="row with-hint"><div class="row-label-stack">
           <label class="row-label" for="mcp-command">1. Start the tunnel on this Mac</label>
-          <span class="row-hint">Run the command in Terminal. It forwards only the read-only MCP listener. The provider terminates HTTPS and can see requests and responses, so choose one you trust.</span>
+          <span class="row-hint">Run the command in Terminal. It forwards only the listener for remote agents, which asks for a secret on every request. The provider terminates HTTPS and can see requests and responses, so choose one you trust.</span>
           <textarea id="mcp-command" readonly rows="2" spellcheck="false">Unavailable</textarea>
         </div></div>
         <div class="row with-hint">
           <div class="row-label-stack">
             <span class="row-label">2. Connect a trusted remote agent</span>
-            <span class="row-hint" id="mcp-tunnel-hint">Copy the config and replace its placeholder URL with the printed HTTPS address plus /mcp. Keep the Authorization header. Anyone with this clipboard secret can read the selected workspace’s pages, history, mail, calendar and tasks, including shared accounts.</span>
+            <span class="row-hint" id="mcp-tunnel-hint">Copy the config and replace its placeholder URL with the printed HTTPS address plus /mcp. Keep the Authorization header. Anyone with this secret can use the selected workspace’s browser as you, within the switches above. Shared mail and calendars include accounts that every workspace uses.</span>
           </div>
           <button type="button" class="kb-reset-all" id="mcp-copy-tunnel" aria-describedby="mcp-tunnel-hint" disabled>Copy tunnel config</button>
         </div>

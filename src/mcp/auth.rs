@@ -20,6 +20,53 @@ pub struct TokenScope {
 /// token → scope, shared between the HTTP thread and the main loop.
 pub type WorkspaceTokens = Arc<std::sync::RwLock<HashMap<String, TokenScope>>>;
 
+/// What the user lets agents behind the tunnel use. They control the browser unless
+/// `read_only` is on; everything beyond the browser is shared one switch at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RemoteAccess {
+	pub read_only: bool,
+	pub mail: bool,
+	pub calendar: bool,
+	pub tasks: bool,
+	pub uploads: bool,
+}
+
+/// `RemoteAccess` as the HTTP thread reads it and Settings changes it.
+pub type SharedRemoteAccess = Arc<std::sync::RwLock<RemoteAccess>>;
+
+impl RemoteAccess {
+	pub fn of(cfg: &crate::config::Config) -> Self {
+		Self {
+			read_only: cfg.mcp_remote_read_only,
+			mail: cfg.mcp_remote_mail,
+			calendar: cfg.mcp_remote_calendar,
+			tasks: cfg.mcp_remote_tasks,
+			uploads: cfg.mcp_remote_uploads,
+		}
+	}
+
+	pub(super) fn allows(self, tool: &rmcp::model::Tool) -> bool {
+		let shared = match tool.name.as_ref() {
+			// The card would open in a sidebar chat, and a remote agent has none.
+			"render_ui" => false,
+			// The index holds the pages of every workspace, a remote secret opens one.
+			"browser_search_history_content" => false,
+			// The clip is a file on this Mac, which a remote agent can neither read nor delete.
+			"browser_start_video" | "browser_stop_video" => false,
+			// It names files on this Mac, so it can send any of them to a website.
+			"browser_upload_file" => self.uploads,
+			"mail_add_tasks" => self.mail && self.tasks,
+			name if name.starts_with("browser_") => true,
+			name if name.starts_with("mail_") => self.mail,
+			name if name.starts_with("calendar_") => self.calendar,
+			name if name.starts_with("tasks_") => self.tasks,
+			_ => false,
+		};
+		let reads = tool.annotations.as_ref().and_then(|hints| hints.read_only_hint) == Some(true);
+		shared && (reads || !self.read_only)
+	}
+}
+
 /// Never trust the routing header on the tunnel. Only the authenticated bearer
 /// chooses the workspace, even when the client also supplies routing metadata.
 fn tunnel_workspace(headers: &axum::http::HeaderMap, tokens: &WorkspaceTokens) -> Option<axum::http::HeaderValue> {

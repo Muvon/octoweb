@@ -3197,7 +3197,11 @@ fn main() {
 	// OCTOWEB_MCP_PORT override lets a second instance (e2e tests, isolated
 	// profiles) run beside the daily browser on 3434.
 	let mcp_port: u16 = mcp::port();
-	let mut mcp_handle = Some(mcp::spawn_mcp_server(mcp_port, make_wake(proxy.clone())));
+	let mut mcp_handle = Some(mcp::spawn_mcp_server(
+		mcp_port,
+		mcp::RemoteAccess::of(&cfg),
+		make_wake(proxy.clone()),
+	));
 	// Cloned sender used by JS-callback watchdogs to re-issue read commands
 	// (Snapshot/GetPageContent/GetPageInfo) when wry's
 	// `evaluateJavaScript:completionHandler:` block is discarded by WKWebView
@@ -7521,7 +7525,12 @@ fn main() {
                 }
                 // Wake it: a hidden or covered page runs no animation frames, so
                 // overlays the page animates away would otherwise never leave.
-                if let Some(id) = page_tab {
+                // Not a tab of another workspace: the call fails, and must not leave
+                // that tab open to the dialog answers and files agents prepare.
+                let in_workspace = |id: &usize| {
+                    workspace_manager.at(ws_idx).tabs.lock().unwrap().tabs().iter().any(|t| t.id == *id)
+                };
+                if let Some(id) = page_tab.filter(in_workspace) {
                     driven_tabs.touch(id, std::time::Instant::now());
                     dialog_patch::agent_acted(id);
                     if let Some(wv) = workspace_manager.at(ws_idx).webviews.get(&id) {
@@ -9805,6 +9814,20 @@ fn main() {
                         // The calendar's ✦ buttons follow the same switch (calendar AI-5).
                         if calendar_visible {
                             mount_calendar!();
+                        }
+                    }
+                    "mcp_remote_read_only" | "mcp_remote_mail" | "mcp_remote_calendar" | "mcp_remote_tasks"
+                    | "mcp_remote_uploads" => {
+                        let on = val == "true";
+                        match key.as_str() {
+                            "mcp_remote_read_only" => cfg.mcp_remote_read_only = on,
+                            "mcp_remote_mail" => cfg.mcp_remote_mail = on,
+                            "mcp_remote_calendar" => cfg.mcp_remote_calendar = on,
+                            "mcp_remote_tasks" => cfg.mcp_remote_tasks = on,
+                            _ => cfg.mcp_remote_uploads = on,
+                        }
+                        if let Some(handle) = &mcp_handle {
+                            handle.set_remote_access(mcp::RemoteAccess::of(&cfg));
                         }
                     }
                     "mail_footer" => cfg.mail_footer = val == "true",

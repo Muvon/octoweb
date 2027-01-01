@@ -247,7 +247,19 @@ Claude Code / octomind / any MCP client
 3. Choose the workspace and **Copy tunnel config**. In the remote agent's private config replace **only the URL** with the public HTTPS address printed by your tunnel client, followed by `/mcp`. Keep the copied `Authorization: Bearer …` header. Only workspaces for which you copy a tunnel config get a remote secret; local and sidebar tokens do not work on the tunnel. Use **Streamable HTTP**, not SSE. As a quick check, the tunnel's `/mcp` URL without credentials should return HTTP **401**; a configured client should be able to list tools and call `browser_get_tabs` for the selected workspace.
 4. Keep Octoweb and the selected tunnel client running while connected. Press **Ctrl+C** in the tunnel terminal **before quitting Octoweb**. A new tunnel may have a different public URL; restarting Octoweb also changes the protected port and invalidates the workspace secrets. After a restart, repeat steps 2–3.
 
-The tunnel is read-only: it exposes tabs, page text, history, saved links, mail, calendar and tasks available to that workspace (including shared accounts). Controlling the browser and writing anything only work on your Mac. These commands are for temporary sharing: the HTTPS address is public, and the provider can read the traffic because it terminates TLS, so use only data you trust it to handle. Choosing a provider in Settings does not start or stop a tunnel.
+A remote agent controls the browser of that workspace: it opens pages, clicks, types and runs scripts on the sites you are signed in to. Switches in **Settings → MCP → From another device** set the limits, and a change applies from the agent's next call:
+
+| Switch | Default | What it does |
+|---|---|---|
+| **Read only** | Off | Leaves only the tools that read. It also limits mail, calendar and tasks to reading |
+| **Share mail** | Off | Read and search mail, save drafts. Mail holds sign-in codes and password reset links |
+| **Share calendar** | Off | Read events and free times, open a filled-in event for you to add |
+| **Share tasks** | Off | Read and add tasks. `mail_add_tasks` needs this and **Share mail** |
+| **Allow file uploads** | Off | `browser_upload_file` can send any file you can open on your Mac to a website |
+
+Shared mail and calendars include the accounts that every workspace uses. Four tools only work on your Mac: `render_ui` needs a sidebar chat, `browser_start_video` and `browser_stop_video` save a file on your Mac, and `browser_search_history_content` searches the pages of all workspaces.
+
+A page or an email can try to trick an agent into sending your data elsewhere, so connect only agents you trust and share only what the task needs. These commands are for temporary sharing: the HTTPS address is public, and the provider can read the traffic because it terminates TLS, so use only data you trust it to handle. Choosing a provider in Settings does not start or stop a tunnel.
 
 **Seeing and pausing agents.** While an agent works in a tab, the address bar shows a chip (`Agent in 2 tabs`) until two minutes after its last call, and those tabs carry an `Agent` pill in the command palette. Clicking the chip pauses every agent: each tool call is refused with a message telling the agent not to retry, until you click the chip again. The pause is not kept across a restart.
 

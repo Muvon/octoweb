@@ -160,13 +160,18 @@ reading text. The readable text goes out beside it. The rules for a result type 
   `_meta["io.modelcontextprotocol/clientCapabilities"].experimental.session.session_id` and resolves it through
   `route_agent_session` (set by `agent.rs` before binding) to that session's own token
 
+- Tunnel: a second listener for remote agents, with its own secrets. `RemoteAccess::allows` (`mcp/auth.rs`) decides per
+  request which tools they get, from the `mcp_remote_*` switches: the browser by default, mail, calendar, tasks and
+  uploads when switched on, only reading tools with `mcp_remote_read_only`
+
 **Adding a new MCP tool:**
 1. Add the result type to `mcp/output.rs`, with a comment on each field that needs one: it becomes the description
 2. Add `McpCommand` variant with `response: Reply<T>`
 3. Add request type with `#[derive(Deserialize, schemars::JsonSchema)]` + `#[schemars(description)]` on each field
 4. Add `#[tool(title, description, annotations(...))]` method in `#[tool_router] impl McpServer` — use `send_command()`
 5. Handle the command in `main.rs` MCP drain loop
-6. `cargo test every_tool_is_typed_and_annotated` checks the schema and the hints
+6. Decide in `RemoteAccess::allows` whether remote agents get it: every new `browser_` tool is shared unless named there
+7. `cargo test every_tool_is_typed_and_annotated` checks the schema and the hints
 
 ### Keyboard Shortcuts (CGEventTap in `main.rs`)
 
@@ -250,6 +255,8 @@ History stored per-context: `prompt_history.json` (editor), `ai_prompt_history.j
 | `max_ai_prompt_history` | `usize` | `50` | Sidebar prompt history size |
 | `proactive_learning` | `bool` | `true` | Enable background browsing pattern learning |
 | `learning_interval_min` | `u64` | `30` | Minutes between learning runs |
+| `mcp_remote_read_only` | `bool` | `false` | Agents behind the MCP tunnel get only the tools that read |
+| `mcp_remote_mail` / `_calendar` / `_tasks` / `_uploads` | `bool` | `false` | What those agents get besides the browser |
 | `calendar_alert_min` | `i32` | `1` | Minutes before a meeting its alert shows; `-1` off |
 | `calendar_hidden` | `Vec<String>` | `[]` | Calendar keys left out of the pane and alerts |
 | `calendar_default` | `String` | `""` | Calendar key new events go to |
