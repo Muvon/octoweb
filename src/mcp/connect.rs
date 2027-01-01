@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::http;
 
-const PANEL_URL: &str = "https://octomind.run/app/connect/octoweb";
+const PANEL: &str = "https://octomind.run";
 /// Long enough to sign in to the panel first.
 const OFFER_VALID_FOR: Duration = Duration::from_secs(10 * 60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,9 +91,14 @@ impl Connection {
 			if checked.is_err() {
 				connection.withdraw(&code);
 			}
-			done(checked.map(|()| format!("{PANEL_URL}#address={host}&code={code}")));
+			done(checked.map(|()| format!("{}/app/connect/octoweb#address={host}&code={code}", panel())));
 		});
 	}
+}
+
+/// `OCTOWEB_PANEL` names another panel, to try the whole way against a development one.
+fn panel() -> String {
+	std::env::var("OCTOWEB_PANEL").unwrap_or_else(|_| PANEL.into())
 }
 
 async fn check(host: &str, proof: &str) -> Result<(), String> {
