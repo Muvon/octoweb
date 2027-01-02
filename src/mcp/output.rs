@@ -1140,6 +1140,17 @@ impl From<NetworkEntry> for PageRequest {
 	}
 }
 
+/// Where to send a file from another machine, and where it will be.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UploadTicket {
+	/// Send the file's bytes here with HTTP PUT.
+	pub url: String,
+	/// Where the file will be on this Mac: pass it to browser_upload_file.
+	pub path: String,
+	/// How long the url is good.
+	pub seconds: u64,
+}
+
 /// How the next dialogs will be answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct DialogsArmed {

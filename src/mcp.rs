@@ -23,6 +23,7 @@
 //! - `browser_scroll` / `browser_wait` / `browser_screenshot` / `browser_control_animations` / `browser_start_video` / `browser_stop_video`
 //! - `browser_handle_dialog` / `browser_upload_file` — arm answers for native
 //!   dialogs and file choosers before the click that triggers them
+//! - `browser_receive_file` — bring a file from the agent's machine, to upload it
 //!
 //! Asking the user:
 //! - `render_ui` — draw an A2UI v1.0 surface inline in the AI sidebar and
@@ -41,6 +42,7 @@
 mod auth;
 mod connect;
 pub mod output;
+mod receive;
 pub mod tunnel;
 pub use auth::RemoteAccess;
 use auth::{authenticate_tunnel, keychain, SharedRemoteAccess, TokenScope, WorkspaceTokens, WORKSPACE_HEADER};
@@ -49,13 +51,13 @@ use output::{
 	ActionOutcome, AnimationsOutcome, ConsoleEntry, ConsoleLog, Conversations, DialogsArmed, Event, EventDraft, Events,
 	FieldOutcome, FormOutcome, FreeTime, History, Json, MailDraft, MailShown, MailThread, NetworkEntry, NetworkLog,
 	PageContent, PageInfo, PageOutcome, SavedPage, SavedPages, Screenshot, ScriptValue, ScrollPosition, Snapshot,
-	SummariesSaved, TabInfo, TabRef, TabsPage, Task, Tasks, TasksAdded, UiAnswer, UploadArmed, VideoClip, Visit,
-	WaitOutcome,
+	SummariesSaved, TabInfo, TabRef, TabsPage, Task, Tasks, TasksAdded, UiAnswer, UploadArmed, UploadTicket, VideoClip,
+	Visit, WaitOutcome,
 };
 
 use crate::native_input::Modifier;
 use rmcp::{
-	handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+	handler::server::{common::Extension, router::tool::ToolRouter, wrapper::Parameters},
 	model::{
 		CallToolResponse, CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities,
 		ServerConfig,
@@ -767,6 +769,16 @@ pub struct HandleDialogRequest {
 pub struct UploadFileRequest {
 	#[schemars(description = "Absolute paths of existing files to attach.")]
 	pub paths: Vec<String>,
+	#[schemars(description = "Tab ID. Without it the files go to any tab an agent is working in.")]
+	pub tab_id: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReceiveFileRequest {
+	#[schemars(description = "The file's name with its extension, for example post.png.")]
+	pub name: String,
+	#[schemars(description = "The file's size in bytes.")]
+	pub bytes: u64,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -896,6 +908,8 @@ impl Turn {
 pub struct McpServer {
 	/// What a caller behind the tunnel may use. `None`: the caller is on this Mac.
 	remote: Option<RemoteAccess>,
+	/// Files expected from agents on other machines, on the listener this server answers.
+	tickets: receive::Tickets,
 	state: McpState,
 }
 
@@ -1304,9 +1318,15 @@ fn script_value(json: &str) -> Result<serde_json::Value, String> {
 
 #[tool_router]
 impl McpServer {
-	fn new(tokens: WorkspaceTokens, command_tx: CommandSender, remote: Option<RemoteAccess>) -> Self {
+	fn new(
+		tokens: WorkspaceTokens,
+		command_tx: CommandSender,
+		remote: Option<RemoteAccess>,
+		tickets: receive::Tickets,
+	) -> Self {
 		Self {
 			remote,
+			tickets,
 			state: McpState {
 				workspace_id: None,
 				session_id: None,
@@ -2491,7 +2511,7 @@ impl McpServer {
 
 	#[tool(
 		title = "Supply files to upload",
-		description = "Supply local files to the browser's next file chooser, once, without showing a panel. Call right before clicking the file input or upload button: it holds for 60 seconds, and calling again replaces the files, so upload in one tab at a time. Arming alone does not upload anything.",
+		description = "Supply local files to the browser's next file chooser, once, without showing a panel. Call right before clicking the file input or upload button: it holds for 60 seconds. With tab_id the files go only to that tab's file chooser, so several agents can upload at the same time. Without it they go to the next file chooser in any tab an agent is working in, and calling again replaces them. Arming alone does not upload anything.",
 		annotations(
 			read_only_hint = false,
 			destructive_hint = true,
@@ -2507,10 +2527,15 @@ impl McpServer {
 			return Err("paths must contain at least one file".to_string());
 		}
 		if let Some(missing) = req.paths.iter().find(|path| !std::path::Path::new(path).is_file()) {
-			return Err(format!("File not found: {missing}"));
+			return Err(format!(
+				"File not found: {missing}. A file on another machine is brought over with browser_receive_file first."
+			));
 		}
 		let files = req.paths.len();
-		crate::dialog_patch::arm_upload(req.paths);
+		match req.tab_id {
+			Some(tab_id) => crate::dialog_patch::arm_upload_in(tab_id, req.paths),
+			None => crate::dialog_patch::arm_upload(req.paths),
+		}
 		Ok(Json::with_text(
 			UploadArmed { files },
 			format!(
@@ -2518,6 +2543,39 @@ impl McpServer {
 				 (browser_click)."
 			),
 		))
+	}
+
+	#[tool(
+		title = "Bring a file from your machine",
+		description = "Bring a file that is on your machine, not on this Mac, over to this Mac so that it can be uploaded to a website. Answers with a url to send the file to with HTTP PUT and the path the file will have: send it, then pass the path to browser_upload_file.",
+		annotations(
+			read_only_hint = false,
+			destructive_hint = false,
+			idempotent_hint = false,
+			open_world_hint = false
+		)
+	)]
+	async fn browser_receive_file(
+		&self,
+		Parameters(req): Parameters<ReceiveFileRequest>,
+		Extension(parts): Extension<axum::http::request::Parts>,
+	) -> Result<Json<UploadTicket>, String> {
+		let host = parts
+			.headers
+			.get(axum::http::header::HOST)
+			.and_then(|value| value.to_str().ok())
+			.ok_or("The request has no Host header, so there is no url to send the file to")?;
+		// A listener for remote agents is reached through its tunnel, which speaks https.
+		let scheme = if self.remote.is_some() { "https" } else { "http" };
+		let (ticket, path) = self.tickets.offer(&req.name, req.bytes)?;
+		let url = format!("{scheme}://{host}/upload/{ticket}");
+		let path = path.display().to_string();
+		let seconds = receive::TICKET_VALID_FOR.as_secs();
+		let text = format!(
+			"Send the file with PUT to {url} within {seconds} seconds, for example \
+			 `curl -sS --fail -T /path/to/your/file '{url}'`. Then call browser_upload_file with the path {path}"
+		);
+		Ok(Json::with_text(UploadTicket { url, path, seconds }, text))
 	}
 
 	// ── A2UI ────────────────────────────────────────────────────────
@@ -2725,6 +2783,7 @@ impl ServerHandler for McpServer {
 
 		let scoped = McpServer {
 			remote: self.remote,
+			tickets: self.tickets.clone(),
 			state: McpState {
 				workspace_id: scope.as_ref().map(|s| s.workspace_id.clone()),
 				session_id: scope.and_then(|s| s.session_id),
@@ -2935,10 +2994,17 @@ async fn serve_mcp(
 	let scopes = Arc::clone(&tokens);
 	let tunnel = remote.is_some();
 	let (remote, connection) = remote.unzip();
+	let tickets = receive::Tickets::default();
+	let offered = tickets.clone();
 	// Runs for every request, so a changed switch holds from the next call on.
 	let server_factory = move || {
 		let access = remote.as_ref().map(|access| *access.read().unwrap());
-		Ok::<_, std::io::Error>(McpServer::new(scopes.clone(), command_tx.clone(), access))
+		Ok::<_, std::io::Error>(McpServer::new(
+			scopes.clone(),
+			command_tx.clone(),
+			access,
+			offered.clone(),
+		))
 	};
 	// Stateless JSON-RPC mode: no sessions, plain JSON responses.
 	// Per MCP Streamable HTTP spec — clients POST JSON-RPC, get JSON back.
@@ -2961,6 +3027,11 @@ async fn serve_mcp(
 					.with_state(connection),
 			);
 	}
+	// Also after the layer: the ticket in the address is the proof.
+	app = app.route(
+		"/upload/{ticket}",
+		axum::routing::put(receive::receive).with_state(tickets),
+	);
 	tracing::info!(port, tunnel, "MCP listening on loopback");
 	axum::serve(listener, app).await
 }
@@ -3339,7 +3410,7 @@ mod tests {
 			tx,
 			wake: Arc::new(|| {}),
 		};
-		let offered = McpServer::new(Arc::default(), command_tx, remote).available_tools();
+		let offered = McpServer::new(Arc::default(), command_tx, remote, Default::default()).available_tools();
 		let mut names: Vec<String> = LOCAL_TOOLS.map.keys().map(ToString::to_string).collect();
 		names.retain(|name| !offered.has_route(name));
 		names.sort();
@@ -3367,7 +3438,7 @@ mod tests {
 				"render_ui",
 			]
 		);
-		assert_eq!(LOCAL_TOOLS.map.len(), 47);
+		assert_eq!(LOCAL_TOOLS.map.len(), 48);
 	}
 
 	#[test]
@@ -3377,7 +3448,7 @@ mod tests {
 			let personal = ["mail_", "calendar_", "tasks_"]
 				.iter()
 				.any(|group| tool.starts_with(group));
-			if personal || tool == "browser_upload_file" {
+			if personal || tool == "browser_upload_file" || tool == "browser_receive_file" {
 				assert!(withheld.iter().any(|name| name == tool), "{tool} needs its switch");
 			}
 		}
@@ -3415,7 +3486,10 @@ mod tests {
 			shares(RemoteAccess { tasks: true, ..none }),
 			["tasks_add", "tasks_list"]
 		);
-		assert_eq!(shares(RemoteAccess { uploads: true, ..none }), ["browser_upload_file"]);
+		assert_eq!(
+			shares(RemoteAccess { uploads: true, ..none }),
+			["browser_receive_file", "browser_upload_file"]
+		);
 		let both = shares(RemoteAccess {
 			mail: true,
 			tasks: true,
@@ -3617,6 +3691,95 @@ mod tests {
 	}
 
 	#[test]
+	fn a_file_from_another_machine_is_received_once_and_can_be_uploaded() {
+		use std::io::{Read, Write};
+		let mut handle = spawn_mcp_server(0, RemoteAccess::default(), || {});
+		let wm = crate::workspace::WorkspaceManager::new_default(10, String::new());
+		let port = handle.open_remote(&wm.active().id, None, &[]).unwrap();
+		let config: serde_json::Value =
+			serde_json::from_str(&handle.client_config(wm.active(), true, None).unwrap()).unwrap();
+		let bearer = config["mcpServers"]["octoweb"]["headers"]["Authorization"]
+			.as_str()
+			.unwrap();
+		let send = |request: String| {
+			let mut conn = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+			conn.write_all(request.as_bytes()).unwrap();
+			let mut reply = String::new();
+			conn.read_to_string(&mut reply).unwrap();
+			reply
+		};
+		let call = |name: &str, arguments: serde_json::Value| {
+			let body = serde_json::json!({
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": {"name": name, "arguments": arguments}
+			})
+			.to_string();
+			send(format!(
+				"POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: {bearer}\r\n\
+				 Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
+				 MCP-Protocol-Version: 2025-06-18\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			))
+		};
+		// No bearer: the ticket alone opens its address.
+		let put = |address: &str, body: &str| {
+			send(format!(
+				"PUT {address} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+				body.len()
+			))
+		};
+		let offer = |name: &str| {
+			let reply = call("browser_receive_file", serde_json::json!({"name": name, "bytes": 3}));
+			let answer: serde_json::Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+			let ticket = &answer["result"]["structuredContent"];
+			let address = ticket["url"]
+				.as_str()
+				.unwrap()
+				.strip_prefix("https://localhost")
+				.unwrap();
+			let path = std::path::PathBuf::from(ticket["path"].as_str().unwrap());
+			(address.to_string(), path)
+		};
+
+		let refused = call(
+			"browser_receive_file",
+			serde_json::json!({"name": "post.png", "bytes": 3}),
+		);
+		assert!(refused.contains("not shared with remote agents"), "{refused}");
+		handle.set_remote_access(RemoteAccess {
+			uploads: true,
+			..RemoteAccess::default()
+		});
+
+		let (address, path) = offer("post.png");
+		let stored = put(&address, "abc");
+		assert!(stored.starts_with("HTTP/1.1 200"), "{stored}");
+		assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc");
+		// Armed for a tab no other test uses: armed files are process-wide.
+		let armed = call(
+			"browser_upload_file",
+			serde_json::json!({"paths": [path], "tab_id": 9_100_001}),
+		);
+		assert!(armed.contains("\"files\":1"), "{armed}");
+		assert!(put(&address, "abc").starts_with("HTTP/1.1 404"), "used once");
+		assert!(put("/upload/wrong", "abc").starts_with("HTTP/1.1 404"));
+
+		let (address, too_long) = offer("long.png");
+		assert!(put(&address, "abcde").starts_with("HTTP/1.1 413"));
+		assert!(!too_long.exists());
+
+		let (address, outside) = offer("../../x.png");
+		let ticket = address.strip_prefix("/upload/").unwrap();
+		assert_eq!(
+			outside,
+			std::env::temp_dir().join("octoweb-received").join(ticket).join("x.png")
+		);
+		for received in [path, too_long] {
+			std::fs::remove_dir_all(received.parent().unwrap()).unwrap();
+		}
+	}
+
+	#[test]
 	fn every_remote_switch_is_in_settings() {
 		let config = serde_json::to_value(crate::config::Config::default()).unwrap();
 		let html = crate::settings_html::html().to_string();
@@ -3745,7 +3908,7 @@ mod tests {
 	#[test]
 	fn every_tool_is_typed_and_annotated() {
 		let tools = LOCAL_TOOLS.list_all();
-		assert_eq!(tools.len(), 47);
+		assert_eq!(tools.len(), 48);
 		for tool in tools {
 			let name = &tool.name;
 			assert!(tool.title.is_some(), "{name} has no title");
@@ -3872,7 +4035,7 @@ mod tests {
 			tx,
 			wake: Arc::new(|| {}),
 		};
-		let server = McpServer::new(Arc::default(), command_tx, None);
+		let server = McpServer::new(Arc::default(), command_tx, None, Default::default());
 		let field = |name: &str| serde_json::json!({ "selector": name, "value": "text" });
 		let request: FillFormRequest = serde_json::from_value(serde_json::json!({
 			"tab_id": TAB, "fields": [field("#a"), field("#b")], "submit": "#go",

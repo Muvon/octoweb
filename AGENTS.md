@@ -12,7 +12,7 @@ main.rs                      ← App entry, event loop, WebView pool, keyboard (
    ├── notes.rs              ← Per-workspace notes file and its tasks (specs/003-tasks): task lines and the notes indented under them, 📅 dates, meeting sections
    ├── agent.rs              ← Assistant sessions over the octomind WebSocket (sidebar, learning, editor, mail)
    ├── octomind_server.rs    ← The single `octomind server` process: lazy start, token, restart, shutdown
-   ├── mcp.rs                ← MCP server — 47 browser, mail, calendar and tasks tools over HTTP JSON-RPC
+   ├── mcp.rs                ← MCP server — 48 browser, mail, calendar and tasks tools over HTTP JSON-RPC
    ├── mcp/tunnel.rs         ← Runs cloudflared for remote agents: temporary address or the user's own domain
    ├── mcp/connect.rs        ← "Connect to Octomind": address check, one-time code, `/connect`
    ├── mcp/output.rs         ← What each tool returns: the typed results, their readable text, the schema clean-up
@@ -100,7 +100,7 @@ Every assistant runs as a session on ONE `octomind server` process, reached over
 
 ### MCP — Browser Control Server (`mcp.rs`)
 
-HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CONFIG_DIR` isolates the profile for side-by-side instances). External AI agents control the browser via 47 tools:
+HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CONFIG_DIR` isolates the profile for side-by-side instances). External AI agents control the browser via 48 tools:
 
 | Category | Tools |
 |----------|-------|
@@ -108,7 +108,7 @@ HTTP JSON-RPC on `localhost:3434/mcp` (`OCTOWEB_MCP_PORT` overrides; `OCTOWEB_CO
 | Tab management | `browser_get_tabs`, `browser_get_current_tab`, `browser_switch_tab`, `browser_close_tab` |
 | Page content | `browser_snapshot`, `browser_get_page_info`, `browser_get_page_content`, `browser_execute_js`, `browser_screenshot`, `browser_control_animations`, `browser_start_video`, `browser_stop_video` |
 | Interaction | `browser_click`, `browser_hover`, `browser_type`, `browser_fill_form`, `browser_scroll`, `browser_press_key`, `browser_select_option`, `browser_dismiss_overlay` |
-| Dialogs & uploads | `browser_handle_dialog`, `browser_upload_file` (arm before the triggering click) |
+| Dialogs & uploads | `browser_handle_dialog`, `browser_upload_file` (arm before the triggering click), `browser_receive_file` (brings a file from the agent's machine: HTTP PUT to `/upload/{ticket}`, `mcp/receive.rs`) |
 | Diagnostics | `browser_console_messages`, `browser_network_requests` |
 | History & media | `browser_get_history`, `browser_search_history_content`, `browser_get_later`, `browser_get_playing_tabs` |
 | Mail (workspace's accounts; never sends, archives or deletes) | `mail_list_inbox`, `mail_search`, `mail_read_thread`, `mail_create_draft`, `mail_show`, `mail_set_summaries`, `mail_add_tasks` |

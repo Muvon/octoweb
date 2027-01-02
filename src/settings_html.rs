@@ -769,7 +769,7 @@ pub fn html() -> String {
         <div class="row with-hint">
           <div class="row-label-stack">
             <label class="row-label" id="mcp_remote_uploads_label" for="mcp_remote_uploads">Allow file uploads</label>
-            <span class="row-hint">Remote agents can upload any file you can open on this Mac to a website. Has no effect while Read only is on.</span>
+            <span class="row-hint">Remote agents can upload any file you can open on this Mac to a website, and bring files of their own to this Mac to upload. Has no effect while Read only is on.</span>
           </div>
           <button class="toggle" id="mcp_remote_uploads" data-key="mcp_remote_uploads" role="switch" aria-checked="false" aria-labelledby="mcp_remote_uploads_label"></button>
         </div>

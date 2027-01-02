@@ -106,8 +106,8 @@ impl RemoteAccess {
 			"browser_search_history_content" => false,
 			// The clip is a file on this Mac, which a remote agent can neither read nor delete.
 			"browser_start_video" | "browser_stop_video" => false,
-			// It names files on this Mac, so it can send any of them to a website.
-			"browser_upload_file" => self.uploads,
+			// One names files on this Mac, so it can send any of them to a website. The other writes files here.
+			"browser_upload_file" | "browser_receive_file" => self.uploads,
 			"mail_add_tasks" => self.mail && self.tasks,
 			name if name.starts_with("browser_") => true,
 			name if name.starts_with("mail_") => self.mail,

@@ -36,7 +36,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard: 
 
 2. **AI assistant built in** — A sidebar, not an extension and not a tab. It runs on [octomind](https://github.com/muvon/octomind), an agent server on your Mac. Ask questions about the current page, have code explained or content summarized, without leaving the browser.
 
-3. **MCP server inside the browser** — Your AI tools can *drive* the browser. Octoweb runs an MCP server on `localhost:3434/mcp` with 47 tools for navigation, tab management, page interaction, content extraction, mail, calendar and tasks. Point Claude Code, or any MCP client that connects over HTTP, at it and watch it browse.
+3. **MCP server inside the browser** — Your AI tools can *drive* the browser. Octoweb runs an MCP server on `localhost:3434/mcp` with 48 tools for navigation, tab management, page interaction, content extraction, mail, calendar and tasks. Point Claude Code, or any MCP client that connects over HTTP, at it and watch it browse.
 
 ---
 
@@ -57,7 +57,7 @@ Most browsers are built around the mouse. Octoweb is built around the keyboard: 
 - **AI sidebar** (`⌘⇧A`) — Chat with an AI agent about the current page. Answers stream in, and code blocks have a copy button.
 - **Inline AI edit** (`⌘⇧E`) — Select text on any page, transform it with AI. Rewrite, summarize, translate.
 - **Proactive learning** — A background agent looks at your recent browsing now and then and remembers patterns for the assistant. **Off by default**: it reads your tabs, history and page text, so you turn it on yourself in Settings (`⌘,`).
-- **MCP server** — 47 tools for AI clients to control the browser. Navigate, click, type, screenshot, extract content, read and search mail, read the calendar and draft events, list and add tasks.
+- **MCP server** — 48 tools for AI clients to control the browser. Navigate, click, type, screenshot, extract content, read and search mail, read the calendar and draft events, list and add tasks.
 - **Mail** (`⌘⇧I`) — Gmail, iCloud, Outlook, Private Email, or any IMAP account in a pane beside the page: Important and Other, single-key triage, snooze, undo send, send later, search, attachment previews. Accounts are scoped per workspace.
 - **Calendar** (`⌘⇧G`) — The calendars of those same accounts (Google Calendar, Outlook, iCloud, CalDAV) in the pane: the next meeting with a Join button, an alert before it starts, `⌘J` to join from anywhere, list/day/week views, RSVP, quick add in plain English ("Lunch with anna@x.com tomorrow 1pm"), and your free times copied as text. Subscribe to `webcal://` / ICS feeds, import `.ics` files (drop them on the pane), and answer invitations right in the mail message. With Mail AI on (Settings → Mail, off by default): an event drafted from an email, free times offered in a reply, meeting prep from the guests' mail and last notes, and tasks or a follow-up from the meeting's notes.
 - **Notes** (`⌘⇧J`) — One markdown file per workspace. `⌥⌘J` captures the page as a task, or the selection as a quote.
@@ -209,7 +209,8 @@ Claude Code / octomind / any MCP client
 | `browser_console_messages` | Recent console output + JS errors of the page |
 | `browser_network_requests` | Recent fetch/XHR activity with statuses and timings |
 | `browser_handle_dialog` | Set the answer for `alert`/`confirm`/`prompt` dialogs that open in the next 60 seconds. Call it before the click that opens them |
-| `browser_upload_file` | Set the local files for the next file chooser, for 60 seconds. Call it before the click that opens it |
+| `browser_upload_file` | Set the local files for the next file chooser, for 60 seconds. Call it before the click that opens it. With `tab_id` the files go only to that tab |
+| `browser_receive_file` | Bring a file from the agent's machine to your Mac, so it can be uploaded. The address it hands out takes one file and works for 10 minutes |
 | `browser_get_history` | Get browsing history entries |
 | `browser_get_later` | Pages saved for later and not yet opened |
 | `browser_search_history_content` | Full-text search over the text of visited pages — title, URL, visit time, matching snippet |
@@ -261,7 +262,7 @@ A remote agent controls the browser of that workspace: it opens pages, clicks, t
 | **Share mail** | Off | Read and search mail, save drafts. Mail holds sign-in codes and password reset links |
 | **Share calendar** | Off | Read events and free times, open a filled-in event for you to add |
 | **Share tasks** | Off | Read and add tasks. `mail_add_tasks` needs this and **Share mail** |
-| **Allow file uploads** | Off | `browser_upload_file` can send any file you can open on your Mac to a website |
+| **Allow file uploads** | Off | Agents can upload any file you can open on your Mac to a website, and bring files of their own to your Mac to upload |
 
 Shared mail and calendars include the accounts that every workspace uses. Four tools only work on your Mac: `render_ui` needs a sidebar chat, `browser_start_video` and `browser_stop_video` save a file on your Mac, and `browser_search_history_content` searches the pages of all workspaces.
 

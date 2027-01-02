@@ -58,7 +58,15 @@ struct DialogPolicy {
 }
 
 static POLICY: Mutex<Option<(DialogPolicy, Instant)>> = Mutex::new(None);
-static UPLOAD: Mutex<Option<(Vec<String>, Instant)>> = Mutex::new(None);
+static UPLOAD: Mutex<Vec<ArmedUpload>> = Mutex::new(Vec::new());
+
+/// Files armed by MCP `browser_upload_file`, waiting for a file chooser.
+struct ArmedUpload {
+	/// `None`: the chooser of any tab an agent is working in.
+	tab_id: Option<usize>,
+	paths: Vec<String>,
+	armed_at: Instant,
+}
 
 /// How long after an agent's last command a tab's dialogs count as the agent's,
 /// and how long an answer waits for its dialog: one that never came must not
@@ -129,17 +137,38 @@ fn take_policy(webview: usize) -> Option<DialogPolicy> {
 	Some(out)
 }
 
-/// Arm the next file chooser with these paths (one-shot).
+/// Arm the next file chooser of any tab an agent is working in with these paths (one-shot).
 pub fn arm_upload(paths: Vec<String>) {
-	*UPLOAD.lock().unwrap() = Some((paths, Instant::now()));
+	arm_upload_for(None, paths);
+}
+
+/// Arm the next file chooser of this tab only, so agents in other tabs keep their own files.
+pub fn arm_upload_in(tab_id: usize, paths: Vec<String>) {
+	arm_upload_for(Some(tab_id), paths);
+}
+
+fn arm_upload_for(tab_id: Option<usize>, paths: Vec<String>) {
+	let mut uploads = UPLOAD.lock().unwrap();
+	uploads.retain(|upload| upload.tab_id != tab_id && upload.armed_at.elapsed() < ARMED_FOR);
+	uploads.push(ArmedUpload {
+		tab_id,
+		paths,
+		armed_at: Instant::now(),
+	});
 }
 
 fn take_upload(webview: usize) -> Option<Vec<String>> {
-	if !is_agents_page(webview) {
+	let tab_id = registry().lock().unwrap().get(&webview).map(|(id, _)| *id)?;
+	if !is_agents_tab(tab_id) {
 		return None;
 	}
-	let (paths, armed_at) = UPLOAD.lock().unwrap().take()?;
-	(armed_at.elapsed() < ARMED_FOR).then_some(paths)
+	let mut uploads = UPLOAD.lock().unwrap();
+	uploads.retain(|upload| upload.armed_at.elapsed() < ARMED_FOR);
+	let found = uploads
+		.iter()
+		.position(|upload| upload.tab_id == Some(tab_id))
+		.or_else(|| uploads.iter().position(|upload| upload.tab_id.is_none()))?;
+	Some(uploads.remove(found).paths)
 }
 
 fn registry() -> &'static Mutex<HashMap<usize, (usize, DialogCallback)>> {
@@ -511,7 +540,13 @@ mod tests {
 		let long_ago = Instant::now().checked_sub(ARMED_FOR).unwrap();
 		arm_upload(vec!["/tmp/old.pdf".into()]);
 		arm_dialogs(true, None, 2);
-		UPLOAD.lock().unwrap().as_mut().unwrap().1 = long_ago;
+		UPLOAD
+			.lock()
+			.unwrap()
+			.iter_mut()
+			.find(|upload| upload.tab_id.is_none())
+			.unwrap()
+			.armed_at = long_ago;
 		POLICY.lock().unwrap().as_mut().unwrap().1 = long_ago;
 		assert!(
 			take_upload(agent_page).is_none() && take_policy(agent_page).is_none(),
@@ -525,6 +560,18 @@ mod tests {
 		assert!(take_policy(popup).is_none(), "the user's page opened it");
 		opened_from(9_000_003, Some(9_000_002));
 		assert!(take_policy(popup).is_some(), "the agent's page opened it");
+		let other_page = 0xA4;
+		register(other_page, 9_000_004, |_| {});
+		agent_acted(9_000_002);
+		agent_acted(9_000_004);
+		arm_upload_in(9_000_002, vec!["/tmp/mine.png".into()]);
+		assert!(take_upload(other_page).is_none(), "armed for another tab");
+		arm_upload_in(9_000_004, vec!["/tmp/theirs.png".into()]);
+		assert_eq!(take_upload(agent_page).unwrap(), ["/tmp/mine.png"], "not replaced");
+		assert_eq!(take_upload(other_page).unwrap(), ["/tmp/theirs.png"]);
+		arm_upload(vec!["/tmp/any.png".into()]);
+		assert_eq!(take_upload(other_page).unwrap(), ["/tmp/any.png"]);
+		unregister(other_page);
 		unregister(popup);
 		unregister(user_page);
 		unregister(agent_page);
